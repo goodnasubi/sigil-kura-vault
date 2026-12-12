@@ -1,0 +1,219 @@
+module tests.vault_k1
+  targets server
+  trust none
+
+use kura.vault.Vault;
+use kura.vault.VaultError;
+
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+
+fn kek() -> Secret
+  intent "試験用の KEK（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 1);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn plain() -> Bytes
+  intent "試験用のダミー秘密（本物ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-secret-PLAINTEXT-0123456789".as_bytes();
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn flip(img: &Bytes, pos: Int) -> Bytes
+  intent "pos のバイトを 1 つ反転した複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut c = img.clone();
+  let v = c.get(pos).unwrap_or(0);
+  c.set(pos, (v + 1) % 256);
+  return c;
+}
+
+fn is_tampered(r: Result<Bytes, VaultError>) -> Bool
+  intent "結果が Tampered か"
+  requires none
+  ensures none
+  effects none
+{
+  match r {
+    Err(e) => {
+      match e {
+        VaultError.Tampered => {
+          return true;
+        }
+        _ => {
+          return false;
+        }
+      }
+    }
+    Ok(b) => {
+      return false;
+    }
+  }
+}
+
+pub fn main() -> Int
+  intent "Kura K1 の保管庫の試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects random
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
+
+fn run() -> Result<Int, Int>
+  intent "検査を順に実行し、最初に失敗した検査の番号を Err で返す"
+  requires none
+  ensures none
+  effects random
+{
+  let name = "api/openai";
+  let msg = "message".as_bytes();
+  let expect = hmac_sha256(&Secret.from_bytes(plain()), &msg).expose();
+
+  let mut v = Vault.new(kek()).map_err(|e| 1)?;
+  match v.put(&name, Secret.from_bytes(plain())) {
+    Ok(ver) => {
+      if ver != 1 {
+        return Err(2);
+      }
+    }
+    Err(e) => {
+      return Err(3);
+    }
+  }
+  // 使用: HMAC が独立計算と一致する
+  match v.hmac(&name, &msg) {
+    Ok(m) => {
+      if m != expect {
+        return Err(4);
+      }
+    }
+    Err(e) => {
+      return Err(5);
+    }
+  }
+  // 保存像に平文が無い
+  let img = v.to_bytes();
+  if contains_sub(&img, &plain()) {
+    return Err(6);
+  }
+  // 復元しても使える
+  let r = Vault.from_bytes(kek(), &img).map_err(|e| 7)?;
+  match r.hmac(&name, &msg) {
+    Ok(m) => {
+      if m != expect {
+        return Err(8);
+      }
+    }
+    Err(e) => {
+      return Err(9);
+    }
+  }
+  // 別の KEK では使えない（拒否）
+  let mut other = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    other.push(200 - i);
+    i = i + 1;
+  }
+  let w = Vault.from_bytes(Secret.from_bytes(other), &img).map_err(|e| 10)?;
+  if !is_tampered(w.hmac(&name, &msg)) {
+    return Err(11);
+  }
+  // 暗号文の改変を検出する（末尾は sealed 欄のタグ）
+  let last = img.byte_len() - 1;
+  let t = Vault.from_bytes(kek(), &flip(&img, last)).map_err(|e| 12)?;
+  if !is_tampered(t.hmac(&name, &msg)) {
+    return Err(13);
+  }
+  // 名前のすり替えを検出する（名前欄は先頭 5+4+4 バイトの後）
+  let s = Vault.from_bytes(kek(), &flip(&img, 13)).map_err(|e| 14)?;
+  let swapped = "bpi/openai";
+  if !is_tampered(s.hmac(&swapped, &msg)) {
+    return Err(15);
+  }
+  // 無い名前は NotFound
+  match v.hmac(&"none", &msg) {
+    Err(e) => {
+      match e {
+        VaultError.NotFound => {}
+        _ => { return Err(16); }
+      }
+    }
+    Ok(m) => {
+      return Err(17);
+    }
+  }
+  // 更新で版が進み、像が変わる（新しい DEK とノンス）
+  match v.put(&name, Secret.from_bytes(plain())) {
+    Ok(ver) => {
+      if ver != 2 {
+        return Err(18);
+      }
+    }
+    Err(e) => {
+      return Err(19);
+    }
+  }
+  if v.to_bytes() == img {
+    return Err(20);
+  }
+  if v.count() != 1 {
+    return Err(21);
+  }
+  // 壊れた像・切り詰めた像は閉じて拒否する
+  match img.slice(0, img.byte_len() - 3) {
+    Ok(short) => {
+      match Vault.from_bytes(kek(), &short) {
+        Ok(x) => { return Err(22); }
+        Err(e) => {}
+      }
+    }
+    Err(e) => {
+      return Err(23);
+    }
+  }
+  return Err(0);
+}
