@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Kura K1 の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+set -euo pipefail
+SIGIL="${SIGIL:-sigil}"
+cd "$(dirname "$0")/.."
+
+echo "== 1. 検査（型・意図・効果）"
+"$SIGIL" check --root . kura/vault.sigil
+"$SIGIL" check --root . tests/vault_k1.sigil
+
+echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
+spec="$("$SIGIL" spec --root . kura/vault.sigil)"
+methods="$(printf '%s\n' "$spec" | sed -n 's/^メソッド \(Vault\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+want="Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.new Vault.put Vault.to_bytes "
+if [ "$methods" != "$want" ]; then
+  echo "公開メソッドの集合が想定と違う: [$methods] (想定 [$want])" >&2
+  echo "新しい公開メソッドを足すときは、秘密の値を返さないことを確認して想定を更新すること" >&2
+  exit 1
+fi
+# 公開の関数・メソッドの戻り値に Secret を含むものが無い
+if printf '%s\n' "$spec" | awk '/^(メソッド|関数) .*（公開）/{p=1;next} /^(メソッド|関数|構造体|列挙型) /{p=0} p&&/戻り値:.*Secret/{bad=1} END{exit bad?0:1}'; then
+  echo "公開の戻り値に Secret がある" >&2; exit 1
+fi
+echo "ok: 公開メソッド = $methods"
+
+echo "== 3. 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+"$SIGIL" --root . --allow random tests/vault_k1.sigil
+echo "全て通った"

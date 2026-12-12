@@ -1,0 +1,365 @@
+module kura.vault
+  targets server
+  trust none
+
+// Kura K1: API キーの保管（ADR 0001 決定 2・決定 5）。
+// - 秘密を名前で保管し、値を読み出す関数は公開しない（書き込み `put` と使用 `hmac_sha256` だけ）。
+// - 秘密ごとのデータ鍵（DEK）で AES-256-GCM 暗号化し、DEK を鍵暗号鍵（KEK）で包む（封筒暗号化）。
+// - 名前と版を関連データ（AAD）に入れ、別の名前・版へのすり替えを検出する。
+// - 更新のたびに新しい DEK と 96 ビットの乱数ノンスを使う。
+// - 失敗は閉じる（拒否する）。エラーに秘密の値・鍵・平文を含めない。
+
+pub enum VaultError {
+  NotFound,
+  Tampered,
+  Crypto,
+  Random,
+  BadName,
+  BadImage,
+}
+
+pub struct Sealed {
+  name: String,
+  version: Int,
+  dek_nonce: Bytes,
+  wrapped_dek: Bytes,
+  nonce: Bytes,
+  sealed: Bytes,
+}
+
+pub struct Vault {
+  kek: Aes256GcmKey,
+  items: List<Sealed>,
+}
+
+fn aad(name: &String, version: Int) -> Bytes
+  intent "名前と版から関連データを作る（別の名前・版へのすり替えを検出するため）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut a = Bytes.new();
+  a.extend(&"kura-v1:".as_bytes());
+  a.extend(&name.as_bytes());
+  a.push(0);
+  let mut w = version;
+  let mut i = 0;
+  while i < 8 {
+    a.push(w % 256);
+    w = w / 256;
+    i = i + 1;
+  }
+  return a;
+}
+
+fn fresh(n: Int) -> Result<Bytes, VaultError>
+  intent "OS の乱数から n バイトを得る"
+  requires none
+  ensures none
+  effects random
+{
+  match random.bytes(n) {
+    Some(b) => {
+      if b.byte_len() != n {
+        return Err(VaultError.Random);
+      }
+      return Ok(b);
+    }
+    None => {
+      return Err(VaultError.Random);
+    }
+  }
+}
+
+fn valid_name(name: &String) -> Bool
+  intent "名前が空でなく、長すぎないか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = name.byte_len();
+  return n > 0 && n <= 256;
+}
+
+fn find(items: &List<Sealed>, name: &String) -> Option<Int>
+  intent "名前に一致する項目の位置を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < items.len() {
+    match items.get(i) {
+      Some(it) => {
+        if it.name == name {
+          return Some(i);
+        }
+      }
+      None => {
+        return None;
+      }
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+// 範囲: KEK で DEK を包み、DEK で秘密を暗号化した 1 項目を作る。
+fn seal_item(kek: &Aes256GcmKey, name: &String, version: Int, secret: &Secret) -> Result<Sealed, VaultError>
+  intent "秘密を新しい DEK で暗号化し、DEK を KEK で包んだ項目を作る"
+  requires none
+  ensures none
+  effects random
+{
+  let dek_bytes = fresh(32)?;
+  let dek_nonce = fresh(12)?;
+  let nonce = fresh(12)?;
+  let dek_secret = Secret.from_bytes(dek_bytes.clone());
+  let wrap_nonce = Nonce96.from_slice(&dek_nonce).map_err(|e| VaultError.Crypto)?;
+  let wrapped = aes256_gcm_seal(&kek, wrap_nonce, &aad(&name, version), &dek_secret).map_err(|e| VaultError.Crypto)?;
+  let dek = Aes256GcmKey.from_secret(Secret.from_bytes(dek_bytes)).map_err(|e| VaultError.Crypto)?;
+  let item_nonce = Nonce96.from_slice(&nonce).map_err(|e| VaultError.Crypto)?;
+  let sealed = aes256_gcm_seal(&dek, item_nonce, &aad(&name, version), &secret).map_err(|e| VaultError.Crypto)?;
+  return Ok(Sealed { name: name.clone(), version: version, dek_nonce: dek_nonce, wrapped_dek: wrapped, nonce: nonce, sealed: sealed });
+}
+
+fn copy_item(it: &Sealed) -> Sealed
+  intent "項目の複製を作る（一覧に set・remove が無いため、置き換えは作り直しで行う）"
+  requires none
+  ensures none
+  effects none
+{
+  return Sealed { name: it.name.clone(), version: it.version, dek_nonce: it.dek_nonce.clone(), wrapped_dek: it.wrapped_dek.clone(), nonce: it.nonce.clone(), sealed: it.sealed.clone() };
+}
+
+// 範囲: 項目から DEK を取り出して鍵にする（KEK で DEK のタグを検証する。名前・版の AAD が合わなければ改変として拒否する）。
+fn open_dek(kek: &Aes256GcmKey, it: &Sealed) -> Result<Aes256GcmKey, VaultError>
+  intent "KEK で包まれた DEK を開いて鍵にする（失敗は改変として拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = Nonce96.from_slice(&it.dek_nonce).map_err(|e| VaultError.Tampered)?;
+  let dek_secret = aes256_gcm_open(&kek, &n, &aad(&it.name, it.version), &it.wrapped_dek).map_err(|e| VaultError.Tampered)?;
+  return Aes256GcmKey.from_secret(dek_secret).map_err(|e| VaultError.Tampered);
+}
+
+struct Field {
+  data: Bytes,
+  next: Int,
+}
+
+fn put_field(out: &mut Bytes, b: &Bytes)
+  intent "長さ（4 バイト）付きで 1 欄を書く"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u32_be(b.byte_len());
+  out.extend(&b);
+}
+
+fn get_field(img: &Bytes, off: Int) -> Result<Field, VaultError>
+  intent "長さ付きの 1 欄を読む（範囲外は不正な像として拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = img.read_u32_be(off).ok_or(VaultError.BadImage)?;
+  let start = off + 4;
+  if n < 0 || n > img.byte_len() - start {
+    return Err(VaultError.BadImage);
+  }
+  let d = img.slice(start, start + n).map_err(|e| VaultError.BadImage)?;
+  return Ok(Field { data: d, next: start + n });
+}
+
+fn int_of(b: &Bytes) -> Result<Int, VaultError>
+  intent "4 バイトの版を整数に戻す"
+  requires none
+  ensures none
+  effects none
+{
+  if b.byte_len() != 4 {
+    return Err(VaultError.BadImage);
+  }
+  return b.read_u32_be(0).ok_or(VaultError.BadImage);
+}
+
+impl Vault {
+  // 範囲: 32 バイトの KEK で空の保管庫を作る。長さが違えば拒否する。
+  pub fn new(kek: Secret) -> Result<Vault, VaultError>
+    intent "KEK から空の保管庫を作る"
+    requires none
+    ensures none
+    effects none
+  {
+    let key = Aes256GcmKey.from_secret(kek).map_err(|e| VaultError.Crypto)?;
+    return Ok(Vault { kek: key, items: List.new() });
+  }
+
+  // 範囲: 秘密を名前で保管する（書き込み）。同じ名前なら版を進め、新しい DEK とノンスで作り直す。版を返す。
+  pub fn put(self: &mut Vault, name: &String, secret: Secret) -> Result<Int, VaultError>
+    intent "秘密を名前で保管する（値を読み出す入口は作らない）"
+    requires none
+    ensures none
+    effects random
+  {
+    if !valid_name(&name) {
+      return Err(VaultError.BadName);
+    }
+    let mut version = 1;
+    match find(&self.items, &name) {
+      Some(i) => {
+        match self.items.get(i) {
+          Some(prev) => {
+            version = prev.version + 1;
+          }
+          None => {
+            return Err(VaultError.NotFound);
+          }
+        }
+      }
+      None => {
+        version = 1;
+      }
+    }
+    let fresh_item = seal_item(&self.kek, &name, version, &secret)?;
+    let mut kept = List.new();
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(it) => {
+          if it.name != name {
+            kept.push(copy_item(&it));
+          }
+        }
+        None => {
+          return Err(VaultError.NotFound);
+        }
+      }
+      i = i + 1;
+    }
+    kept.push(fresh_item);
+    self.items = kept;
+    return Ok(version);
+  }
+
+  // 範囲: 保管庫の暗号化済みの像を返す（平文・KEK・DEK は含まない）。
+  pub fn to_bytes(self: &Vault) -> Bytes
+    intent "暗号化済みの保管庫の像を返す（平文は含まれない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = Bytes.new();
+    out.extend(&"KURA1".as_bytes());
+    out.push_u32_be(self.items.len());
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(it) => {
+          put_field(&mut out, &it.name.as_bytes());
+          let mut v = Bytes.new();
+          v.push_u32_be(it.version);
+          put_field(&mut out, &v);
+          put_field(&mut out, &it.dek_nonce);
+          put_field(&mut out, &it.wrapped_dek);
+          put_field(&mut out, &it.nonce);
+          put_field(&mut out, &it.sealed);
+        }
+        None => {
+          return out;
+        }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+
+  // 範囲: 像から保管庫を復元する。形式の誤りは拒否する（改変の検出は使用時の GCM 検証）。
+  pub fn from_bytes(kek: Secret, img: &Bytes) -> Result<Vault, VaultError>
+    intent "像から保管庫を復元する（不正な像は拒否する）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut v = Vault.new(kek)?;
+    let magic = img.slice(0, 5).map_err(|e| VaultError.BadImage)?;
+    if magic != "KURA1".as_bytes() {
+      return Err(VaultError.BadImage);
+    }
+    let count = img.read_u32_be(5).ok_or(VaultError.BadImage)?;
+    let mut off = 9;
+    let mut k = 0;
+    while k < count {
+      let f_name = get_field(&img, off)?;
+      let f_ver = get_field(&img, f_name.next)?;
+      let f_dn = get_field(&img, f_ver.next)?;
+      let f_wd = get_field(&img, f_dn.next)?;
+      let f_n = get_field(&img, f_wd.next)?;
+      let f_s = get_field(&img, f_n.next)?;
+      let name = f_name.data.to_string_utf8().map_err(|e| VaultError.BadImage)?;
+      if !valid_name(&name) {
+        return Err(VaultError.BadImage);
+      }
+      let ver = int_of(&f_ver.data)?;
+      v.items.push(Sealed { name: name, version: ver, dek_nonce: f_dn.data, wrapped_dek: f_wd.data, nonce: f_n.data, sealed: f_s.data });
+      off = f_s.next;
+      k = k + 1;
+    }
+    if off != img.byte_len() {
+      return Err(VaultError.BadImage);
+    }
+    return Ok(v);
+  }
+
+  pub fn contains(self: &Vault, name: &String) -> Bool
+    intent "名前の秘密があるか（値は返さない）"
+    requires none
+    ensures none
+    effects none
+  {
+    return match find(&self.items, &name) {
+      Some(i) => true,
+      None => false,
+    };
+  }
+
+  pub fn count(self: &Vault) -> Int
+    intent "保管している秘密の数"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.items.len();
+  }
+
+  // 範囲: 名前の秘密を鍵にして HMAC-SHA256 を計算する（使用。秘密は呼び出し元へ出ない。出るのは認証子だけ）。
+  pub fn hmac(self: &Vault, name: &String, message: &Bytes) -> Result<Bytes, VaultError>
+    intent "保管した秘密で HMAC-SHA256 を計算して認証子だけを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    match find(&self.items, &name) {
+      None => {
+        return Err(VaultError.NotFound);
+      }
+      Some(i) => {
+        match self.items.get(i) {
+          None => {
+            return Err(VaultError.NotFound);
+          }
+          Some(it) => {
+            let dek = open_dek(&self.kek, &it)?;
+            let n = Nonce96.from_slice(&it.nonce).map_err(|e| VaultError.Tampered)?;
+            let secret = aes256_gcm_open(&dek, &n, &aad(&it.name, it.version), &it.sealed).map_err(|e| VaultError.Tampered)?;
+            let mac = hmac_sha256(&secret, &message);
+            return Ok(mac.expose());
+          }
+        }
+      }
+    }
+  }
+}
