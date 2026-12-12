@@ -73,21 +73,13 @@ fn is_tampered(r: Result<Bytes, VaultError>) -> Bool
   ensures none
   effects none
 {
-  match r {
-    Err(e) => {
-      match e {
-        VaultError.Tampered => {
-          return true;
-        }
-        _ => {
-          return false;
-        }
-      }
-    }
-    Ok(b) => {
-      return false;
-    }
-  }
+  return match r {
+    Err(e) => match e {
+      VaultError.Tampered => true,
+      _ => false,
+    },
+    Ok(b) => false,
+  };
 }
 
 pub fn main() -> Int
@@ -179,7 +171,9 @@ fn run() -> Result<Int, Int>
     Err(e) => {
       match e {
         VaultError.NotFound => {}
-        _ => { return Err(16); }
+        _ => {
+          return Err(16);
+        }
       }
     }
     Ok(m) => {
@@ -207,7 +201,9 @@ fn run() -> Result<Int, Int>
   match img.slice(0, img.byte_len() - 3) {
     Ok(short) => {
       match Vault.from_bytes(kek(), &short) {
-        Ok(x) => { return Err(22); }
+        Ok(x) => {
+          return Err(22);
+        }
         Err(e) => {}
       }
     }

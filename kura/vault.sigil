@@ -320,14 +320,10 @@ impl Vault {
     ensures none
     effects none
   {
-    match find(&self.items, &name) {
-      Some(i) => {
-        return true;
-      }
-      None => {
-        return false;
-      }
-    }
+    return match find(&self.items, &name) {
+      Some(i) => true,
+      None => false,
+    };
   }
 
   pub fn count(self: &Vault) -> Int
