@@ -1,4 +1,6 @@
 """K12a のダミー状態像で KPEN1 と要求簿を独立に読み比べる。"""
+from export_readers_k15a import pending_show, invalid
+
 import io
 import os
 import resource
@@ -85,6 +87,7 @@ with TemporaryDirectory() as folder:
     verify(root)
     empty = d / "empty"
     subprocess.check_call(export + [empty])
+    pending_show(cli, empty, [])
     assert read_export(empty.read_bytes()) == original(before)[0] == []
     assert state.read_bytes() == before
     verify(root)
@@ -109,12 +112,24 @@ with TemporaryDirectory() as folder:
     assert out.stat().st_mode & 0o777 == 0o600
     data = out.read_bytes()
     assert read_export(data) == rows
+    shown = pending_show(cli, out, rows)
+    invalid(cli, "pending-show", out, [
+        (bad, "bad_export") for bad in (
+            data[:13] + bytes(4) + data[17:],
+            data[:17] + b"\xff" + data[18:],
+            data.replace(b"pending", b"xending", 1),
+            data[:-8] + b"\x80" + data[-7:],
+            data[:13]
+            + (257).to_bytes(4, "big") + b"x" * 257 + data[17+len(rows[0][1].encode()):],
+        )
+    ])
     assert state.read_bytes() == before
     verify(d)
     for secret in [b"dummy-k12a-bin-secret-VAL", b"dummy-k12a-bin-arg1", b"dummy-new-arg",
                    token_hash, reg.read_bytes(), app.read_bytes(),
                    *((root / f).read_bytes() for f in ("reg", "app", "kek", "sk"))]:
-        assert secret not in data and sha256(secret).digest() not in data
+        assert secret not in data + shown and sha256(secret).digest() not in data + shown
+    assert all(sha256(shown[i:i+32]).digest() != token_hash for i in range(len(shown)-31))
     assert all(sha256(data[i:i+32]).digest() != token_hash for i in range(len(data)-31))
 
     for bad in (b"KPEN2" + data[5:], data[:-1], data + b"x", data[:13] + bytes(4) + data[17:],
@@ -163,3 +178,4 @@ with TemporaryDirectory() as folder:
     subprocess.check_call([cli, "pending-export", short, key, d / "expired"])
     expired, = read_export((d / "expired").read_bytes())
     assert expired[:5] == (1, "agent", "pay", 1, b"pending") and expired[5] <= now
+    pending_show(cli, d / "expired", [expired], expired=True)
