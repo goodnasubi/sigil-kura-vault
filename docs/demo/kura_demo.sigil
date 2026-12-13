@@ -1,0 +1,313 @@
+module docs.demo.kura_demo
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.audit.AuditLog;
+use kura.gate.Gate;
+use kura.gate.GateError;
+use kura.gate.op_spec;
+use kura.gate.request;
+use kura.vault.Vault;
+
+// Kura のデモ（docs/demo/README.md の手順で使う）。K1 保管・K3 操作代行・K2 監査を 1 回の実行で一周する。
+// 値はすべてダミー。本物の鍵や秘密を入れない。
+// 実際のネットワーク呼び出しは未実装なので、「宛先からの応答」は手で作ったバイト列で代用する。
+
+fn kek() -> Secret
+  intent "デモ用の鍵暗号鍵（KEK）。本物の鍵ではない 32 バイト"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 1);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn dummy_key() -> Bytes
+  intent "デモ用のダミーの API キー（本物ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  return "DUMMY-KEY-not-a-real-secret-0000".as_bytes();
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn digit(d: Int) -> Int
+  intent "0〜15 を 16 進の 1 文字の文字コードにする"
+  requires none
+  ensures none
+  effects none
+{
+  if d < 10 {
+    return 48 + d;
+  }
+  return 87 + d;
+}
+
+fn hex(b: &Bytes) -> String
+  intent "バイト列を 16 進の文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let v = b.get(i).unwrap_or(0);
+    out.push(digit(v / 16));
+    out.push(digit(v % 16));
+    i = i + 1;
+  }
+  return out.to_string_utf8().unwrap_or("?");
+}
+
+fn int_text(n: Int) -> String
+  intent "0 以上の整数を 10 進の文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  if n <= 0 {
+    return "0";
+  }
+  let mut rev = Bytes.new();
+  let mut w = n;
+  while w > 0 {
+    rev.push(48 + w % 10);
+    w = w / 10;
+  }
+  let mut out = Bytes.new();
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out.to_string_utf8().unwrap_or("?");
+}
+
+fn line(label: &String, value: &String)
+  intent "「見出し: 値」の 1 行を表示する"
+  requires none
+  ensures none
+  effects console
+{
+  let b = label.as_bytes().concat(&": ".as_bytes()).concat(&value.as_bytes());
+  console.log(&b.to_string_utf8().unwrap_or("?"));
+}
+
+fn yes_no(b: Bool) -> String
+  intent "真偽を「はい」「いいえ」にする"
+  requires none
+  ensures none
+  effects none
+{
+  if b {
+    return "はい";
+  }
+  return "いいえ";
+}
+
+fn outcome(r: &Result<Bytes, GateError>) -> String
+  intent "操作ゲートの結果を短い文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(m) => "許可（認証子を受け取った）",
+    Err(e) => match e {
+      GateError.BadRequest => "拒否 BadRequest（依頼の形が不正）",
+      GateError.UnknownOp => "拒否 UnknownOp（仕様に無い操作）",
+      GateError.Destination => "拒否 Destination（宛先が仕様と違う）",
+      GateError.NeedsApproval => "拒否 NeedsApproval（有効な承認が無い）",
+      GateError.OverLimit => "拒否 OverLimit（回数の上限を超えた）",
+      GateError.NoSecret => "拒否 NoSecret（秘密が無い）",
+      GateError.AuditFailed => "拒否 AuditFailed（監査に記録できない）",
+      GateError.ExecFailed => "拒否 ExecFailed（実行に失敗）",
+    },
+  };
+}
+
+pub fn main() -> Int
+  intent "Kura の K1 保管・K3 操作代行・K2 監査を一周して表示する（0 なら最後まで期待どおり）"
+  requires none
+  ensures none
+  effects console, random
+{
+  match run() {
+    Ok(n) => {
+      return n;
+    }
+    Err(c) => {
+      line(&"期待と違う結果になった検査の番号", &int_text(c));
+      return c;
+    }
+  }
+}
+
+fn run() -> Result<Int, Int>
+  intent "デモの各段を順に実行して表示する。期待と違えば段の番号を Err で返す"
+  requires none
+  ensures none
+  effects console, random
+{
+  console.log(&"== 1. 秘密を預ける（K1）");
+  let name = "demo/api-key";
+  let mut v = Vault.new(kek()).map_err(|e| 1)?;
+  let ver = v.put(&name, Secret.from_bytes(dummy_key())).map_err(|e| 2)?;
+  line(&"預けた名前", &name);
+  line(&"版", &int_text(ver));
+  line(&"保管している数", &int_text(v.count()));
+  let img = v.to_bytes();
+  let leaked = contains_sub(&img, &dummy_key());
+  line(&"保存像（to_bytes）に平文が入っているか", &yes_no(leaked));
+  if leaked {
+    return Err(3);
+  }
+
+  console.log(&"");
+  console.log(&"== 2. AI に中身を見せずに操作を代行させる（K3a）");
+  let mut g = Gate.new();
+  // 人間が書く操作の仕様: 宛先・メソッド・パス・使う秘密・回数の上限・承認の要否
+  if !g.add_op(op_spec(&"charge", 1, &"api.example.test", &"POST", &"/v1/charge", &name, 2, false)) {
+    return Err(4);
+  }
+  if !g.add_op(op_spec(&"refund", 1, &"api.example.test", &"POST", &"/v1/refund", &name, 5, true)) {
+    return Err(5);
+  }
+  console.log(&"人間が仕様を登録: charge（承認不要・上限 2 回）、refund（承認が要る）");
+  // エージェントが送るのは、操作名・宛先・引数だけ。秘密の名前も値も送らない
+  let args = "amount=100&currency=JPY".as_bytes();
+  let first = g.run(&v, &request(&"agent-1", &"charge", &"api.example.test", &"POST", &"/v1/charge", &args));
+  line(&"agent-1 が charge を依頼", &outcome(&first));
+  match first {
+    Ok(m) => {
+      line(&"エージェントが受け取ったもの（HMAC-SHA256 の認証子）", &hex(&m));
+      line(&"その中に秘密の値が入っているか", &yes_no(contains_sub(&m, &dummy_key())));
+      if contains_sub(&m, &dummy_key()) {
+        return Err(6);
+      }
+    }
+    Err(e) => {
+      return Err(7);
+    }
+  }
+  let evil = g.run(&v, &request(&"agent-1", &"charge", &"evil.example.test", &"POST", &"/v1/charge", &args));
+  line(&"宛先を evil.example.test に差し替えて依頼", &outcome(&evil));
+  let unknown = g.run(&v, &request(&"agent-1", &"export-key", &"api.example.test", &"GET", &"/v1/key", &args));
+  line(&"仕様に無い操作 export-key を依頼", &outcome(&unknown));
+  let refund = g.run(&v, &request(&"agent-1", &"refund", &"api.example.test", &"POST", &"/v1/refund", &args));
+  line(&"承認なしで refund を依頼", &outcome(&refund));
+  let second = g.run(&v, &request(&"agent-1", &"charge", &"api.example.test", &"POST", &"/v1/charge", &args));
+  line(&"charge を 2 回目", &outcome(&second));
+  let third = g.run(&v, &request(&"agent-1", &"charge", &"api.example.test", &"POST", &"/v1/charge", &args));
+  line(&"charge を 3 回目", &outcome(&third));
+  if outcome(&evil) != outcome(&Err(GateError.Destination)) || outcome(&unknown) != outcome(&Err(GateError.UnknownOp)) || outcome(&refund) != outcome(&Err(GateError.NeedsApproval)) || outcome(&third) != outcome(&Err(GateError.OverLimit)) {
+    return Err(8);
+  }
+  match second {
+    Ok(m) => {}
+    Err(e) => {
+      return Err(9);
+    }
+  }
+
+  console.log(&"");
+  console.log(&"== 3. 承認つきの操作（K4a の核。承認の経路はまだ無いので、承認簿を直接使う）");
+  let mut book = ApprovalBook.new();
+  let token = book.issue(&"alice", &"agent-1", &"refund", 1, &args, 1000).map_err(|e| 10)?;
+  console.log(&"人間 alice が、agent-1 の refund（この引数・期限 1000）を 1 回だけ承認した");
+  let approved = g.run_approved(&v, &request(&"agent-1", &"refund", &"api.example.test", &"POST", &"/v1/refund", &args), &mut book, &token, 100);
+  line(&"承認を付けて refund を依頼（時刻 100）", &outcome(&approved));
+  let reused = g.run_approved(&v, &request(&"agent-1", &"refund", &"api.example.test", &"POST", &"/v1/refund", &args), &mut book, &token, 101);
+  line(&"同じ承認をもう一度使う", &outcome(&reused));
+  match approved {
+    Ok(m) => {}
+    Err(e) => {
+      return Err(11);
+    }
+  }
+  if outcome(&reused) != outcome(&Err(GateError.NeedsApproval)) {
+    return Err(12);
+  }
+
+  console.log(&"");
+  console.log(&"== 4. 応答の検閲（K3b-1。宛先からの応答は手で作った値で代用）");
+  let response = "{\"status\":\"ok\",\"echo\":\"".as_bytes().concat(&dummy_key()).concat(&"\"}".as_bytes());
+  let censored = v.censor(&response).map_err(|e| 13)?;
+  line(&"検閲後にエージェントへ返す応答", &censored.to_string_utf8().unwrap_or("?"));
+  if contains_sub(&censored, &dummy_key()) {
+    return Err(14);
+  }
+
+  console.log(&"");
+  console.log(&"== 5. 監査記録を確認する（K2）");
+  line(&"記録の数（拒否も含む）", &int_text(g.audit_len()));
+  let mut i = 0;
+  while i < g.audit_len() {
+    match g.audit_op_at(i) {
+      Some(op) => {
+        line(&int_text(i).as_bytes().concat(&" 番目の操作".as_bytes()).to_string_utf8().unwrap_or("?"), &op);
+      }
+      None => {
+        return Err(15);
+      }
+    }
+    i = i + 1;
+  }
+  let aimg = g.audit_bytes();
+  line(&"監査の像に秘密の値が入っているか", &yes_no(contains_sub(&aimg, &dummy_key())));
+  line(&"監査の像に引数の値そのものが入っているか", &yes_no(contains_sub(&aimg, &args)));
+  if contains_sub(&aimg, &dummy_key()) || contains_sub(&aimg, &args) {
+    return Err(16);
+  }
+  let log = AuditLog.from_bytes(&aimg).map_err(|e| 17)?;
+  line(&"像から復元した記録のハッシュ連鎖は無傷か", &yes_no(log.is_intact()));
+  line(&"末尾のハッシュ（切り詰めの検出に使う）", &hex(&log.head()));
+  // 先頭の記録の行為者名（21 バイト目から）を 1 バイト書き換える
+  let mut bad = aimg.clone();
+  let c = bad.get(21).unwrap_or(0);
+  bad.set(21, (c + 1) % 256).map_err(|e| 18)?;
+  let tampered = match AuditLog.from_bytes(&bad) {
+    Ok(l) => false,
+    Err(e) => true,
+  };
+  line(&"記録を 1 バイト書き換えた像を復元すると拒否されるか", &yes_no(tampered));
+  if !tampered {
+    return Err(19);
+  }
+
+  console.log(&"");
+  console.log(&"デモは最後まで期待どおりに動いた");
+  return Ok(0);
+}
