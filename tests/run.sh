@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -255,10 +255,21 @@ echo "== 23. K7a ローカル常駐サーバー最小版: 実バイナリでの�
 SRV="$KURA_TMP_F/kura-server"; SST="$KURA_TMP_F/srv.state"; SKEK="$KURA_TMP_F/srv.kek"
 head -c 32 /dev/urandom > "$SKEK"
 "$K" init "$SST" "$SKEK" 600 >/dev/null
-if "$SRV" "$SST" "$SKEK" 0.0.0.0 0 >"$KURA_TMP_F/err_host" 2>&1; then echo "0.0.0.0 待ち受けが成功した" >&2; exit 1; fi
+echo "== K7b 承認資格の起動検査と決定経路の分離"
+APPROVAL="$KURA_TMP_F/approval"
+(umask 077; printf 'dummy-srv-approval-%013d' 1 > "$APPROVAL")
+(umask 077; printf short > "$KURA_TMP_F/short")
+install -m 0644 "$APPROVAL" "$KURA_TMP_F/public"
+install -m 0600 "$SKEK" "$KURA_TMP_F/key_copy"
+for invalid in "$KURA_TMP_F/missing" "$KURA_TMP_F/short" "$KURA_TMP_F/public" "$KURA_TMP_F/key_copy" "$SKEK"; do
+  if timeout 5 "$SRV" "$SST" "$SKEK" "$invalid" 0 >"$KURA_TMP_F/err_auth" 2>&1; then exit 1; fi
+  grep -qx bad_approval_file "$KURA_TMP_F/err_auth"
+  if grep -qx listening "$KURA_TMP_F/err_auth"; then exit 1; fi
+done
+if "$SRV" "$SST" "$SKEK" "$APPROVAL" 0.0.0.0 0 >"$KURA_TMP_F/err_host" 2>&1; then echo "0.0.0.0 待ち受けが成功した" >&2; exit 1; fi
 grep -qx host_not_loopback "$KURA_TMP_F/err_host"
-if "$SRV" "$KURA_TMP_F/missing.state" "$SKEK" 127.0.0.1 0 >"$KURA_TMP_F/err_miss" 2>&1; then echo "不存在状態ファイルで起動が成功した" >&2; exit 1; fi
-"$SRV" "$SST" "$SKEK" 127.0.0.1 0 >"$KURA_TMP_F/srv.out" 2>"$KURA_TMP_F/srv.err" &
+if "$SRV" "$KURA_TMP_F/missing.state" "$SKEK" "$APPROVAL" 127.0.0.1 0 >"$KURA_TMP_F/err_miss" 2>&1; then echo "不存在状態ファイルで起動が成功した" >&2; exit 1; fi
+"$SRV" "$SST" "$SKEK" "$APPROVAL" 127.0.0.1 0 >"$KURA_TMP_F/srv.out" 2>"$KURA_TMP_F/srv.err" &
 SRV_PID=$!
 trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C" "$KURA_TMP_D" "$KURA_TMP_E" "$KURA_TMP_F"' EXIT
 SRV_PORT=""
@@ -283,10 +294,23 @@ curl -sS -f --data-binary $'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes
 grep -qx ok "$KURA_TMP_F/r2"
 curl -sS -f --data-binary $'agent-1\npay\n127.0.0.1:9\nPOST\n/v1/pay\ndummy-srv-arg-K7A-SMOKE' "http://127.0.0.1:${SRV_PORT}/v1/call" >"$KURA_TMP_F/r3"
 grep -qx pending "$KURA_TMP_F/r3"
-CODE_SELF="$(curl -sS -o "$KURA_TMP_F/r_self" -w '%{http_code}' --data-binary $'allow\nagent-1\n' "http://127.0.0.1:${SRV_PORT}/v1/requests/1/decide")"
+cp "$SST" "$KURA_TMP_F/before"
+for verdict in allow reject; do
+  for kind in missing wrong; do
+    {
+      if [ "$kind" = wrong ]; then printf 'dummy-srv-approval-%013d\n' 2; fi
+      printf '%s\nalice\n' "$verdict"
+    } | curl -sS -o "$KURA_TMP_F/r_${kind}_${verdict}" -w '%{http_code}\n' --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/requests/1/decide" | grep -qx 403
+    grep -qx approval_required "$KURA_TMP_F/r_${kind}_${verdict}"
+    cmp "$SST" "$KURA_TMP_F/before"
+  done
+done
+curl -fsS "http://127.0.0.1:${SRV_PORT}/v1/requests/1" >"$KURA_TMP_F/r_pending"
+grep -qx pending "$KURA_TMP_F/r_pending"
+CODE_SELF="$({ cat "$APPROVAL"; printf '\nallow\nagent-1\n'; } | curl -sS -o "$KURA_TMP_F/r_self" -w '%{http_code}' --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/requests/1/decide")"
 [ "$CODE_SELF" = "403" ] || { echo "自己承認が 403 でない: $CODE_SELF" >&2; exit 1; }
 grep -qx self_approval "$KURA_TMP_F/r_self"
-curl -sS -f --data-binary $'allow\nalice\n' "http://127.0.0.1:${SRV_PORT}/v1/requests/1/decide" >"$KURA_TMP_F/r4"
+{ cat "$APPROVAL"; printf '\nallow\nalice\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/requests/1/decide" >"$KURA_TMP_F/r4"
 grep -qx approved "$KURA_TMP_F/r4"
 curl -sS -f "http://127.0.0.1:${SRV_PORT}/v1/audit" >"$KURA_TMP_F/r5"
 grep -qx intact "$KURA_TMP_F/r5"
