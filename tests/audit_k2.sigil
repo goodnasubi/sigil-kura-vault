@@ -52,6 +52,18 @@ fn flip(img: &Bytes, pos: Int) -> Bytes
   return c;
 }
 
+fn kind_is_ok(log: &AuditLog) -> Bool
+  intent "画像にして復元した結果が、元と同じ画像になるか"
+  requires none
+  ensures none
+  effects none
+{
+  return match AuditLog.from_bytes(&log.to_bytes()) {
+    Ok(back) => back.to_bytes() == log.to_bytes(),
+    Err(e) => false,
+  };
+}
+
 fn kind_is(r: Result<AuditLog, AuditError>, want: Int) -> Bool
   intent "復元の結果が拒否で、種類が want（1 = BadImage、2 = Broken）か"
   requires none
@@ -257,8 +269,30 @@ fn run() -> Result<Int, Int>
     }
     Err(e) => {}
   }
+  match guard.append(&"agent-1", &"op", 4294967296, &"none", &"x".as_bytes()) {
+    Ok(n) => {
+      return Err(33);
+    }
+    Err(e) => {}
+  }
+  match guard.append(&"agent-1", &"op", -1, &"none", &"x".as_bytes()) {
+    Ok(n) => {
+      return Err(34);
+    }
+    Err(e) => {}
+  }
   if guard.to_bytes() != before {
     return Err(32);
+  }
+  // 4 バイトで表せる最大の仕様版は記録でき、往復で同じになる
+  match guard.append(&"agent-1", &"op", 4294967295, &"none", &"x".as_bytes()) {
+    Ok(n) => {}
+    Err(e) => {
+      return Err(35);
+    }
+  }
+  if !kind_is_ok(&guard) {
+    return Err(36);
   }
   return Err(0);
 }

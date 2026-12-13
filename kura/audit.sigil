@@ -173,14 +173,14 @@ impl AuditLog {
     };
   }
 
-  // 範囲: 1 件追記する。引数の値は受け取って SHA-256 にするだけで保存しない。名前・操作・承認が空・長すぎなら拒否する。記録の番号を返す。
+  // 範囲: 1 件追記する。引数の値は受け取って SHA-256 にするだけで保存しない。名前・操作・承認が空・長すぎ、または仕様版が 0 未満・4 バイト（4294967295）超なら拒否する。記録の番号を返す。
   pub fn append(self: &mut AuditLog, actor: &String, op: &String, spec_version: Int, approval: &String, args: &Bytes) -> Result<Int, AuditError>
     intent "操作を 1 件追記する（引数は SHA-256 だけを残し、値は残さない）"
     requires none
     ensures none
     effects none
   {
-    if !valid_text(&actor) || !valid_text(&op) || !valid_text(&approval) || spec_version < 0 {
+    if !valid_text(&actor) || !valid_text(&op) || !valid_text(&approval) || spec_version < 0 || spec_version > 4294967295 {
       return Err(AuditError.BadField);
     }
     let seq = self.entries.len();
