@@ -1417,6 +1417,175 @@ fn cmd_rotate_signing_key(args: &List<String>) -> Result<CliResult, CliResult>
   return res;
 }
 
+fn ensure_absent(path: &String) -> Result<Bool, CliResult>
+  intent "書き出し先に何も無いことを確かめる（既にあれば already_exists、存在しないことを確認できない失敗は io で拒否。既存ファイルは上書きしない）"
+  requires none
+  ensures none
+  effects fs
+{
+  let probe = OpenOptions.new().read(true).follow_symlinks(false);
+  match probe.open(&Path.new(&path)) {
+    Ok(f) => {
+      let c = f.close();
+      return Err(rejected(&"already_exists"));
+    }
+    Err(e) => {
+      return match e {
+        IoError.NotFound(p) => Ok(true),
+        _ => Err(rejected(&"io")),
+      };
+    }
+  }
+}
+
+fn restore_reason(e: &EntryError) -> String
+  intent "復元の拒否理由を固定の語へ写す（保管庫の復号・認証に失敗したものは、誤った鍵か保管庫の改変か区別できないため key_mismatch）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EntryError.BadVault => "key_mismatch",
+    EntryError.BadImage => "bad_backup_file",
+    EntryError.Truncated => "bad_backup_file",
+    EntryError.TrailingData => "bad_backup_file",
+    EntryError.BadGate => "bad_backup_file",
+    EntryError.BadApprovals => "bad_backup_file",
+    EntryError.BadRequests => "bad_backup_file",
+    EntryError.BadAudit => "bad_backup_file",
+    EntryError.Inconsistent => "bad_backup_file",
+    _ => reason_of(&e),
+  };
+}
+
+fn cmd_backup_locked(state_path: &String, kek: Secret, out_path: &String) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で状態像を鍵で検証してから、暗号化したままの像を 0600 で原子的に書き出す（既存ファイルは上書きしない。状態像は変えず、監査記録も追記しない）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  let u_absent = ensure_absent(&out_path)?;
+  let img = entry.to_bytes();
+  write_atomic_0600(&Path.new(&out_path), &img).map_err(|e| rejected(&"io"))?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_backup(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "backup: 状態像を鍵で検証したうえで、暗号化したままの像をバックアップファイルへ書き出す（秘密・鍵・資格の平文は含まれず、読み出す経路も無い）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if args.len() != 4 {
+    return Err(usage());
+  }
+  let state_path = arg_at(&args, 1);
+  let kek_path = arg_at(&args, 2);
+  let out_path = arg_at(&args, 3);
+  if state_path.byte_len() == 0 || kek_path.byte_len() == 0 || out_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  if out_path == state_path || out_path == kek_path {
+    return Err(rejected(&"bad_output_file"));
+  }
+  let kek = load_kek(&kek_path)?;
+  let lock = acquire_state_lock(&state_path)?;
+  let res = cmd_backup_locked(&state_path, kek, &out_path);
+  release_state_lock(lock);
+  return res;
+}
+
+fn cmd_restore_locked(backup_path: &String, kek: Secret, dest_path: &String, has_pub: Bool, pub_path: &String, has_gate_cp: Bool, gate_cp_path: &String, has_app_cp: Bool, app_cp_path: &String) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で、復元先の不在確認・バックアップの形式／完全性／鍵の検証・確認点との整合（巻き戻し検出）・復元の監査記録を済ませてから、新しい状態像を 0600 で原子的に書き出す"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let u_absent = ensure_absent(&dest_path)?;
+  let img = read_bounded(&Path.new(&backup_path)).map_err(|e| rejected(&"bad_backup_file"))?;
+  let mut entry = KuraEntry.from_bytes(kek, &img).map_err(|e| rejected(&restore_reason(&e)))?;
+  // 確認点（gate / approval）が渡されたときは、復元像の監査ログが確認点の正当な延長（確認点の件数位置までが同じ履歴）であることを要求する。
+  // 確認点より古い像・別履歴・切り詰められた像は拒否し、確認点より新しい正常な像は受理する。
+  if has_pub {
+    let public = load_pubkey(&pub_path)?;
+    if has_gate_cp {
+      let point = read_existing_checkpoint_file(&gate_cp_path)?;
+      let u_count = entry.verify_audit_checkpoint(side_of(true), &point, &public).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+    }
+    if has_app_cp {
+      let point = read_existing_checkpoint_file(&app_cp_path)?;
+      let u_count = entry.verify_audit_checkpoint(side_of(false), &point, &public).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+    }
+  }
+  let u_seq = entry.record_restore().map_err(|e| rejected(&reason_of(&e)))?;
+  entry.save_file(&Path.new(&dest_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_restore(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "restore: バックアップを検証して新しい状態像ファイルへ復元する（既存の状態像は上書きしない。確認点を渡すと巻き戻しを拒否する）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let n = args.len();
+  if n < 4 {
+    return Err(usage());
+  }
+  let backup_path = arg_at(&args, 1);
+  let kek_path = arg_at(&args, 2);
+  let dest_path = arg_at(&args, 3);
+  if backup_path.byte_len() == 0 || kek_path.byte_len() == 0 || dest_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  let mut has_pub = false;
+  let mut pub_path = "".clone();
+  let mut has_gate_cp = false;
+  let mut gate_cp_path = "".clone();
+  let mut has_app_cp = false;
+  let mut app_cp_path = "".clone();
+  let mut i = 4;
+  while i < n {
+    let tok = arg_at(&args, i);
+    if i + 1 >= n {
+      return Err(usage());
+    }
+    let val = arg_at(&args, i + 1);
+    if val.byte_len() == 0 || val == "--pubkey" || val == "--gate" || val == "--approval" {
+      return Err(usage());
+    }
+    if tok == "--pubkey" && !has_pub {
+      has_pub = true;
+      pub_path = val;
+    } else if tok == "--gate" && !has_gate_cp {
+      has_gate_cp = true;
+      gate_cp_path = val;
+    } else if tok == "--approval" && !has_app_cp {
+      has_app_cp = true;
+      app_cp_path = val;
+    } else {
+      return Err(usage());
+    }
+    i = i + 2;
+  }
+  // 確認点の検証には固定した公開鍵が要る。公開鍵だけ・確認点だけの指定は使い方の誤り。
+  if has_pub != (has_gate_cp || has_app_cp) {
+    return Err(usage());
+  }
+  if dest_path == backup_path || dest_path == kek_path {
+    return Err(rejected(&"bad_output_file"));
+  }
+  if has_pub && (dest_path == pub_path || (has_gate_cp && dest_path == gate_cp_path) || (has_app_cp && dest_path == app_cp_path)) {
+    return Err(rejected(&"bad_output_file"));
+  }
+  let kek = load_kek(&kek_path)?;
+  let lock = acquire_state_lock(&dest_path)?;
+  let res = cmd_restore_locked(&backup_path, kek, &dest_path, has_pub, &pub_path, has_gate_cp, &gate_cp_path, has_app_cp, &app_cp_path);
+  release_state_lock(lock);
+  return res;
+}
+
 pub fn needs_input(args: &List<String>) -> Bool
   intent "このコマンドが標準入力（秘密・仕様・依頼の引数）を読むか"
   requires none
@@ -1469,6 +1638,12 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
   }
   if cmd == "rotate-signing-key" {
     return cmd_rotate_signing_key(&args);
+  }
+  if cmd == "backup" {
+    return cmd_backup(&args);
+  }
+  if cmd == "restore" {
+    return cmd_restore(&args);
   }
   return Err(usage());
 }
