@@ -11,6 +11,8 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/audit_k2.sigil
 "$SIGIL" check --root . kura/gate.sigil
 "$SIGIL" check --root . tests/gate_k3a.sigil
+"$SIGIL" check --root . kura/approval.sigil
+"$SIGIL" check --root . tests/approval_k4a.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
@@ -49,7 +51,7 @@ echo "K2 も全て通った"
 echo "== 6. K3a 操作ゲート: 公開 API の面（ADR 0001 決定 2・決定 3）"
 gspec="$("$SIGIL" spec --root . kura/gate.sigil)"
 gmethods="$(printf '%s\n' "$gspec" | sed -n 's/^メソッド \(Gate\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-gwant="Gate.add_op Gate.audit_bytes Gate.audit_len Gate.audit_op_at Gate.calls Gate.new Gate.run "
+gwant="Gate.add_op Gate.audit_bytes Gate.audit_len Gate.audit_op_at Gate.calls Gate.new Gate.run Gate.run_approved "
 if [ "$gmethods" != "$gwant" ]; then
   echo "操作ゲートの公開メソッドの集合が想定と違う: [$gmethods] (想定 [$gwant])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さず、監査に記録できない場合に実行しないことを確認して想定を更新すること" >&2
@@ -64,3 +66,18 @@ echo "ok: 操作ゲートの公開メソッド = $gmethods"
 echo "== 7. K3a 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
 "$SIGIL" --root . --allow random tests/gate_k3a.sigil
 echo "K3a も全て通った"
+
+echo "== 9. K4a 承認: 公開 API の面（ADR 0001 決定 2）"
+pspec="$("$SIGIL" spec --root . kura/approval.sigil)"
+pmethods="$(printf '%s\n' "$pspec" | sed -n 's/^メソッド \(ApprovalBook\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+pwant="ApprovalBook.image ApprovalBook.issue ApprovalBook.len ApprovalBook.new ApprovalBook.redeem "
+if [ "$pmethods" != "$pwant" ]; then
+  echo "承認簿の公開メソッドの集合が想定と違う: [$pmethods] (想定 [$pwant])" >&2
+  echo "新しい公開メソッドを足すときは、トークンを返さず、単回使用・内容への結び付けを壊さないことを確認して想定を更新すること" >&2
+  exit 1
+fi
+echo "ok: 承認簿の公開メソッド = $pmethods"
+
+echo "== 10. K4a 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+"$SIGIL" --root . --allow random tests/approval_k4a.sigil
+echo "K4a も全て通った"
