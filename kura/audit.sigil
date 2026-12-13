@@ -1,0 +1,331 @@
+module kura.audit
+  targets server
+  trust none
+
+// Kura K2: 監査ログ（最小の核。ADR 0001 決定 2・決定 5）。
+// - 追記のみ。各記録に直前の記録の SHA-256 を含めて連鎖させ、改変・削除・並べ替えを検出する。
+// - 記録に入れるのは「誰が・何を・どの仕様の版で・どの承認で」と引数の SHA-256 だけ。秘密の値も引数の値そのものも入れない。
+// - 失敗は閉じる。記録できない（名前が不正）・像が不正・連鎖が壊れている、のいずれも拒否する。
+// - 末尾の切り詰めは、連鎖だけでは検出できない（後ろの記録が消えても残りの連鎖は整合する）。
+//   呼び出し側が持つ先頭のハッシュ（`head`）と照合する `matches_head` で検出する。署名つきの確認点は K2 の範囲外（未決）。
+
+pub enum AuditError {
+  BadField,
+  BadImage,
+  Broken,
+}
+
+pub struct Entry {
+  seq: Int,
+  actor: String,
+  op: String,
+  spec_version: Int,
+  approval: String,
+  args_digest: Bytes,
+  prev: Bytes,
+  hash: Bytes,
+}
+
+pub struct AuditLog {
+  entries: List<Entry>,
+}
+
+fn zero_hash() -> Bytes
+  intent "最初の記録の直前として使う 32 バイトの 0"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(0);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn valid_text(s: &String) -> Bool
+  intent "名前・操作・承認の文字列が空でなく、長すぎないか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = s.byte_len();
+  return n > 0 && n <= 256;
+}
+
+fn put_field(out: &mut Bytes, b: &Bytes)
+  intent "長さ（4 バイト）付きで 1 欄を書く"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u32_be(b.byte_len());
+  out.extend(&b);
+}
+
+struct Field {
+  data: Bytes,
+  next: Int,
+}
+
+fn get_field(img: &Bytes, off: Int) -> Result<Field, AuditError>
+  intent "長さ付きの 1 欄を読む（範囲外は不正な像として拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = img.read_u32_be(off).ok_or(AuditError.BadImage)?;
+  let start = off + 4;
+  if n < 0 || n > img.byte_len() - start {
+    return Err(AuditError.BadImage);
+  }
+  let d = img.slice(start, start + n).map_err(|e| AuditError.BadImage)?;
+  return Ok(Field { data: d, next: start + n });
+}
+
+fn int_of(b: &Bytes) -> Result<Int, AuditError>
+  intent "4 バイトを整数に戻す"
+  requires none
+  ensures none
+  effects none
+{
+  if b.byte_len() != 4 {
+    return Err(AuditError.BadImage);
+  }
+  return b.read_u32_be(0).ok_or(AuditError.BadImage);
+}
+
+fn body_bytes(seq: Int, actor: &String, op: &String, spec_version: Int, approval: &String, args_digest: &Bytes, prev: &Bytes) -> Bytes
+  intent "ハッシュの入力にする記録の正規形（欄ごとに長さ付き。ハッシュ自身は含めない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&"kura-audit-v1:".as_bytes());
+  let mut s = Bytes.new();
+  s.push_u32_be(seq);
+  put_field(&mut out, &s);
+  put_field(&mut out, &actor.as_bytes());
+  put_field(&mut out, &op.as_bytes());
+  let mut v = Bytes.new();
+  v.push_u32_be(spec_version);
+  put_field(&mut out, &v);
+  put_field(&mut out, &approval.as_bytes());
+  put_field(&mut out, &args_digest);
+  put_field(&mut out, &prev);
+  return out;
+}
+
+fn entry_hash(e: &Entry) -> Bytes
+  intent "記録の内容から、その記録のハッシュを計算し直す"
+  requires none
+  ensures none
+  effects none
+{
+  return sha256(&body_bytes(e.seq, &e.actor, &e.op, e.spec_version, &e.approval, &e.args_digest, &e.prev));
+}
+
+fn copy_entry(e: &Entry) -> Entry
+  intent "記録の複製を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Entry { seq: e.seq, actor: e.actor.clone(), op: e.op.clone(), spec_version: e.spec_version, approval: e.approval.clone(), args_digest: e.args_digest.clone(), prev: e.prev.clone(), hash: e.hash.clone() };
+}
+
+impl AuditLog {
+  pub fn new() -> AuditLog
+    intent "空の監査ログを作る"
+    requires none
+    ensures none
+    effects none
+  {
+    return AuditLog { entries: List.new() };
+  }
+
+  pub fn len(self: &AuditLog) -> Int
+    intent "記録の数"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.entries.len();
+  }
+
+  // 範囲: 末尾の記録のハッシュ。空なら 32 バイトの 0。呼び出し側が持っておき、`matches_head` で末尾の切り詰めを検出する。
+  pub fn head(self: &AuditLog) -> Bytes
+    intent "末尾の記録のハッシュ（空なら 32 バイトの 0）"
+    requires none
+    ensures none
+    effects none
+  {
+    let n = self.entries.len();
+    if n == 0 {
+      return zero_hash();
+    }
+    return match self.entries.get(n - 1) {
+      Some(e) => e.hash.clone(),
+      None => zero_hash(),
+    };
+  }
+
+  // 範囲: 1 件追記する。引数の値は受け取って SHA-256 にするだけで保存しない。名前・操作・承認が空・長すぎなら拒否する。記録の番号を返す。
+  pub fn append(self: &mut AuditLog, actor: &String, op: &String, spec_version: Int, approval: &String, args: &Bytes) -> Result<Int, AuditError>
+    intent "操作を 1 件追記する（引数は SHA-256 だけを残し、値は残さない）"
+    requires none
+    ensures none
+    effects none
+  {
+    if !valid_text(&actor) || !valid_text(&op) || !valid_text(&approval) || spec_version < 0 {
+      return Err(AuditError.BadField);
+    }
+    let seq = self.entries.len();
+    let prev = self.head();
+    let digest = sha256(&args);
+    let hash = sha256(&body_bytes(seq, &actor, &op, spec_version, &approval, &digest, &prev));
+    self.entries.push(Entry { seq: seq, actor: actor.clone(), op: op.clone(), spec_version: spec_version, approval: approval.clone(), args_digest: digest, prev: prev, hash: hash });
+    return Ok(seq);
+  }
+
+  // 範囲: 連鎖を先頭から確かめ、最初に壊れた位置を返す。壊れていなければ None。
+  pub fn first_broken(self: &AuditLog) -> Option<Int>
+    intent "連鎖を確かめ、最初に壊れた記録の位置を返す（壊れていなければ None）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut expect_prev = zero_hash();
+    let mut i = 0;
+    while i < self.entries.len() {
+      match self.entries.get(i) {
+        Some(e) => {
+          if e.seq != i || e.prev != expect_prev || e.hash != entry_hash(&e) || e.args_digest.byte_len() != 32 {
+            return Some(i);
+          }
+          expect_prev = e.hash.clone();
+        }
+        None => {
+          return Some(i);
+        }
+      }
+      i = i + 1;
+    }
+    return None;
+  }
+
+  pub fn is_intact(self: &AuditLog) -> Bool
+    intent "連鎖が壊れていないか"
+    requires none
+    ensures none
+    effects none
+  {
+    return match self.first_broken() {
+      Some(i) => false,
+      None => true,
+    };
+  }
+
+  pub fn matches_head(self: &AuditLog, expected: &Bytes) -> Bool
+    intent "連鎖が壊れておらず、末尾のハッシュが呼び出し側の持つ値と一致するか（末尾の切り詰めの検出）"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.is_intact() && self.head() == expected;
+  }
+
+  // 範囲: 記録の操作名を位置で読む（監査の閲覧用。秘密・引数の値は元から持たない）。
+  pub fn op_at(self: &AuditLog, i: Int) -> Option<String>
+    intent "位置の記録の操作名"
+    requires none
+    ensures none
+    effects none
+  {
+    return match self.entries.get(i) {
+      Some(e) => Some(e.op.clone()),
+      None => None,
+    };
+  }
+
+  pub fn to_bytes(self: &AuditLog) -> Bytes
+    intent "監査ログの像を返す（追記済みの記録をそのまま。秘密・引数の値は含まれない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = Bytes.new();
+    out.extend(&"KAUD1".as_bytes());
+    out.push_u32_be(self.entries.len());
+    let mut i = 0;
+    while i < self.entries.len() {
+      match self.entries.get(i) {
+        Some(e) => {
+          let mut s = Bytes.new();
+          s.push_u32_be(e.seq);
+          put_field(&mut out, &s);
+          put_field(&mut out, &e.actor.as_bytes());
+          put_field(&mut out, &e.op.as_bytes());
+          let mut v = Bytes.new();
+          v.push_u32_be(e.spec_version);
+          put_field(&mut out, &v);
+          put_field(&mut out, &e.approval.as_bytes());
+          put_field(&mut out, &e.args_digest);
+          put_field(&mut out, &e.prev);
+          put_field(&mut out, &e.hash);
+        }
+        None => {
+          return out;
+        }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+
+  // 範囲: 像から復元し、連鎖を確かめる。形式の誤り・連鎖の破れは拒否する（失敗は閉じる）。
+  pub fn from_bytes(img: &Bytes) -> Result<AuditLog, AuditError>
+    intent "像から監査ログを復元する（不正な像・壊れた連鎖は拒否する）"
+    requires none
+    ensures none
+    effects none
+  {
+    let magic = img.slice(0, 5).map_err(|e| AuditError.BadImage)?;
+    if magic != "KAUD1".as_bytes() {
+      return Err(AuditError.BadImage);
+    }
+    let count = img.read_u32_be(5).ok_or(AuditError.BadImage)?;
+    let mut log = AuditLog.new();
+    let mut off = 9;
+    let mut k = 0;
+    while k < count {
+      let f_seq = get_field(&img, off)?;
+      let f_actor = get_field(&img, f_seq.next)?;
+      let f_op = get_field(&img, f_actor.next)?;
+      let f_ver = get_field(&img, f_op.next)?;
+      let f_appr = get_field(&img, f_ver.next)?;
+      let f_args = get_field(&img, f_appr.next)?;
+      let f_prev = get_field(&img, f_args.next)?;
+      let f_hash = get_field(&img, f_prev.next)?;
+      let actor = f_actor.data.to_string_utf8().map_err(|e| AuditError.BadImage)?;
+      let op = f_op.data.to_string_utf8().map_err(|e| AuditError.BadImage)?;
+      let approval = f_appr.data.to_string_utf8().map_err(|e| AuditError.BadImage)?;
+      if !valid_text(&actor) || !valid_text(&op) || !valid_text(&approval) {
+        return Err(AuditError.BadImage);
+      }
+      log.entries.push(Entry { seq: int_of(&f_seq.data)?, actor: actor, op: op, spec_version: int_of(&f_ver.data)?, approval: approval, args_digest: f_args.data, prev: f_prev.data, hash: f_hash.data });
+      off = f_hash.next;
+      k = k + 1;
+    }
+    if off != img.byte_len() {
+      return Err(AuditError.BadImage);
+    }
+    if !log.is_intact() {
+      return Err(AuditError.Broken);
+    }
+    return Ok(log);
+  }
+}
