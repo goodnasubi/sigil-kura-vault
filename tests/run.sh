@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -193,7 +193,7 @@ echo "K5b も全て通った"
 echo "== 16. K6a 入口の核: 公開 API の面（秘密を読み出す入口が無い。ADR 0001 決定 2）"
 espec="$("$SIGIL" spec --root . kura/entry.sigil)"
 emethods="$(printf '%s\n' "$espec" | sed -n 's/^メソッド \(KuraEntry\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.matches_credentials KuraEntry.matches_signing_pubkey KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.record_restore KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.resign_audit_checkpoint KuraEntry.rotate_credentials KuraEntry.rotate_kek KuraEntry.rotate_signing_key KuraEntry.save_file KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
+ewant="KuraEntry.audit_export KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.matches_credentials KuraEntry.matches_signing_pubkey KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.record_restore KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.resign_audit_checkpoint KuraEntry.rotate_credentials KuraEntry.rotate_kek KuraEntry.rotate_signing_key KuraEntry.save_file KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
 if [ "$emethods" != "$ewant" ]; then
   echo "入口の公開メソッドの集合が想定と違う: [$emethods] (想定 [$ewant])" >&2
   echo "新しい公開メソッドを足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
@@ -219,9 +219,9 @@ if [ "$cfuncs" != "$cwant" ]; then
   echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
   exit 1
 fi
-# コマンド名の分岐は固定の 14 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+# コマンド名の分岐は固定の 15 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
 cmds="$(sed -n 's/^  if cmd == "\([a-z-]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
-ccmds="audit backup call checkpoint decide init put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
+ccmds="audit audit-export backup call checkpoint decide init put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
 if [ "$cmds" != "$ccmds" ]; then
   echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
   exit 1
@@ -952,9 +952,12 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 [ -n "$DPORT" ] || { echo "K12a サーバーの待ち受けポートが取得できない" >&2; exit 1; }
-if grep -qE 'record_restore|"backup"|"restore"|kura-cli (backup|restore)' kura/server.sigil kura/server_main.sigil kura/client.sigil kura/client_main.sigil; then
-  echo "サーバーまたはクライアントにバックアップ・復元の経路が現れた" >&2; exit 1
+if grep -qE 'audit_export|audit-export|record_restore|"backup"|"restore"|kura-cli (backup|restore)' kura/server.sigil kura/server_main.sigil kura/client.sigil kura/client_main.sigil; then
+  echo "サーバーまたはクライアントに監査書き出し・バックアップ・復元の経路が現れた" >&2; exit 1
 fi
+if "$K" audit-export "$DST" "$DKEK" "$KD/export_srv" >"$KD/export_busy" 2>&1; then exit 1; fi
+grep -qx busy "$KD/export_busy"
+[ ! -e "$KD/export_srv" ]
 if "$K" backup "$DST" "$DKEK" "$KD/bk_srv" >"$KD/o_srv_busy" 2>&1; then echo "サーバー稼働中の backup が成功した" >&2; exit 1; fi
 grep -qx busy "$KD/o_srv_busy"
 kill "$SRVD_PID" 2>/dev/null || true
@@ -997,3 +1000,6 @@ assert b"admin:restore" in blobs[1]
 assert b"admin:restore" not in blobs[0]
 PYEOF7
 echo "K12a 実バイナリの一周も通った"
+
+echo "== 34. K13a 監査記録の書き出し"
+python3 tests/audit_export_k13a.py "$K" "$KD"

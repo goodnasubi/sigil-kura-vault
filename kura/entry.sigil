@@ -692,6 +692,27 @@ impl KuraEntry {
     return count_denied(&self.log);
   }
 
+  // ADR 0007。KAUD2 の版と上限（5 + 8 バイト）を除いた件数・記録だけを使う。
+  pub fn audit_export(self: &KuraEntry) -> Result<Bytes, EntryError>
+    intent "両連鎖を検証し、gate と approval の監査記録だけを KEXP1 にまとめる"
+    requires none
+    ensures none
+    effects none
+  {
+    let gate = self.gate.audit_bytes();
+    let approval = self.log.to_bytes();
+    if !intact(&gate) || !self.log.is_intact() {
+      return Err(EntryError.BadAudit);
+    }
+    let mut out = Bytes.new();
+    out.extend(&"KEXP1".as_bytes());
+    let g = gate.slice(13, gate.byte_len()).map_err(|e| EntryError.BadAudit)?;
+    let a = approval.slice(13, approval.byte_len()).map_err(|e| EntryError.BadAudit)?;
+    out.extend(&g);
+    out.extend(&a);
+    return Ok(out);
+  }
+
   // 範囲: 2 本の監査ログの件数・連鎖の完全性・先頭ハッシュだけを返す（記録の中身は返さない）。
   pub fn audit_summary(self: &KuraEntry) -> AuditSummary
     intent "監査ログの完全性の要約を返す"
