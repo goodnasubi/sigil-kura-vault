@@ -1,0 +1,199 @@
+module kura.approval
+  targets server
+  trust none
+
+// Kura K4a: 承認の核（ADR 0001 決定 1 の A3・決定 2）。
+// - 承認は操作の内容に結び付く: 行為者・操作名・仕様の版・引数の SHA-256。1 つでも違えば使えない。
+// - 単回使用。使った承認は再び使えない。内容の不一致では消費しない（すり替えの試行で本物の承認を潰されない）。
+// - 期限つき。呼び出し側が渡す `now`（整数の秒）と比べる。時刻源は呼び出し側（信頼基盤）の責任で、この部品は時計を読まない。
+// - トークンは 32 バイトの乱数。承認簿には SHA-256 だけを持ち、簿からトークンは復元できない。
+// - 承認者と行為者が同じなら発行しない（エージェントが自分で承認しない）。
+// - 承認の経路（通知・画面）、承認者の本人確認（rune-auth）、簿の永続は範囲外。
+
+pub enum ApprovalError {
+  BadField,
+  SelfApproval,
+  Random,
+  Unknown,
+  Used,
+  Expired,
+  Mismatch,
+}
+
+pub struct Approval {
+  token_hash: Bytes,
+  approver: String,
+  actor: String,
+  op: String,
+  spec_version: Int,
+  args_digest: Bytes,
+  expires_at: Int,
+  used: Bool,
+}
+
+pub struct ApprovalBook {
+  items: List<Approval>,
+}
+
+fn valid_text(s: &String) -> Bool
+  intent "名前の文字列が空でなく、長すぎないか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = s.byte_len();
+  return n > 0 && n <= 256;
+}
+
+fn find(items: &List<Approval>, hash: &Bytes) -> Option<Int>
+  intent "トークンのハッシュに一致する承認の位置を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < items.len() {
+    match items.get(i) {
+      Some(a) => {
+        if a.token_hash == hash {
+          return Some(i);
+        }
+      }
+      None => {
+        return None;
+      }
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn with_used(items: &List<Approval>, at: Int) -> List<Approval>
+  intent "位置 at の承認を使用済みにした一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    match items.get(i) {
+      Some(a) => {
+        let mut c = a.clone();
+        if i == at {
+          c.used = true;
+        }
+        out.push(c);
+      }
+      None => {
+        return out;
+      }
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+impl ApprovalBook {
+  pub fn new() -> ApprovalBook
+    intent "空の承認簿を作る"
+    requires none
+    ensures none
+    effects none
+  {
+    return ApprovalBook { items: List.new() };
+  }
+
+  pub fn len(self: &ApprovalBook) -> Int
+    intent "承認の数（使用済みを含む）"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.items.len();
+  }
+
+  // 範囲: 承認を 1 件発行し、トークンを返す（承認者の経路にだけ渡す）。承認者と行為者が同じ、欄が不正、期限が負なら発行しない。
+  pub fn issue(self: &mut ApprovalBook, approver: &String, actor: &String, op: &String, spec_version: Int, args: &Bytes, expires_at: Int) -> Result<Bytes, ApprovalError>
+    intent "操作の内容に結び付いた単回の承認を発行する（トークンは簿に残さない）"
+    requires none
+    ensures none
+    effects random
+  {
+    if !valid_text(&approver) || !valid_text(&actor) || !valid_text(&op) || spec_version < 0 || spec_version > 4294967295 || expires_at < 0 {
+      return Err(ApprovalError.BadField);
+    }
+    if approver == actor {
+      return Err(ApprovalError.SelfApproval);
+    }
+    let token = match random.bytes(32) {
+      Some(b) => b,
+      None => Bytes.new(),
+    };
+    if token.byte_len() != 32 {
+      return Err(ApprovalError.Random);
+    }
+    self.items.push(Approval { token_hash: sha256(&token), approver: approver.clone(), actor: actor.clone(), op: op.clone(), spec_version: spec_version, args_digest: sha256(&args), expires_at: expires_at, used: false });
+    return Ok(token);
+  }
+
+  // 範囲: トークンを内容と照合し、合えば使用済みにして承認者の名前を返す。無い・使用済み・期限切れ・内容の不一致は使えない（不一致・期限切れ・不明では消費しない）。
+  pub fn redeem(self: &mut ApprovalBook, token: &Bytes, actor: &String, op: &String, spec_version: Int, args: &Bytes, now: Int) -> Result<String, ApprovalError>
+    intent "承認を内容と照合して単回だけ使い、承認者の名前を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut at = 0;
+    match find(&self.items, &sha256(&token)) {
+      Some(i) => {
+        at = i;
+      }
+      None => {
+        return Err(ApprovalError.Unknown);
+      }
+    }
+    let a = match self.items.get(at) {
+      Some(x) => x.clone(),
+      None => Approval { token_hash: Bytes.new(), approver: "", actor: "", op: "", spec_version: 0, args_digest: Bytes.new(), expires_at: 0, used: true },
+    };
+    if a.used {
+      return Err(ApprovalError.Used);
+    }
+    if now >= a.expires_at {
+      return Err(ApprovalError.Expired);
+    }
+    if a.actor != actor || a.op != op || a.spec_version != spec_version || a.args_digest != sha256(&args) {
+      return Err(ApprovalError.Mismatch);
+    }
+    self.items = with_used(&self.items, at);
+    return Ok(a.approver);
+  }
+
+  // 範囲: 簿の内容の像（試験・保存の確認用）。トークン自体は含まず、SHA-256 だけが入る。
+  pub fn image(self: &ApprovalBook) -> Bytes
+    intent "承認簿の内容を連結した像を返す（トークンは含まない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = Bytes.new();
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(a) => {
+          out.extend(&a.token_hash);
+          out.extend(&a.approver.as_bytes());
+          out.extend(&a.actor.as_bytes());
+          out.extend(&a.op.as_bytes());
+          out.extend(&a.args_digest);
+        }
+        None => {
+          return out;
+        }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+}

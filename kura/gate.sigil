@@ -2,6 +2,7 @@ module kura.gate
   targets server
   trust none
 
+use kura.approval.ApprovalBook;
 use kura.audit.AuditLog;
 use kura.vault.Vault;
 
@@ -193,9 +194,22 @@ impl Gate {
     return true;
   }
 
-  // 範囲: 依頼を判定し、許可なら監査へ追記してから署名して認証子を返す。拒否も記録する（記録できない拒否は拒否のまま）。
+  // 範囲: 承認なしで依頼を判定する。承認が要る操作は常に拒否する（K3a と同じ）。
   pub fn run(self: &mut Gate, vault: &Vault, req: &Request) -> Result<Bytes, GateError>
-    intent "依頼を判定し、実行の前に監査へ記録し、許可された操作だけを署名で実行する"
+    intent "承認なしで依頼を判定して実行する（承認が要る操作は拒否する）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut empty = ApprovalBook.new();
+    return self.run_approved(&vault, &req, &mut empty, &Bytes.new(), 0);
+  }
+
+  // 範囲: 依頼を判定し、許可なら監査へ追記してから署名して認証子を返す。承認が要る操作は、内容に結び付いた有効な承認（トークン）があるときだけ実行する。
+  // 順序: 仕様・宛先 → 上限 → 秘密 → 承認（使うのは最後）→ 監査への記録 → 回数 → 署名。記録できなければ実行しない（承認は使われたままになる。安全側）。
+  // 承認が無い・使用済み・期限切れ・内容の不一致は、どれも NeedsApproval で拒否し、記録する。now は呼び出し側が渡す（時刻源は信頼基盤の側）。
+  pub fn run_approved(self: &mut Gate, vault: &Vault, req: &Request, book: &mut ApprovalBook, token: &Bytes, now: Int) -> Result<Bytes, GateError>
+    intent "依頼を判定し、必要なら承認を使い、実行の前に監査へ記録し、許可された操作だけを署名で実行する"
     requires none
     ensures none
     effects none
@@ -221,10 +235,6 @@ impl Gate {
       deny(&mut self.log, &req, spec.version, &"denied:destination");
       return Err(GateError.Destination);
     }
-    if spec.approval_required {
-      deny(&mut self.log, &req, spec.version, &"denied:needs_approval");
-      return Err(GateError.NeedsApproval);
-    }
     let used = used_at(&self.used, at);
     if used >= spec.max_calls {
       deny(&mut self.log, &req, spec.version, &"denied:over_limit");
@@ -234,7 +244,19 @@ impl Gate {
       deny(&mut self.log, &req, spec.version, &"denied:no_secret");
       return Err(GateError.NoSecret);
     }
-    match self.log.append(&req.actor, &req.op, spec.version, &"none", &req.args) {
+    let mut approver = "none";
+    if spec.approval_required {
+      match book.redeem(&token, &req.actor, &req.op, spec.version, &req.args, now) {
+        Ok(who) => {
+          approver = who;
+        }
+        Err(e) => {
+          deny(&mut self.log, &req, spec.version, &"denied:needs_approval");
+          return Err(GateError.NeedsApproval);
+        }
+      }
+    }
+    match self.log.append(&req.actor, &req.op, spec.version, &approver, &req.args) {
       Ok(n) => {}
       Err(e) => {
         return Err(GateError.AuditFailed);
