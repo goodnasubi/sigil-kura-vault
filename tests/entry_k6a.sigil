@@ -509,7 +509,7 @@ fn test_basic(target: &String, hits: &Atomic<Int>) -> Result<KuraEntry, Int>
   intent "仕様登録・代行実行・検閲・拒否（ネットワークへ出ない）・承認要求の登録と決定・単回使用を確かめ、最終状態の入口を返す"
   requires none
   ensures none
-  effects clock, net.client, random, task.share, task.spawn, task.suspend
+  effects clock, net.client, random, task
 {
   let mut e = build_entry(&target)?;
   // 仕様の登録: 同名は上書きできない・欄が不正な仕様は拒否される
@@ -776,7 +776,7 @@ fn test_persist(e: &KuraEntry, target: &String, base: &Path) -> Result<Bool, Int
   intent "保存・復元: 0600・往復・復元後の保証・拒否（失敗は閉じる）"
   requires none
   ensures none
-  effects clock, net.client, random, fs, task.spawn, task.suspend
+  effects clock, fs, net.client, random, task.spawn, task.suspend
 {
   let path = base.join(&"entry.kent");
   let img = e.to_bytes();
@@ -953,7 +953,7 @@ fn run_client(target: &String, hits: &Atomic<Int>, base: &Path) -> Result<Int, I
   intent "ローカル受け口に対する K6a の全検査を実行する"
   requires none
   ensures none
-  effects clock, net.client, random, fs, task.share, task.spawn, task.suspend
+  effects clock, fs, net.client, random, task
 {
   test_create_rules()?;
   test_gate_image()?;

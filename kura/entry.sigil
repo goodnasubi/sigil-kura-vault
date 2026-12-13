@@ -351,14 +351,10 @@ impl KuraEntry {
     ensures none
     effects random
   {
-    match self.vault.put(&name, value) {
-      Ok(n) => {
-        return Ok(true);
-      }
-      Err(e) => {
-        return Err(EntryError.VaultFailed);
-      }
-    }
+    return match self.vault.put(&name, value) {
+      Ok(n) => Ok(true),
+      Err(e) => Err(EntryError.VaultFailed),
+    };
   }
 
   // 範囲: 操作の仕様を登録する（人間側の入口）。欄が足りない仕様・同名の仕様は登録しない（上書きできない）。
@@ -395,14 +391,10 @@ impl KuraEntry {
       None => {}
     }
     if !needs_approval {
-      match self.gate.call_http(&self.vault, &req, timeout_ms) {
-        Ok(reply) => {
-          return Ok(CallOutcome.Done(reply));
-        }
-        Err(e) => {
-          return Err(map_gate_error(e));
-        }
-      }
+      return match self.gate.call_http(&self.vault, &req, timeout_ms) {
+        Ok(reply) => Ok(CallOutcome.Done(reply)),
+        Err(e) => Err(map_gate_error(e)),
+      };
     }
     let digest = sha256(&req.args);
     let mut approved_id = 0;
@@ -457,14 +449,10 @@ impl KuraEntry {
       }
       None => {}
     }
-    match self.queue.submit_audited(&mut self.log, &req.actor, &req.op, version, &req.args, now + self.ttl) {
-      Ok(r) => {
-        return Ok(CallOutcome.Pending(r.request_id));
-      }
-      Err(e) => {
-        return Err(map_audited_error(e));
-      }
-    }
+    return match self.queue.submit_audited(&mut self.log, &req.actor, &req.op, version, &req.args, now + self.ttl) {
+      Ok(r) => Ok(CallOutcome.Pending(r.request_id)),
+      Err(e) => Err(map_audited_error(e)),
+    };
   }
 
   // 範囲: 承認者が待ちの要求を許可（approve = true）または却下する。行為者本人は決定できない。決定は監査ログへ直接追記し、記録できなければ成立させない。
