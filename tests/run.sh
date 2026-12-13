@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -193,7 +193,7 @@ echo "K5b も全て通った"
 echo "== 16. K6a 入口の核: 公開 API の面（秘密を読み出す入口が無い。ADR 0001 決定 2）"
 espec="$("$SIGIL" spec --root . kura/entry.sigil)"
 emethods="$(printf '%s\n' "$espec" | sed -n 's/^メソッド \(KuraEntry\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.matches_credentials KuraEntry.matches_signing_pubkey KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.resign_audit_checkpoint KuraEntry.rotate_credentials KuraEntry.rotate_kek KuraEntry.rotate_signing_key KuraEntry.save_file KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
+ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.matches_credentials KuraEntry.matches_signing_pubkey KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.record_restore KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.resign_audit_checkpoint KuraEntry.rotate_credentials KuraEntry.rotate_kek KuraEntry.rotate_signing_key KuraEntry.save_file KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
 if [ "$emethods" != "$ewant" ]; then
   echo "入口の公開メソッドの集合が想定と違う: [$emethods] (想定 [$ewant])" >&2
   echo "新しい公開メソッドを足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
@@ -219,9 +219,9 @@ if [ "$cfuncs" != "$cwant" ]; then
   echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
   exit 1
 fi
-# コマンド名の分岐は固定の 12 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+# コマンド名の分岐は固定の 14 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
 cmds="$(sed -n 's/^  if cmd == "\([a-z-]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
-ccmds="audit call checkpoint decide init put register requests rotate-credentials rotate-kek rotate-signing-key status "
+ccmds="audit backup call checkpoint decide init put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
 if [ "$cmds" != "$ccmds" ]; then
   echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
   exit 1
@@ -904,3 +904,96 @@ assert b"admin:rotate_signing_key" in state
 PYEOF5
 echo "K11b 実バイナリの一周も通った"
 
+echo "== 33. K12a バックアップ・復元の核: 実行試験と実バイナリ一周"
+KURA_TMP_K="$KURA_TMP_G/k12a"; mkdir -p "$KURA_TMP_K"
+KURA_TEST_DIR="$KURA_TMP_K" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* --allow fs.read="$KURA_TMP_K" --allow fs.write="$KURA_TMP_K" tests/backup_restore_k12a.sigil
+echo "K12a 実行試験も全て通った"
+KD="$KURA_TMP_G/k12a_bin"; mkdir -p "$KD/stdir" "$KD/rdir"
+DST="$KD/stdir/state"; DKEK="$KD/kek"; DKEK2="$KD/kek2"; DREG="$KD/reg"; DAPP="$KD/app"; DSK="$KD/sk"; DPUB="$KD/pub"
+DCP_G="$KD/gate.cp"; DCP_A="$KD/approval.cp"; DBK="$KD/backup.bin"; DRST="$KD/rdir/restored"
+(umask 077; head -c 32 /dev/urandom > "$DKEK")
+(umask 077; head -c 32 /dev/urandom > "$DKEK2")
+(umask 077; printf 'dummy-k12a-bin-reg-%013d' 1 > "$DREG")
+(umask 077; printf 'dummy-k12a-bin-app-%013d' 2 > "$DAPP")
+(umask 077; printf 'dummy-k12a-bin-sk--%013d' 3 > "$DSK")
+"$K" init "$DST" "$DKEK" 600 >/dev/null
+printf 'dummy-k12a-bin-secret-VAL\n' | "$K" put "$DST" "$DKEK" api/demo >/dev/null
+printf 'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n5\nyes\n' | "$K" register "$DST" "$DKEK" >/dev/null
+printf 'dummy-k12a-bin-arg1\n' | "$K" call "$DST" "$DKEK" agent-1 pay 127.0.0.1:9 POST /v1/pay >/dev/null
+"$K" decide "$DST" "$DKEK" 1 allow alice >/dev/null
+"$K" checkpoint pubkey "$DSK" "$DPUB" >/dev/null
+"$K" checkpoint issue "$DST" "$DKEK" "$DSK" gate "$DCP_G" >/dev/null
+"$K" checkpoint issue "$DST" "$DKEK" "$DSK" approval "$DCP_A" >/dev/null
+cp "$DST" "$KD/state.orig"
+# 書き出し: 成功は ok だけ・0600・同じ像・元の状態像は変わらない・既存ファイルは上書きしない
+"$K" backup "$DST" "$DKEK" "$DBK" >"$KD/o_bk"
+[ "$(cat "$KD/o_bk")" = "ok" ] || { echo "backup の出力が ok だけでない" >&2; exit 1; }
+[ "$(stat -c %a "$DBK")" = "600" ] || { echo "バックアップの権限が 0600 でない" >&2; exit 1; }
+cmp "$DST" "$DBK"
+cmp "$DST" "$KD/state.orig"
+if "$K" backup "$DST" "$DKEK" "$DBK" >"$KD/o_bk_exists" 2>&1; then echo "既存のバックアップが上書きされた" >&2; exit 1; fi
+grep -qx already_exists "$KD/o_bk_exists"
+cmp "$DST" "$DBK"
+if "$K" backup "$DST" "$DKEK2" "$KD/bk_wrongkey" >"$KD/o_bk_wk" 2>&1; then echo "誤った鍵でバックアップが成功した" >&2; exit 1; fi
+[ ! -e "$KD/bk_wrongkey" ] || { echo "誤った鍵のバックアップファイルが残った" >&2; exit 1; }
+# 排他ロック保持中（flock）の backup / restore は busy で拒否される
+if flock -x "$KD/stdir/.state.lock" "$K" backup "$DST" "$DKEK" "$KD/bk_busy" >"$KD/o_busy_bk" 2>&1; then echo "ロック保持中の backup が成功した" >&2; exit 1; fi
+grep -qx busy "$KD/o_busy_bk"
+[ ! -e "$KD/bk_busy" ] || { echo "busy の backup がファイルを残した" >&2; exit 1; }
+if flock -x "$KD/rdir/.restored.lock" "$K" restore "$DBK" "$DKEK" "$DRST" >"$KD/o_busy_rs" 2>&1; then echo "ロック保持中の restore が成功した" >&2; exit 1; fi
+grep -qx busy "$KD/o_busy_rs"
+[ ! -e "$DRST" ] || { echo "busy の restore が復元先を残した" >&2; exit 1; }
+# 常駐サーバー稼働中の backup も busy で拒否される
+"$SRV" "$DST" "$DKEK" "$DREG" "$DAPP" 127.0.0.1 0 >"$KD/srv.out" 2>"$KD/srv.err" &
+SRVD_PID=$!
+DPORT=""
+for _ in $(seq 1 50); do
+  if [ "$(wc -l < "$KD/srv.out")" -ge 2 ]; then DPORT="$(sed -n '2p' "$KD/srv.out")"; break; fi
+  sleep 0.1
+done
+[ -n "$DPORT" ] || { echo "K12a サーバーの待ち受けポートが取得できない" >&2; exit 1; }
+if grep -qE 'record_restore|"backup"|"restore"|kura-cli (backup|restore)' kura/server.sigil kura/server_main.sigil kura/client.sigil kura/client_main.sigil; then
+  echo "サーバーまたはクライアントにバックアップ・復元の経路が現れた" >&2; exit 1
+fi
+if "$K" backup "$DST" "$DKEK" "$KD/bk_srv" >"$KD/o_srv_busy" 2>&1; then echo "サーバー稼働中の backup が成功した" >&2; exit 1; fi
+grep -qx busy "$KD/o_srv_busy"
+kill "$SRVD_PID" 2>/dev/null || true
+wait "$SRVD_PID" 2>/dev/null || true
+# 復元: 新しい状態像へ（0600・既存は上書きしない）。確認点つきの復元も通る。復元像で監査確認ができる。
+"$K" restore "$DBK" "$DKEK" "$DRST" --pubkey "$DPUB" --gate "$DCP_G" --approval "$DCP_A" >"$KD/o_rs"
+[ "$(cat "$KD/o_rs")" = "ok" ] || { echo "restore の出力が ok だけでない" >&2; exit 1; }
+[ "$(stat -c %a "$DRST")" = "600" ] || { echo "復元した状態像の権限が 0600 でない" >&2; exit 1; }
+if "$K" restore "$DBK" "$DKEK" "$DRST" >"$KD/o_rs_exists" 2>&1; then echo "既存の状態像へ復元が上書きされた" >&2; exit 1; fi
+grep -qx already_exists "$KD/o_rs_exists"
+"$K" audit "$DRST" "$DKEK" >"$KD/o_audit"
+grep -qx intact "$KD/o_audit"
+# 改変・鍵不一致の復元は拒否され、復元先が残らない
+python3 - "$DBK" "$KD/bk_tamper" <<'PYEOF6'
+import sys
+d = bytearray(open(sys.argv[1], "rb").read())
+d[len(d) // 2] ^= 0xFF
+open(sys.argv[2], "wb").write(bytes(d))
+PYEOF6
+if "$K" restore "$KD/bk_tamper" "$DKEK" "$KD/rdir/rest_tamper" >"$KD/o_tamper" 2>&1; then echo "改変したバックアップが復元された" >&2; exit 1; fi
+[ ! -e "$KD/rdir/rest_tamper" ] || { echo "拒否した復元が復元先を残した" >&2; exit 1; }
+if "$K" restore "$DBK" "$DKEK2" "$KD/rdir/rest_wk" >"$KD/o_rs_wk" 2>&1; then echo "誤った鍵で復元が成功した" >&2; exit 1; fi
+grep -qx key_mismatch "$KD/o_rs_wk"
+[ ! -e "$KD/rdir/rest_wk" ] || { echo "鍵不一致の復元が復元先を残した" >&2; exit 1; }
+# 巻き戻し: 状態像を進めて確認点を取り直すと、古いバックアップの復元は拒否される
+printf 'dummy-k12a-bin-arg2\n' | "$K" call "$DST" "$DKEK" agent-1 pay 127.0.0.1:9 POST /v1/pay >/dev/null
+"$K" decide "$DST" "$DKEK" 2 allow alice >/dev/null
+"$K" checkpoint issue "$DST" "$DKEK" "$DSK" approval "$DCP_A.new" >/dev/null
+if "$K" restore "$DBK" "$DKEK" "$KD/rdir/rest_old" --pubkey "$DPUB" --approval "$DCP_A.new" >"$KD/o_old" 2>&1; then echo "古いバックアップの復元（巻き戻し）が成功した" >&2; exit 1; fi
+[ ! -e "$KD/rdir/rest_old" ] || { echo "巻き戻しの拒否が復元先を残した" >&2; exit 1; }
+# バックアップ・復元像・出力に秘密・鍵・資格の値が含まれない
+python3 - "$DBK" "$DRST" "$DKEK" "$DREG" "$DAPP" "$DSK" "$KD" <<'PYEOF7'
+import glob, sys
+blobs = [open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read()] + [open(f, "rb").read() for f in glob.glob(sys.argv[7] + "/o_*")]
+needles = [b"dummy-k12a-bin-secret-", b"dummy-k12a-bin-arg"] + [open(f, "rb").read() for f in sys.argv[3:7]]
+for n in needles:
+    for b in blobs:
+        assert n not in b, "漏えい検出"
+assert b"admin:restore" in blobs[1]
+assert b"admin:restore" not in blobs[0]
+PYEOF7
+echo "K12a 実バイナリの一周も通った"

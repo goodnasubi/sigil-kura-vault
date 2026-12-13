@@ -169,7 +169,7 @@ fn count_denied(log: &AuditLog) -> Int
 }
 
 fn is_admin_rotate(tag: &String, op: &String) -> Bool
-  intent "承認の監査ログの 1 件が管理更新（KEK・資格・署名鍵）の記録か"
+  intent "承認の監査ログの 1 件が管理更新（KEK・資格・署名鍵）または復元の記録か"
   requires none
   ensures none
   effects none
@@ -183,11 +183,14 @@ fn is_admin_rotate(tag: &String, op: &String) -> Bool
   if tag == "admin:rotate_signing_key" && op == "rotate_signing_key" {
     return true;
   }
+  if tag == "admin:restore" && op == "restore" {
+    return true;
+  }
   return false;
 }
 
 fn count_admin_rotate(log: &AuditLog) -> Int
-  intent "承認の監査ログにある管理更新（KEK・資格・署名鍵）の記録件数"
+  intent "承認の監査ログにある管理更新（KEK・資格・署名鍵）と復元の記録件数"
   requires none
   ensures none
   effects none
@@ -892,6 +895,24 @@ impl KuraEntry {
     let u_seq = self.log.append_digest(&"operator", &"rotate_signing_key", 0, &tag, &digest).map_err(|e| RotateError.AuditFailed)?;
     self.signing_pub_hash = new_pub_hash.clone();
     return Ok(true);
+  }
+
+  // 範囲: バックアップからの復元が成立する直前に、復元の事実を承認の監査ログへ 1 件記録する（ADR 0006）。
+  // 監査ログへ追記できない場合は復元を成立させない。鍵・資格・秘密の値やそのハッシュ、ファイルパスは記録しない。
+  // バックアップの書き出しは状態像を変えないため記録しない（書き出しのたびに像が変わると、確認点とずれる）。
+  pub fn record_restore(self: &mut KuraEntry) -> Result<Int, EntryError>
+    intent "バックアップからの復元の事実を承認の監査ログへ 1 件記録する"
+    requires none
+    ensures none
+    effects none
+  {
+    let tag = "admin:restore";
+    let digest = sha256(&tag.as_bytes());
+    if !self.log.is_intact() {
+      return Err(EntryError.AuditFailed);
+    }
+    let u_can = self.log.can_append(&"operator", &"restore", 0, &tag, &digest).map_err(|e| EntryError.AuditFailed)?;
+    return self.log.append_digest(&"operator", &"restore", 0, &tag, &digest).map_err(|e| EntryError.AuditFailed);
   }
 
   // 範囲: 入口の全状態の像（版つき）を返す。拘束が無い間は KENT1、資格または署名公開鍵の拘束があるときは KENT2 で書き出す。

@@ -1,0 +1,761 @@
+module tests.backup_restore_k12a
+  targets server
+  trust none
+
+use kura.cli.CliResult;
+use kura.cli.Out;
+use kura.cli.run_cli;
+use kura.entry.KuraEntry;
+use kura.storage.read_bounded;
+use kura.storage.write_atomic_0600;
+
+// Kura K12a: バックアップ・復元（kura/cli.sigil の backup / restore、kura/entry.sigil の record_restore）の試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+// 本物の秘密は使わず、ダミー値だけで検証する（ローカル受け口への実接続は行わない）。
+
+fn s(x: &String) -> String
+  intent "文字列の複製"
+  requires none
+  ensures none
+  effects none
+{
+  return x.clone();
+}
+
+fn l1(a: &String) -> List<String>
+  intent "要素 1 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = List.new();
+  v.push(s(&a));
+  return v;
+}
+
+fn l2(a: &String, b: &String) -> List<String>
+  intent "要素 2 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l1(&a);
+  v.push(s(&b));
+  return v;
+}
+
+fn l3(a: &String, b: &String, c: &String) -> List<String>
+  intent "要素 3 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l2(&a, &b);
+  v.push(s(&c));
+  return v;
+}
+
+fn l4(a: &String, b: &String, c: &String, d: &String) -> List<String>
+  intent "要素 4 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l3(&a, &b, &c);
+  v.push(s(&d));
+  return v;
+}
+
+fn l5(a: &String, b: &String, c: &String, d: &String, e: &String) -> List<String>
+  intent "要素 5 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l4(&a, &b, &c, &d);
+  v.push(s(&e));
+  return v;
+}
+
+fn l6(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String) -> List<String>
+  intent "要素 6 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l5(&a, &b, &c, &d, &e);
+  v.push(s(&f));
+  return v;
+}
+
+fn l7(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String) -> List<String>
+  intent "要素 7 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l6(&a, &b, &c, &d, &e, &f);
+  v.push(s(&g));
+  return v;
+}
+
+fn l8(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String) -> List<String>
+  intent "要素 8 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l7(&a, &b, &c, &d, &e, &f, &g);
+  v.push(s(&h));
+  return v;
+}
+
+fn l9(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String, i: &String) -> List<String>
+  intent "要素 9 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l8(&a, &b, &c, &d, &e, &f, &g, &h);
+  v.push(s(&i));
+  return v;
+}
+
+fn l10(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String, i: &String, j: &String) -> List<String>
+  intent "要素 10 の一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l9(&a, &b, &c, &d, &e, &f, &g, &h, &i);
+  v.push(s(&j));
+  return v;
+}
+
+fn l12(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String, i: &String, j: &String, k: &String, m: &String) -> List<String>
+  intent "要素 12 の一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l10(&a, &b, &c, &d, &e, &f, &g, &h, &i, &j);
+  v.push(s(&k));
+  v.push(s(&m));
+  return v;
+}
+
+fn join_path(dir: &String, name: &String) -> String
+  intent "ディレクトリとファイル名をつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = dir.as_bytes();
+  b.push(47);
+  b.extend(&name.as_bytes());
+  return b.to_string_utf8().unwrap_or("".clone());
+}
+
+fn out_word(r: &CliResult, i: Int) -> String
+  intent "出力の i 番目の語（語以外・範囲外は空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Word(w) => w.clone(),
+      _ => "".clone(),
+    },
+    None => "".clone(),
+  };
+}
+
+fn out_num(r: &CliResult, i: Int) -> Int
+  intent "出力の i 番目の数値（数値以外・範囲外は -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Num(n) => n,
+      _ => -1,
+    },
+    None => -1,
+  };
+}
+
+fn out_body(r: &CliResult, i: Int) -> Bytes
+  intent "出力の i 番目の応答本体（以外・範囲外は空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Body(b) => b.clone(),
+      _ => Bytes.new(),
+    },
+    None => Bytes.new(),
+  };
+}
+
+fn is_rejected(r: &CliResult, reason: &String) -> Bool
+  intent "CLI 結果が指定理由での拒否（終了コード 1）か"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 1 && out_word(&r, 0) == "rejected" && out_word(&r, 1) == reason;
+}
+
+fn contains_bytes(haystack: &Bytes, needle: &Bytes) -> Bool
+  intent "haystack の中に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let hl = haystack.byte_len();
+  let nl = needle.byte_len();
+  if nl == 0 {
+    return true;
+  }
+  if nl > hl {
+    return false;
+  }
+  let mut i = 0;
+  while i <= hl - nl {
+    let mut j = 0;
+    let mut ok = true;
+    while j < nl {
+      if haystack.get(i + j).unwrap_or(0) != needle.get(j).unwrap_or(1) {
+        ok = false;
+        j = nl;
+      } else {
+        j = j + 1;
+      }
+    }
+    if ok {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn decimal_bytes(n: Int) -> Bytes
+  intent "非負整数を 10 進 ASCII バイト列にする"
+  requires none
+  ensures none
+  effects none
+{
+  if n <= 0 {
+    return "0".as_bytes();
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut out = Bytes.new();
+  let mut i = rev.byte_len();
+  while i > 0 {
+    i = i - 1;
+    out.push(rev.get(i).unwrap_or(48));
+  }
+  return out;
+}
+
+fn absent(path: &String) -> Bool
+  intent "指定パスが読めない（存在しない）か"
+  requires none
+  ensures none
+  effects fs.read
+{
+  return match read_bounded(&Path.new(&path)) {
+    Ok(b) => false,
+    Err(e) => true,
+  };
+}
+
+fn rejected_any(r: &CliResult) -> Bool
+  intent "CLI 結果が拒否（終了コード 1、語 rejected 始まり）か"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 1 && out_word(&r, 0) == "rejected";
+}
+
+fn only_ok(r: &CliResult) -> Bool
+  intent "CLI 結果が終了コード 0 で、出力が語 ok 1 つだけか（秘密・像・鍵を返す経路が無いこと）"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 0 && r.out.len() == 1 && out_word(&r, 0) == "ok";
+}
+
+fn same_bytes(a: &Bytes, b: &Bytes) -> Bool
+  intent "2 つのバイト列が同一か"
+  requires none
+  ensures none
+  effects none
+{
+  return a.byte_len() == b.byte_len() && a == b;
+}
+
+fn bump_at(img: &Bytes, k: Int) -> Result<Bytes, Int>
+  intent "k 番目のバイトを 1 つ変えた像を作る（改変の再現）"
+  requires none
+  ensures none
+  effects none
+{
+  let head = img.slice(0, k).map_err(|e| 800)?;
+  let tail = img.slice(k + 1, img.byte_len()).map_err(|e| 801)?;
+  let mut out = Bytes.new();
+  out.extend(&head);
+  out.push((img.get(k).unwrap_or(0) + 1) % 256);
+  out.extend(&tail);
+  return Ok(out);
+}
+
+fn write_all(path: &String, data: &Bytes, code: Int) -> Result<Bool, Int>
+  intent "試験用に 0600 でファイルを書き出す"
+  requires none
+  ensures none
+  effects fs, random
+{
+  write_atomic_0600(&Path.new(&path), &data).map_err(|e| code)?;
+  return Ok(true);
+}
+
+fn build_state(dir: &String, name: &String, kek_p: &String, secret: &String, n_calls: Int) -> Result<String, Int>
+  intent "ダミー秘密・承認が要る操作・承認要求と許可・資格拘束を持つ状態像を CLI で作る"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let st = join_path(&dir, &name);
+  let empty = List.new();
+  if run_cli(&l4(&"init", &st, &kek_p, &"600"), &empty, 1000).code != 0 {
+    return Err(901);
+  }
+  if run_cli(&l4(&"put", &st, &kek_p, &"api/demo"), &l1(&secret), 1000).code != 0 {
+    return Err(902);
+  }
+  if run_cli(&l3(&"register", &st, &kek_p), &l8(&"pay", &"1", &"127.0.0.1:9", &"POST", &"/v1/pay", &"api/demo", &"5", &"yes"), 1000).code != 0 {
+    return Err(903);
+  }
+  let mut i = 0;
+  while i < n_calls {
+    let c = run_cli(&l8(&"call", &st, &kek_p, &"agent-1", &"pay", &"127.0.0.1:9", &"POST", &"/v1/pay"), &l1(&"dummy-k12a-arg"), 1000);
+    if c.code != 0 || out_word(&c, 1) != "pending" {
+      return Err(904);
+    }
+    i = i + 1;
+    let id = i;
+    let mut idb = Bytes.new();
+    idb.extend(&decimal_bytes(id));
+    let ids = idb.to_string_utf8().map_err(|e| 905)?;
+    if run_cli(&l6(&"decide", &st, &kek_p, &ids, &"allow", &"alice"), &empty, 1000).code != 0 {
+      return Err(906);
+    }
+  }
+  return Ok(st);
+}
+
+fn test_cli_layer(dir: &String) -> Result<Int, Int>
+  intent "backup / restore の往復・拒否・巻き戻し検出・権限・秘密の非含有を run_cli で検証する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let kek_p = join_path(&dir, &"kek");
+  let kek2_p = join_path(&dir, &"kek2");
+  let reg1_p = join_path(&dir, &"reg1");
+  let reg2_p = join_path(&dir, &"reg2");
+  let reg3_p = join_path(&dir, &"reg3");
+  let app1_p = join_path(&dir, &"app1");
+  let app2_p = join_path(&dir, &"app2");
+  let app3_p = join_path(&dir, &"app3");
+  let sk1_p = join_path(&dir, &"sk1");
+  let sk2_p = join_path(&dir, &"sk2");
+  let pub1_p = join_path(&dir, &"pub1");
+  let pub2_p = join_path(&dir, &"pub2");
+  let kek_b = "dummy-k12a-kek-01---------------".as_bytes();
+  let kek2_b = "dummy-k12a-kek-02---------------".as_bytes();
+  let reg1_b = "dummy-k12a-reg-01---------------".as_bytes();
+  let reg2_b = "dummy-k12a-reg-02---------------".as_bytes();
+  let reg3_b = "dummy-k12a-reg-03---------------".as_bytes();
+  let app1_b = "dummy-k12a-app-01---------------".as_bytes();
+  let app2_b = "dummy-k12a-app-02---------------".as_bytes();
+  let app3_b = "dummy-k12a-app-03---------------".as_bytes();
+  let sk1_b = "dummy-k12a-sk--01---------------".as_bytes();
+  let sk2_b = "dummy-k12a-sk--02---------------".as_bytes();
+  let secret = "dummy-k12a-secret-VAL".clone();
+  write_all(&kek_p, &kek_b, 101)?;
+  write_all(&kek2_p, &kek2_b, 102)?;
+  write_all(&reg1_p, &reg1_b, 103)?;
+  write_all(&reg2_p, &reg2_b, 104)?;
+  write_all(&reg3_p, &reg3_b, 105)?;
+  write_all(&app1_p, &app1_b, 106)?;
+  write_all(&app2_p, &app2_b, 107)?;
+  write_all(&app3_p, &app3_b, 108)?;
+  write_all(&sk1_p, &sk1_b, 109)?;
+  write_all(&sk2_p, &sk2_b, 110)?;
+  let empty = List.new();
+
+  // 元の状態像: 秘密 1・操作 1・承認要求 1 件（許可済み）・資格の拘束（KENT2）。確認点 P0 を発行する。
+  let st = build_state(&dir, &"state", &kek_p, &secret, 1)?;
+  if run_cli(&l7(&"rotate-credentials", &st, &kek_p, &reg1_p, &reg2_p, &app1_p, &app2_p), &empty, 1000).code != 0 {
+    return Err(111);
+  }
+  if run_cli(&l4(&"checkpoint", &"pubkey", &sk1_p, &pub1_p), &empty, 1000).code != 0 {
+    return Err(112);
+  }
+  if run_cli(&l4(&"checkpoint", &"pubkey", &sk2_p, &pub2_p), &empty, 1000).code != 0 {
+    return Err(113);
+  }
+  let cp_g0 = join_path(&dir, &"gate0.cp");
+  let cp_a0 = join_path(&dir, &"app0.cp");
+  if run_cli(&l7(&"checkpoint", &"issue", &st, &kek_p, &sk1_p, &"gate", &cp_g0), &empty, 1000).code != 0 {
+    return Err(114);
+  }
+  if run_cli(&l7(&"checkpoint", &"issue", &st, &kek_p, &sk1_p, &"approval", &cp_a0), &empty, 1000).code != 0 {
+    return Err(115);
+  }
+
+  // 1. 書き出し: 成功は ok だけ。元の状態像は変わらず、バックアップは同じ像で、秘密・鍵・資格の平文を含まない。
+  let st_before = read_bounded(&Path.new(&st)).map_err(|e| 116)?;
+  let bk0 = join_path(&dir, &"backup0.bin");
+  let r_bk0 = run_cli(&l4(&"backup", &st, &kek_p, &bk0), &empty, 1000);
+  if !only_ok(&r_bk0) {
+    return Err(117);
+  }
+  let bk0_b = read_bounded(&Path.new(&bk0)).map_err(|e| 118)?;
+  if !same_bytes(&bk0_b, &st_before) {
+    return Err(119);
+  }
+  if !same_bytes(&read_bounded(&Path.new(&st)).map_err(|e| 120)?, &st_before) {
+    return Err(121);
+  }
+  if contains_bytes(&bk0_b, &secret.as_bytes()) || contains_bytes(&bk0_b, &kek_b) || contains_bytes(&bk0_b, &reg1_b) || contains_bytes(&bk0_b, &reg2_b) || contains_bytes(&bk0_b, &app1_b) || contains_bytes(&bk0_b, &app2_b) || contains_bytes(&bk0_b, &sk1_b) || contains_bytes(&bk0_b, &sk2_b) {
+    return Err(122);
+  }
+  if contains_bytes(&bk0_b, &"dummy-k12a-arg".as_bytes()) || contains_bytes(&bk0_b, &"admin:restore".as_bytes()) {
+    return Err(123);
+  }
+  let kent2 = bk0_b.slice(0, 5).map_err(|e| 124)?;
+  if kent2 != "KENT2".as_bytes() {
+    return Err(125);
+  }
+
+  // 2. 書き出しの拒否: 既存ファイル（綴りの違う別名を含む）は上書きしない。出力先が状態像・鍵そのものは拒否。誤った鍵・不存在の状態像は書き出さない。
+  if !is_rejected(&run_cli(&l4(&"backup", &st, &kek_p, &bk0), &empty, 1000), &"already_exists") {
+    return Err(126);
+  }
+  let bk0_alias = join_path(&join_path(&dir, &"."), &"backup0.bin");
+  if !is_rejected(&run_cli(&l4(&"backup", &st, &kek_p, &bk0_alias), &empty, 1000), &"already_exists") {
+    return Err(127);
+  }
+  let st_alias = join_path(&join_path(&dir, &"."), &"state");
+  if !is_rejected(&run_cli(&l4(&"backup", &st, &kek_p, &st_alias), &empty, 1000), &"already_exists") {
+    return Err(128);
+  }
+  if !is_rejected(&run_cli(&l4(&"backup", &st, &kek_p, &st), &empty, 1000), &"bad_output_file") {
+    return Err(129);
+  }
+  if !is_rejected(&run_cli(&l4(&"backup", &st, &kek_p, &kek_p), &empty, 1000), &"bad_output_file") {
+    return Err(130);
+  }
+  if !same_bytes(&read_bounded(&Path.new(&bk0)).map_err(|e| 131)?, &bk0_b) || !same_bytes(&read_bounded(&Path.new(&st)).map_err(|e| 132)?, &st_before) {
+    return Err(133);
+  }
+  let bk_wrongkey = join_path(&dir, &"backup_wrongkey.bin");
+  if !rejected_any(&run_cli(&l4(&"backup", &st, &kek2_p, &bk_wrongkey), &empty, 1000)) || !absent(&bk_wrongkey) {
+    return Err(134);
+  }
+  let bk_nostate = join_path(&dir, &"backup_nostate.bin");
+  if !rejected_any(&run_cli(&l4(&"backup", &join_path(&dir, &"no_such_state"), &kek_p, &bk_nostate), &empty, 1000)) || !absent(&bk_nostate) {
+    return Err(135);
+  }
+  if run_cli(&l3(&"backup", &st, &kek_p), &empty, 1000).code != 2 {
+    return Err(136);
+  }
+
+  // 3. 復元: 新しい状態像へ書き出す。保管中の秘密・操作・承認要求・既存の監査履歴・資格拘束が保たれ、復元の監査記録が 1 件増える。
+  let rst = join_path(&dir, &"restored");
+  let r_rst = run_cli(&l4(&"restore", &bk0, &kek_p, &rst), &empty, 1000);
+  if !only_ok(&r_rst) {
+    return Err(137);
+  }
+  let orig = KuraEntry.load_file(Secret.from_bytes(kek_b.clone()), &Path.new(&st)).map_err(|e| 138)?;
+  let rest = KuraEntry.load_file(Secret.from_bytes(kek_b.clone()), &Path.new(&rst)).map_err(|e| 139)?;
+  let so = orig.audit_summary();
+  let sr = rest.audit_summary();
+  if sr.gate_len != so.gate_len || sr.approval_len != so.approval_len + 1 || !sr.gate_intact || !sr.approval_intact {
+    return Err(140);
+  }
+  if sr.gate_head != so.gate_head || sr.approval_head == so.approval_head {
+    return Err(141);
+  }
+  if rest.requests().len() != orig.requests().len() || orig.requests().len() != 1 {
+    return Err(142);
+  }
+  let rst_b = read_bounded(&Path.new(&rst)).map_err(|e| 143)?;
+  if !contains_bytes(&rst_b, &"admin:restore".as_bytes()) || contains_bytes(&rst_b, &dir.as_bytes()) {
+    return Err(144);
+  }
+  if contains_bytes(&rst_b, &secret.as_bytes()) || contains_bytes(&rst_b, &kek_b) || contains_bytes(&rst_b, &reg2_b) || contains_bytes(&rst_b, &app2_b) {
+    return Err(145);
+  }
+  let kent2r = rst_b.slice(0, 5).map_err(|e| 146)?;
+  if kent2r != "KENT2".as_bytes() {
+    return Err(147);
+  }
+  // 資格拘束が保たれる: 旧資格（reg1・app1）では更新できず、現行の資格（reg2・app2）でだけ更新できる
+  if !is_rejected(&run_cli(&l7(&"rotate-credentials", &rst, &kek_p, &reg1_p, &reg3_p, &app1_p, &app3_p), &empty, 1000), &"credential_mismatch") {
+    return Err(148);
+  }
+  // 復元像で従来どおり操作・承認・監査確認ができる
+  let c2 = run_cli(&l8(&"call", &rst, &kek_p, &"agent-1", &"pay", &"127.0.0.1:9", &"POST", &"/v1/pay"), &l1(&"dummy-k12a-arg2"), 1000);
+  if c2.code != 0 || out_word(&c2, 1) != "pending" || out_num(&c2, 2) != 2 {
+    return Err(149);
+  }
+  if run_cli(&l6(&"decide", &rst, &kek_p, &"2", &"allow", &"bob"), &empty, 1000).code != 0 {
+    return Err(150);
+  }
+  let a_r = run_cli(&l3(&"audit", &rst, &kek_p), &empty, 1000);
+  if a_r.code != 0 || out_word(&a_r, 2) != "intact" || out_word(&a_r, 4) != "intact" {
+    return Err(151);
+  }
+  // 復元像は元の鍵（KEK）でだけ開け、確認点（公開鍵 pub1）の検証は復元後の像に対しても従来どおり通る（復元は確認点の延長）
+  // ※ 復元後の再発行は人間の運用（README）。ここでは古い確認点が「正当な延長」として受理されることだけを見る。
+  let rst2 = join_path(&dir, &"restored_cp0");
+  if !only_ok(&run_cli(&l10(&"restore", &bk0, &kek_p, &rst2, &"--pubkey", &pub1_p, &"--gate", &cp_g0, &"--approval", &cp_a0), &empty, 1000)) {
+    return Err(152);
+  }
+
+  // 4. 復元の拒否: 既存の状態像は上書きしない。復元先がバックアップ・鍵そのものは拒否。拒否では復元先ファイルを残さない。
+  let rst_before = read_bounded(&Path.new(&rst)).map_err(|e| 153)?;
+  if !is_rejected(&run_cli(&l4(&"restore", &bk0, &kek_p, &rst), &empty, 1000), &"already_exists") {
+    return Err(154);
+  }
+  let rst_alias = join_path(&join_path(&dir, &"."), &"restored");
+  if !is_rejected(&run_cli(&l4(&"restore", &bk0, &kek_p, &rst_alias), &empty, 1000), &"already_exists") {
+    return Err(155);
+  }
+  if !is_rejected(&run_cli(&l4(&"restore", &bk0, &kek_p, &bk0), &empty, 1000), &"bad_output_file") {
+    return Err(156);
+  }
+  if !is_rejected(&run_cli(&l4(&"restore", &bk0, &kek_p, &kek_p), &empty, 1000), &"bad_output_file") {
+    return Err(157);
+  }
+  if !same_bytes(&read_bounded(&Path.new(&rst)).map_err(|e| 158)?, &rst_before) {
+    return Err(159);
+  }
+  // 誤った鍵
+  let d_wk = join_path(&dir, &"rest_wrongkey");
+  if !is_rejected(&run_cli(&l4(&"restore", &bk0, &kek2_p, &d_wk), &empty, 1000), &"key_mismatch") || !absent(&d_wk) {
+    return Err(160);
+  }
+  // 存在しないバックアップ
+  let d_nb = join_path(&dir, &"rest_nobackup");
+  if !is_rejected(&run_cli(&l4(&"restore", &join_path(&dir, &"no_such_backup"), &kek_p, &d_nb), &empty, 1000), &"bad_backup_file") || !absent(&d_nb) {
+    return Err(161);
+  }
+  // 改変・切り詰め・未知の版・余分な末尾
+  let n = bk0_b.byte_len();
+  let t_trunc = join_path(&dir, &"bk_trunc.bin");
+  write_all(&t_trunc, &bk0_b.slice(0, n - 7).map_err(|e| 162)?, 163)?;
+  let t_trunc2 = join_path(&dir, &"bk_trunc2.bin");
+  write_all(&t_trunc2, &bk0_b.slice(0, n / 2).map_err(|e| 164)?, 165)?;
+  let t_magic = join_path(&dir, &"bk_magic.bin");
+  write_all(&t_magic, &bump_at(&bk0_b, 4)?, 166)?;
+  let t_vault = join_path(&dir, &"bk_vault.bin");
+  write_all(&t_vault, &bump_at(&bk0_b, 40)?, 167)?;
+  let t_tail = join_path(&dir, &"bk_tailbyte.bin");
+  write_all(&t_tail, &bump_at(&bk0_b, n - 1)?, 168)?;
+  let mut ext = bk0_b.clone();
+  ext.push(0);
+  let t_ext = join_path(&dir, &"bk_extra.bin");
+  write_all(&t_ext, &ext, 169)?;
+  let mut kinds = List.new();
+  kinds.push(t_trunc.clone());
+  kinds.push(t_trunc2.clone());
+  kinds.push(t_magic.clone());
+  kinds.push(t_vault.clone());
+  kinds.push(t_tail.clone());
+  kinds.push(t_ext.clone());
+  let mut ki = 0;
+  while ki < kinds.len() {
+    let bad_bk = arg_at_list(&kinds, ki);
+    let d_bad = join_path(&dir, &"rest_bad");
+    let r_bad = run_cli(&l4(&"restore", &bad_bk, &kek_p, &d_bad), &empty, 1000);
+    if !rejected_any(&r_bad) || !absent(&d_bad) {
+      return Err(170 + ki);
+    }
+    let w = out_word(&r_bad, 1);
+    if w != "bad_backup_file" && w != "key_mismatch" {
+      return Err(180 + ki);
+    }
+    ki = ki + 1;
+  }
+  // 理由の固定: 切り詰め・末尾付加・未知の版は bad_backup_file
+  if !is_rejected(&run_cli(&l4(&"restore", &t_trunc, &kek_p, &join_path(&dir, &"rest_bad")), &empty, 1000), &"bad_backup_file") {
+    return Err(190);
+  }
+  if !is_rejected(&run_cli(&l4(&"restore", &t_magic, &kek_p, &join_path(&dir, &"rest_bad")), &empty, 1000), &"bad_backup_file") {
+    return Err(191);
+  }
+  if !is_rejected(&run_cli(&l4(&"restore", &t_ext, &kek_p, &join_path(&dir, &"rest_bad")), &empty, 1000), &"bad_backup_file") {
+    return Err(192);
+  }
+  // 拒否の間も元のバックアップ・状態像は変わらない
+  if !same_bytes(&read_bounded(&Path.new(&bk0)).map_err(|e| 193)?, &bk0_b) || !same_bytes(&read_bounded(&Path.new(&st)).map_err(|e| 194)?, &st_before) {
+    return Err(195);
+  }
+
+  // 5. 巻き戻し検出: 元の状態像を進め（承認要求 2 件目）、新しい確認点 P1 を発行する。古いバックアップ bk0 の復元は拒否される。
+  let c3 = run_cli(&l8(&"call", &st, &kek_p, &"agent-1", &"pay", &"127.0.0.1:9", &"POST", &"/v1/pay"), &l1(&"dummy-k12a-arg3"), 1000);
+  if c3.code != 0 || out_num(&c3, 2) != 2 {
+    return Err(196);
+  }
+  if run_cli(&l6(&"decide", &st, &kek_p, &"2", &"allow", &"carol"), &empty, 1000).code != 0 {
+    return Err(197);
+  }
+  let cp_g1 = join_path(&dir, &"gate1.cp");
+  let cp_a1 = join_path(&dir, &"app1.cp");
+  if run_cli(&l7(&"checkpoint", &"issue", &st, &kek_p, &sk1_p, &"gate", &cp_g1), &empty, 1000).code != 0 {
+    return Err(198);
+  }
+  if run_cli(&l7(&"checkpoint", &"issue", &st, &kek_p, &sk1_p, &"approval", &cp_a1), &empty, 1000).code != 0 {
+    return Err(199);
+  }
+  let d_old = join_path(&dir, &"rest_old");
+  let r_old_a = run_cli(&l10(&"restore", &bk0, &kek_p, &d_old, &"--pubkey", &pub1_p, &"--approval", &cp_a1, &"--approval", &cp_a1), &empty, 1000);
+  if r_old_a.code != 2 {
+    return Err(200);
+  }
+  let r_old = run_cli(&l8(&"restore", &bk0, &kek_p, &d_old, &"--pubkey", &pub1_p, &"--approval", &cp_a1), &empty, 1000);
+  if !rejected_any(&r_old) || !absent(&d_old) {
+    return Err(201);
+  }
+  if out_word(&r_old, 1) != "stale_checkpoint" && out_word(&r_old, 1) != "truncated" {
+    return Err(202);
+  }
+  let r_old_g = run_cli(&l8(&"restore", &bk0, &kek_p, &d_old, &"--pubkey", &pub1_p, &"--gate", &cp_g1), &empty, 1000);
+  if !rejected_any(&r_old_g) || !absent(&d_old) {
+    return Err(203);
+  }
+  // 確認点の公開鍵が違う（別の署名鍵）場合は署名不正で拒否される
+  let r_pub2 = run_cli(&l8(&"restore", &bk0, &kek_p, &d_old, &"--pubkey", &pub2_p, &"--approval", &cp_a0), &empty, 1000);
+  if !is_rejected(&r_pub2, &"bad_signature") || !absent(&d_old) {
+    return Err(204);
+  }
+  // 確認点の種別違い・不存在
+  if !is_rejected(&run_cli(&l8(&"restore", &bk0, &kek_p, &d_old, &"--pubkey", &pub1_p, &"--gate", &cp_a0), &empty, 1000), &"wrong_side") || !absent(&d_old) {
+    return Err(205);
+  }
+  if !is_rejected(&run_cli(&l8(&"restore", &bk0, &kek_p, &d_old, &"--pubkey", &pub1_p, &"--gate", &join_path(&dir, &"no_such.cp")), &empty, 1000), &"missing_checkpoint") || !absent(&d_old) {
+    return Err(206);
+  }
+  // 使い方の誤り: 確認点だけ・公開鍵だけ・値なし
+  if run_cli(&l6(&"restore", &bk0, &kek_p, &d_old, &"--gate", &cp_g1), &empty, 1000).code != 2 {
+    return Err(207);
+  }
+  if run_cli(&l6(&"restore", &bk0, &kek_p, &d_old, &"--pubkey", &pub1_p), &empty, 1000).code != 2 {
+    return Err(208);
+  }
+  if run_cli(&l5(&"restore", &bk0, &kek_p, &d_old, &"--pubkey"), &empty, 1000).code != 2 {
+    return Err(209);
+  }
+  // 別履歴: 同じ鍵・同じ形で別に作った状態像のバックアップ（件数は確認点以上）は、確認点 P1 の履歴と一致せず拒否される
+  let st_other = build_state(&dir, &"state_other", &kek_p, &"dummy-k12a-secret-OTHER".clone(), 3)?;
+  let bk_other = join_path(&dir, &"backup_other.bin");
+  if !only_ok(&run_cli(&l4(&"backup", &st_other, &kek_p, &bk_other), &empty, 1000)) {
+    return Err(210);
+  }
+  let r_other = run_cli(&l8(&"restore", &bk_other, &kek_p, &d_old, &"--pubkey", &pub1_p, &"--approval", &cp_a1), &empty, 1000);
+  if !rejected_any(&r_other) || !absent(&d_old) {
+    return Err(211);
+  }
+  if out_word(&r_other, 1) != "different_history" {
+    return Err(212);
+  }
+  // 確認点より新しい正常な像（bk1: P1 以降）は受理され、同じ時点の像（P1 と同じ件数）も受理される。古い確認点 P0 でも受理される。
+  let bk1 = join_path(&dir, &"backup1.bin");
+  if !only_ok(&run_cli(&l4(&"backup", &st, &kek_p, &bk1), &empty, 1000)) {
+    return Err(213);
+  }
+  let c4 = run_cli(&l8(&"call", &st, &kek_p, &"agent-1", &"pay", &"127.0.0.1:9", &"POST", &"/v1/pay"), &l1(&"dummy-k12a-arg4"), 1000);
+  if c4.code != 0 || out_num(&c4, 2) != 3 {
+    return Err(214);
+  }
+  let bk2 = join_path(&dir, &"backup2.bin");
+  if !only_ok(&run_cli(&l4(&"backup", &st, &kek_p, &bk2), &empty, 1000)) {
+    return Err(215);
+  }
+  let d_same = join_path(&dir, &"rest_same");
+  if !only_ok(&run_cli(&l10(&"restore", &bk1, &kek_p, &d_same, &"--pubkey", &pub1_p, &"--gate", &cp_g1, &"--approval", &cp_a1), &empty, 1000)) {
+    return Err(216);
+  }
+  let d_newer = join_path(&dir, &"rest_newer");
+  if !only_ok(&run_cli(&l10(&"restore", &bk2, &kek_p, &d_newer, &"--pubkey", &pub1_p, &"--gate", &cp_g1, &"--approval", &cp_a1), &empty, 1000)) {
+    return Err(217);
+  }
+  let newer = KuraEntry.load_file(Secret.from_bytes(kek_b.clone()), &Path.new(&d_newer)).map_err(|e| 218)?;
+  if newer.requests().len() != 3 || !newer.audit_summary().approval_intact {
+    return Err(219);
+  }
+  // 確認点なしでは古い像（bk0）をそのまま戻せる（運用前提: README の限界）。この場合も復元の記録は残る。
+  let d_noncp = join_path(&dir, &"rest_nocp");
+  if !only_ok(&run_cli(&l4(&"restore", &bk0, &kek_p, &d_noncp), &empty, 1000)) {
+    return Err(220);
+  }
+
+  // 6. 出力に秘密・鍵・像の本体が出ない（語・数値だけ）
+  let r_probe = run_cli(&l4(&"backup", &st, &kek_p, &join_path(&dir, &"backup_probe.bin")), &empty, 1000);
+  let mut pi = 0;
+  while pi < r_probe.out.len() {
+    if out_body(&r_probe, pi).byte_len() != 0 {
+      return Err(221);
+    }
+    pi = pi + 1;
+  }
+  return Ok(0);
+}
+
+fn arg_at_list(l: &List<String>, i: Int) -> String
+  intent "i 番目の要素（無ければ空文字列）"
+  requires none
+  ensures none
+  effects none
+{
+  return match l.get(i) {
+    Some(v) => v.clone(),
+    None => "".clone(),
+  };
+}
+
+pub fn main() -> Int
+  intent "K12a の全検査を実行する（0 = 成功、0 以外 = 最初に失敗した番号）"
+  requires none
+  ensures none
+  effects clock, env, fs, net.client, random, task.spawn, task.suspend
+{
+  let dir = match env.get(&"KURA_TEST_DIR") {
+    Some(d) => d,
+    None => "".clone(),
+  };
+  if dir.byte_len() == 0 {
+    return 900;
+  }
+  return match test_cli_layer(&dir) {
+    Ok(v) => v,
+    Err(code) => code,
+  };
+}
