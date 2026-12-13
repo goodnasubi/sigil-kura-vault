@@ -215,6 +215,9 @@ grep -qx self_approval "$KURA_TMP_E/out5"
 "$K" requests "$ST" "$KEK" >"$KURA_TMP_E/out7"
 "$K" audit "$ST" "$KEK" >"$KURA_TMP_E/out8"
 if "$K" bogus >"$KURA_TMP_E/out9" 2>&1; then echo "未知のコマンドが成功した" >&2; exit 1; fi
+if flock -x "$KURA_TMP_E/.state.lock" "$K" call "$ST" "$KEK" agent-1 deploy 127.0.0.1:9 POST /v1/pay </dev/null >"$KURA_TMP_E/out10" 2>&1; then echo "排他ロック保持中の call が成功した" >&2; exit 1; fi
+grep -qx busy "$KURA_TMP_E/out10"
 if grep -q 'dummy-cli-' "$ST" "$KURA_TMP_E"/out*; then echo "秘密・依頼の引数が状態ファイルまたは出力に現れた" >&2; exit 1; fi
 [ "$(stat -c %a "$ST")" = "600" ] || { echo "状態ファイルの権限が 0600 でない" >&2; exit 1; }
+[ "$(stat -c %a "$KURA_TMP_E/.state.lock")" = "600" ] || { echo "ロックファイルの権限が 0600 でない" >&2; exit 1; }
 echo "K6b 実バイナリの一周も通った"

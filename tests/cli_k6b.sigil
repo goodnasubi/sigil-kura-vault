@@ -361,8 +361,8 @@ fn write_bytes(p: &Path, data: &Bytes) -> Result<Bool, Int>
   return Ok(true);
 }
 
-fn serve_local(port_out: &Atomic<Int>, hits: &Atomic<Int>, stop: &Atomic<Int>) -> Int
-  intent "試験用のローカル HTTP 受け口。応答に秘密を反射する（検閲の確認用）。/v1/pay には固定の応答を返す"
+fn serve_local(port_out: &Atomic<Int>, hits: &Atomic<Int>, stop: &Atomic<Int>, slow_in: &Atomic<Int>, slow_release: &Atomic<Int>) -> Int
+  intent "試験用のローカル HTTP 受け口。応答に秘密を反射する（検閲の確認用）。/v1/pay には固定の応答を返し、/v1/slow は解放まで待つ"
   requires none
   ensures none
   effects net.server, task.share, task.suspend
@@ -391,8 +391,17 @@ fn serve_local(port_out: &Atomic<Int>, hits: &Atomic<Int>, stop: &Atomic<Int>) -
                     let _ = stream.write_all(&"not-http-response\r\n".as_bytes());
                     let _ = stream.shutdown();
                   } else {
-                    let _ = stream.write_all(&http_200(&echo_body));
-                    let _ = stream.shutdown();
+                    if contains_sub(&req, &"GET /v1/slow ".as_bytes()) {
+                      slow_in.store(1);
+                      while slow_release.load() == 0 {
+                        task.yield();
+                      }
+                      let _ = stream.write_all(&http_200(&"slow-done".as_bytes()));
+                      let _ = stream.shutdown();
+                    } else {
+                      let _ = stream.write_all(&http_200(&echo_body));
+                      let _ = stream.shutdown();
+                    }
                   }
                 }
               }
@@ -1098,7 +1107,97 @@ fn t_call_exec_error(dir: &String, kek: &String, target: &String, hits: &Atomic<
   return Ok(true);
 }
 
-fn run_client(target: &String, hits: &Atomic<Int>, dir: &String) -> Result<Int, Int>
+fn t_lock_exclusion(dir: &String, kek: &String, target: &String, hits: &Atomic<Int>, slow_in: &Atomic<Int>, slow_release: &Atomic<Int>) -> Result<Bool, Int>
+  intent "起動間の排他ロック: ロック保持中は更新系・call が busy で拒否され、HTTP 実行中の同時 call でも上限 1 回を超えず回数と監査が失われない"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let nothing = none_in();
+  let st4 = join_path(&dir, &"state_lock_test");
+  let lock_file = join_path(&dir, &".state_lock_test.lock");
+  if !ok_plain(&run_cli(&l4(&"init", &st4, &kek, &"3600"), &nothing, 3600)) {
+    return Err(180);
+  }
+  if !ok_plain(&run_cli(&l4(&"put", &st4, &kek, &"api/demo"), &l1(&secret_main()), 3600)) {
+    return Err(181);
+  }
+  if !ok_plain(&run_cli(&l3(&"register", &st4, &kek), &spec_lines(&"slow_op", &target, &"GET", &"/v1/slow", &"1", &"no"), 3600)) {
+    return Err(182);
+  }
+  let lock_mode = file_mode_of(&Path.new(&lock_file))?;
+  if (lock_mode & 511) != 384 {
+    return Err(183);
+  }
+  // 1. 外部から排他ロックを保持した状態では、更新系コマンドと call が busy で拒否され、状態もネットワークも動かない
+  let before = snap(&st4);
+  let h0 = hits.load();
+  let lopts = OpenOptions.new().read(true).write(true).create(true).follow_symlinks(false);
+  let held = lopts.open(&Path.new(&lock_file)).map_err(|e| 184)?;
+  match held.try_lock_exclusive() {
+    Ok(ok_lock) => {
+      if !ok_lock {
+        let _ = held.close();
+        return Err(185);
+      }
+    }
+    Err(e) => {
+      let _ = held.close();
+      return Err(186);
+    }
+  }
+  let r_init = run_cli(&l4(&"init", &st4, &kek, &"3600"), &nothing, 3601);
+  let r_put = run_cli(&l4(&"put", &st4, &kek, &"api/other"), &l1(&"dummy-val"), 3601);
+  let r_reg = run_cli(&l3(&"register", &st4, &kek), &spec_lines(&"op2", &target, &"GET", &"/v1/status", &"1", &"no"), 3601);
+  let r_dec = run_cli(&l6(&"decide", &st4, &kek, &"1", &"allow", &"alice"), &nothing, 3601);
+  let r_call_busy = run_cli(&l8(&"call", &st4, &kek, &"agent-1", &"slow_op", &target, &"GET", &"/v1/slow"), &nothing, 3601);
+  let _ = held.unlock();
+  let _ = held.close();
+  if !rej(&r_init, &"busy") || !rej(&r_put, &"busy") || !rej(&r_reg, &"busy") || !rej(&r_dec, &"busy") || !rej(&r_call_busy, &"busy") {
+    return Err(187);
+  }
+  if hits.load() != h0 || snap(&st4) != before {
+    return Err(188);
+  }
+  // 2. HTTP 実行中を跨ぐ同時 call: 1 つ目が実行中（ロック保持中）に 2 つ目を起動すると busy で拒否され、上限 1 回を超えない
+  slow_in.store(0);
+  slow_release.store(0);
+  let conc_res = task.scope(|sc| {
+    let call_args_1 = l8(&"call", &st4, &kek, &"agent-1", &"slow_op", &target, &"GET", &"/v1/slow");
+    let t1 = sc.spawn(move || run_cli(&call_args_1, &none_in(), 3602));
+    while slow_in.load() == 0 {
+      task.yield();
+    }
+    let call_args_2 = l8(&"call", &st4, &kek, &"agent-1", &"slow_op", &target, &"GET", &"/v1/slow");
+    let r2 = run_cli(&call_args_2, &none_in(), 3602);
+    slow_release.store(1);
+    let r1 = t1.join();
+    if r1.code != 0 || !word_is(&r1, 0, &"ok") || !word_is(&r1, 1, &"done") || num_at(&r1, 2) != 200 {
+      return Err(189);
+    }
+    if !rej(&r2, &"busy") {
+      return Err(190);
+    }
+    return Ok(true);
+  });
+  let _ = conc_res?;
+  if hits.load() != h0 + 1 {
+    return Err(191);
+  }
+  let a = run_cli(&l3(&"audit", &st4, &kek), &nothing, 3603);
+  if a.code != 0 || num_at(&a, 1) != 2 || !word_is(&a, 2, &"intact") {
+    return Err(192);
+  }
+  // ロック解放後の再試行は保存済みの回数（1 回）を読み、over_limit で拒否される
+  let before_over = snap(&st4);
+  let r3 = run_cli(&l8(&"call", &st4, &kek, &"agent-1", &"slow_op", &target, &"GET", &"/v1/slow"), &nothing, 3604);
+  if !rej(&r3, &"over_limit") || hits.load() != h0 + 1 || snap(&st4) != before_over {
+    return Err(193);
+  }
+  return Ok(true);
+}
+
+fn run_client(target: &String, hits: &Atomic<Int>, dir: &String, slow_in: &Atomic<Int>, slow_release: &Atomic<Int>) -> Result<Int, Int>
   intent "ローカル受け口に対する K6b の全検査を順に実行する"
   requires none
   ensures none
@@ -1117,6 +1216,7 @@ fn run_client(target: &String, hits: &Atomic<Int>, dir: &String) -> Result<Int, 
   t_put_register(&kek, &st, &target)?;
   t_call(&kek, &st, &target, &hits)?;
   t_call_exec_error(&dir, &kek, &target, &hits)?;
+  t_lock_exclusion(&dir, &kek, &target, &hits, &slow_in, &slow_release)?;
   t_approval(&kek, &st, &target, &hits)?;
   t_expiry(&dir, &kek, &target)?;
   t_broken(&dir, &kek, &kek_wrong, &st)?;
@@ -1136,10 +1236,14 @@ fn run() -> Result<Int, Int>
     let port_atom = Atomic.new(0);
     let hits = Atomic.new(0);
     let stop = Atomic.new(0);
+    let slow_in = Atomic.new(0);
+    let slow_release = Atomic.new(0);
     let s_port = port_atom.clone();
     let s_hits = hits.clone();
     let s_stop = stop.clone();
-    let server = sc.spawn(move || serve_local(&s_port, &s_hits, &s_stop));
+    let s_slow_in = slow_in.clone();
+    let s_slow_release = slow_release.clone();
+    let server = sc.spawn(move || serve_local(&s_port, &s_hits, &s_stop, &s_slow_in, &s_slow_release));
     while port_atom.load() == 0 {
       task.yield();
     }
@@ -1149,7 +1253,7 @@ fn run() -> Result<Int, Int>
       return Err(2);
     }
     let target = host_port(port);
-    let res = run_client(&target, &hits, &dir);
+    let res = run_client(&target, &hits, &dir, &slow_in, &slow_release);
     wake_stop(port, &stop);
     let _ = server.join();
     return res;
