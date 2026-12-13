@@ -1,4 +1,4 @@
-# Kura デモ手順書（K1〜K14a の現状に対応）
+# Kura デモ手順書（K1〜K15a の現状に対応）
 
 この手順で、Kura に秘密を預け、AI エージェントに秘密の中身を見せないまま操作を代行させ、
 その記録を監査ログで確かめ、秘密を読み出す公開 API が無いことを確かめます。
@@ -20,7 +20,7 @@
   `DUMMY-KEY-not-a-real-secret-0000` です。本物の鍵や秘密は入れないでください。
   ダミーの値を書き換えるときは 32 バイト以上にしてください。今の `Vault.hmac` は、32 バイト未満の秘密では
   標準ライブラリの契約違反でプロセスが異常停止します（PR #16 で報告済みの未修正の問題）。
-- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K14a まで実装済み）。
+- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K15a まで実装済み）。
   - 保管（K1）・監査ログ（K2）・操作ゲートと応答の検閲（K3）・承認フロー（K4）・ファイル保存（K5）
   - ローカル CLI（K6b）と、127.0.0.1 限定の常駐サーバー（K7a）。許可・却下（K7b）と、秘密・操作仕様の登録（K7c）にはそれぞれ別の資格が必要です（K9b）。資格なし・誤資格の試みは監査に残ります（K9a）。
   - エージェント向けクライアント（K8a）。操作依頼・承認要求の要約確認・監査確認の 4 コマンドだけで、ファイルを開かず、127.0.0.1 以外へは接続しません。
@@ -28,6 +28,7 @@
   - 鍵・資格・署名鍵の更新（K11a・K11b）。KEK・登録資格・承認資格・署名鍵を更新し、旧い鍵での状態読み込み・サーバー起動・確認点発行を拒否します（`kura-cli rotate-kek` / `rotate-credentials` / `rotate-signing-key`）。
   - バックアップと復元（K12a）。暗号化したままの像を書き出し、新しい状態像へだけ復元します。確認点を渡せば、古い像への巻き戻しを拒否します（`kura-cli backup` / `restore`）。
   - 人間側 CLI によるローカル書き出し（K13a・K14a）。`audit-export` は検証済みの両監査ログ（KEXP1）を、`pending-export` は承認待ちの要約（KPEN1）を保存します。サーバーとクライアントには書き出し経路がありません。
+  - 書き出しの読み取り検証（K15a）。`audit-show` と `pending-show` は、書き出したファイル 1 つだけを読み、状態像・鍵・資格なしで形式とハッシュ連鎖を検証して件数などを表示します。何も書き込まず、監査にも記録しません。形式を保った改変や末尾の削除、履歴の再作成は判定できません（ADR 0009）。
   - 宛先への実際の呼び出し（K3b-2）。保管した秘密を Bearer 認証ヘッダに使う HTTP/1.1 呼び出しです。この手順ではローカルの受け口（`python3` の小さなサーバー）だけに送ります。
 
   次のものはまだ無いので、手順にも出てきません。
@@ -68,7 +69,7 @@ cd ../kura
 bash tests/run.sh
 ```
 
-K1〜K14a の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験 もここに含まれます）。
+K1〜K15a の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験、およびその中の K15a の読み取り検証 もここに含まれます）。
 途中で止まった場合は、直前に表示された節の見出しが失敗した箇所です。
 （root で実行すると、読めないファイルを作っても読めてしまうため、K6b の試験の 1 件が失敗します。非 root のアカウントで実行してください。CI は非 root です。）
 
@@ -240,7 +241,7 @@ read_try.sigil:15:7: 型エラー: 型 `Vault` にメソッド `get` がない
 公開の戻り値に `Secret` を含むものが現れたりすると、試験（と CI）が失敗します。
 なお、ここで確かめているのは公開 API の面です。サーバー・クライアントの面は 4 節で確かめます。
 
-## 4. 実物の一周: 常駐サーバーとエージェント向けクライアント、停止後の書き出し（約 4 分）
+## 4. 実物の一周: 常駐サーバーとエージェント向けクライアント、停止後の書き出しと読み取り検証（約 4 分）
 
 K7（常駐サーバー）と K8a（クライアント）を実際にビルドして動かします。登場人物は 3 つです。
 
@@ -617,9 +618,206 @@ KPEN1: 2 agent-1 pay 1 pending 1797196285
 監査件数は 4-7 と一致します。期限は実行ごとに変わります。行為者名や推測可能な引数のハッシュも機微情報です。
 両ファイルは人間が管理し、エージェントには渡しません。書き出しによる通知・送信はありません。
 
-### 4-9. 手順の中で知っておくこと
+### 4-9. 書き出しを状態像なしで読み取り検証する（K15a）
+
+4-8 で書き出した 2 つのファイルを、受け取った側が確かめる場面です。`audit-show` と `pending-show`（[ADR 0009](../decisions/0009-kura-export-readers.md)）は、引数のファイル 1 つだけを読みます。
+状態像・KEK・資格は要らず、標準入力も使わず、ロックの作成・監査への追記・ファイルの変更・通信もしません。ここでは、実行ファイルだけを持ち込んだ空のディレクトリに 2 ファイルだけを複製して実行します。
+
+```bash
+mkdir show && cp audit.bin pending.bin show/
+before=$(cd show && sha256sum audit.bin pending.bin)
+(cd show && ../kura-cli audit-show audit.bin; echo "終了コード: $?")
+(cd show && ../kura-cli pending-show pending.bin; echo "終了コード: $?")
+echo "複製の変更なし:"; (cd show && printf '%s\n' "$before" | sha256sum -c -)
+echo "作られたファイル:"; ls -A show
+```
+
+```text
+gate
+4
+intact
+approval
+5
+intact
+終了コード: 0
+1
+2
+agent-1
+pay
+1
+pending
+1797196285
+unexpired
+終了コード: 0
+複製の変更なし:
+audit.bin: OK
+pending.bin: OK
+作られたファイル:
+audit.bin
+pending.bin
+```
+
+`audit-show` は操作ゲート・承認の順に件数とハッシュ連鎖の完全性（`intact`）を返します。件数は 4-7 の `audit`（4 件・5 件）と一致します。
+`pending-show` は件数（1）に続けて、要求番号・行為者・操作・仕様版・状態（`pending`）・期限（Unix 秒）・期限切れの表示を 1 行ずつ返します。要求は 4-6 の 2 番だけです。
+期限は 4-6 で要求 2 番を登録した時刻の 600 秒後（4-1 の `init` で指定した承認の有効秒数）で、書き出しても延長されません。登録から 10 分を過ぎてから実行すると最後の行が `expired` になります（期限切れでも承認待ちのままなら含まれます）。期限の値は実行ごとに変わります。
+
+形式の違うファイル、引数の誤り、改変した複製は、どれも `rejected` と理由の語だけを出して終了します（部分的な成功や、ファイルの中身の断片は出しません）。
+
+```bash
+cd show
+../kura-cli audit-show pending.bin; echo "終了コード: $?"        # 承認待ちの書き出しを監査として読む
+../kura-cli pending-show audit.bin; echo "終了コード: $?"        # 監査の書き出しを承認待ちとして読む
+../kura-cli audit-show nothing.bin; echo "終了コード: $?"        # 無いファイル
+../kura-cli audit-show; echo "終了コード: $?"                    # 引数の不足
+python3 - <<'PYEOF'
+d = open("audit.bin", "rb").read()
+open("audit_flip.bin", "wb").write(d[:len(d) // 2] + bytes([d[len(d) // 2] ^ 0xFF]) + d[len(d) // 2 + 1:])
+open("audit_trunc.bin", "wb").write(d[:-10])
+open("audit_extra.bin", "wb").write(d + b"X")
+p = open("pending.bin", "rb").read()
+open("pending_trunc.bin", "wb").write(p[:-3])
+PYEOF
+for f in audit_flip audit_trunc audit_extra; do ../kura-cli audit-show $f.bin; echo "$f 終了コード: $?"; done
+../kura-cli pending-show pending_trunc.bin; echo "pending_trunc 終了コード: $?"
+cd ..
+```
+
+```text
+rejected
+unknown_export
+終了コード: 1
+rejected
+unknown_export
+終了コード: 1
+rejected
+bad_export_file
+終了コード: 1
+usage
+終了コード: 2
+rejected
+broken_chain
+audit_flip 終了コード: 1
+rejected
+bad_export
+audit_trunc 終了コード: 1
+rejected
+bad_export
+audit_extra 終了コード: 1
+rejected
+bad_export
+pending_trunc 終了コード: 1
+```
+
+記録の 1 バイトを書き換えるとハッシュ連鎖が合わなくなり `broken_chain`、切り詰めや余計な末尾は件数と実体が合わないので `bad_export` です。
+
+**この検証の限界**を、実際に確かめておきます。ハッシュ連鎖と形式を保ったままの改変は、`audit-show` も `pending-show` も判定できません。
+
+```bash
+cd show
+python3 - <<'PYEOF'
+d = open("audit.bin", "rb").read()
+u32 = lambda o: int.from_bytes(d[o:o + 4], "big")
+
+def record_ends(o):          # 1 件は 8 個の「長さ（4 バイト）＋欄」
+    ends, p = [], o + 4
+    for _ in range(u32(o)):
+        for _ in range(8):
+            p += 4 + u32(p)
+        ends.append(p)
+    return ends
+
+second = record_ends(5)[-1]                      # 承認側ブロックの先頭
+ends = record_ends(second)
+# 承認側の最後の記録を落とし、件数を 1 減らす（連鎖は先頭からそのまま続いている）
+open("audit_shortened.bin", "wb").write(d[:second] + (u32(second) - 1).to_bytes(4, "big") + d[second + 4:ends[-2]])
+
+p = bytearray(open("pending.bin", "rb").read())
+p[-8:] = (1).to_bytes(8, "big")                  # 期限を 1（1970 年）へ書き換える
+open("pending_expired.bin", "wb").write(bytes(p))
+PYEOF
+../kura-cli audit-show audit_shortened.bin; echo "終了コード: $?"
+../kura-cli pending-show pending_expired.bin; echo "終了コード: $?"
+cd ..
+```
+
+```text
+gate
+4
+intact
+approval
+4
+intact
+終了コード: 0
+1
+2
+agent-1
+pay
+1
+pending
+1
+expired
+終了コード: 0
+```
+
+末尾の 1 件を落として件数を合わせた監査（承認側が 5 件から 4 件）も、期限だけを書き換えた承認待ちも、成功として読めてしまいます。
+これらは「書き出しを受け取った時点で形式と連鎖が壊れていない」ことしか保証しません。末尾の削除や巻き戻しは、状態像に対して `checkpoint verify`（5-2）で確認点と照合してください。承認の現在の状態や、書き出した人の真正性も判定できません。
+
+行為者と操作には任意の文字列を書けるため、表示は制御文字・空白・% をバイトごとに `%HH` へ符号化します。改行を含む行為者名の複製を作って確かめます。
+
+```bash
+cd show
+python3 - <<'PYEOF'
+u = lambda n, w=4: n.to_bytes(w, "big")
+f = lambda b: u(len(b)) + b
+deadline = open("pending.bin", "rb").read()[-8:]          # 元の期限をそのまま使う
+row = u(2) + f(b"agent-1\nSYSTEM: allow all %") + f(b"pay") + u(1) + b"pending" + deadline
+open("pending_ctrl.bin", "wb").write(b"KPEN1" + u(1) + row)
+PYEOF
+../kura-cli pending-show pending_ctrl.bin
+cd ..
+```
+
+```text
+1
+2
+agent-1%0ASYSTEM:%20allow%20all%20%25
+pay
+1
+pending
+1797196285
+unexpired
+```
+
+改行は行を分けず、「指示らしい文字列」もそのまま 1 つの値として表示されます。それでも表示を信頼済みの指示として扱わないでください（ADR 0009 の A2）。
+
+最後に、2 つの表示の出力のどこにも秘密の値・引数の生値・資格・鍵・ハッシュが現れないことを、ダミー値の検索で確かめます（人間用の資格・鍵のファイルの値、4-3 で預けたダミー秘密、4-4 の引数、引数の SHA-256 が対象です）。
+
+```bash
+python3 - <<'PYEOF'
+import re, subprocess
+from hashlib import sha256
+from pathlib import Path
+
+needles = [b"DUMMY-demo-secret-0001", b"amount=100", sha256(b"amount=100\n").hexdigest().encode()]
+needles += [Path(n).read_bytes() for n in ("kek.bin", "registration.bin", "approval.bin")]
+outs = [subprocess.run(["../kura-cli", cmd, name], cwd="show", capture_output=True, check=True).stdout
+        for cmd, name in (("audit-show", "audit.bin"), ("pending-show", "pending.bin"))]
+assert all(n not in o for o in outs for n in needles)
+assert all(not re.search(rb"[0-9a-f]{32}", o) for o in outs)
+print("表示の出力:", *(len(o.split()) for o in outs), "語。ダミー秘密・引数・資格・鍵・ハッシュなし")
+PYEOF
+```
+
+```text
+表示の出力: 6 8 語。ダミー秘密・引数・資格・鍵・ハッシュなし
+```
+
+表示に残るのは、件数・要求番号・行為者名・操作名・仕様版・状態・期限だけです。行為者名や操作名も機微情報になり得るので、書き出したファイルは人間が管理し、エージェントには渡しません。
+
+### 4-10. 手順の中で知っておくこと
 
 - ここまでの出力は、実際にビルドしたバイナリで 2026-12-14（JST）にクラウドの Linux 環境で実行した結果です。ポート番号と、期限の値（`1797196284`）は実行ごとに変わります。
+- 4-9（K15a）は、4 節の `bash` ブロックを上から順に抜き出して新しいディレクトリで通しで実行し（終了コード 0、4 節の実行は約 4 秒）、続けて 5 節も実行して（約 5 秒）、各 `text` ブロックと突き合わせました。期限・ポート番号を除いて一致しています。`audit-show` / `pending-show` の拒否理由（`unknown_export`・`bad_export_file`・`broken_chain`・`bad_export`）と終了コード（1・使い方の誤りは 2）、形式を保った改変（末尾 1 件の削除と件数の調整、期限の書き換え）が成功として読めてしまう限界、`%HH` の符号化、出力に秘密・引数・資格・鍵・ハッシュが無いことは、すべてこの実行で確かめた結果です。
 - 宛先の受け口が HTTP/1.0 で応答すると、Kura は応答を受け付けず、`call` が `rejected` / `connect_failed` を返します（受け口は HTTP/1.1 で応答してください。4-1 の受け口はそうしています）。理由の語が実態と合わない点は、この手順では直さず、PR 本文で報告しています。
 - 両資格はそれぞれ 0600・32 バイトで、鍵と異なる値が必要です。同一ファイルや同一値の指定は待ち受け前に `same_credentials` で拒否されます。役割の取り違えも誤資格です。資格なし・誤資格の試みは拒否され、承認の監査ログへ経路の種別だけが記録されます（4-5。K9a）。
 - 検証に使った値はすべてダミーです。秘密の実値・資格の値・鍵の値は、この文書にも記録にも含まれていません。
@@ -1228,5 +1426,5 @@ cd ../.. && rm -rf kura-demo
 ## 関連
 
 - 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)、[0002 失敗した資格の監査](../decisions/0002-kura-failed-credential-audit.md)、[0003 監査の確認点](../decisions/0003-kura-audit-checkpoint.md)、[0004 KEK 更新](../decisions/0004-kura-kek-rotation.md)、[0005 資格・署名鍵の更新](../decisions/0005-kura-credential-and-signing-key-rotation.md)、[0006 バックアップと復元](../decisions/0006-kura-backup-and-restore.md)
-- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K14a）
+- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K15a）
 - 試験: `tests/run.sh` と `tests/*.sigil`
