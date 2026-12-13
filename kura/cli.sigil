@@ -213,7 +213,15 @@ fn cmd_init(args: &List<String>) -> Result<CliResult, CliResult>
       let c = f.close();
       return Err(rejected(&"already_exists"));
     }
-    Err(e) => {}
+    Err(e) => {
+      // 不存在（NotFound）を確認できたときだけ初期化へ進む。権限不足等は既存ファイルを上書きしないよう拒否する
+      match e {
+        IoError.NotFound(p) => {}
+        _ => {
+          return Err(rejected(&"io"));
+        }
+      }
+    }
   }
   let entry = KuraEntry.create(kek, ttl).map_err(|e| rejected(&reason_of(&e)))?;
   save_entry(&entry, &args)?;
@@ -286,6 +294,21 @@ fn join_input(input: &List<String>) -> Bytes
   return out;
 }
 
+fn attempted_exec(e: &EntryError) -> Bool
+  intent "実 HTTP 呼び出しを試みた後の失敗か（実行回数と監査記録を保存してから拒否を返す）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EntryError.ExecFailed => true,
+    EntryError.ConnectFailed => true,
+    EntryError.Timeout => true,
+    EntryError.BadResponse => true,
+    _ => false,
+  };
+}
+
 fn cmd_call(args: &List<String>, input: &List<String>, now: Int) -> Result<CliResult, CliResult>
   intent "call: 行為者として操作を依頼する。承認不要なら代行実行し、承認が要るなら承認要求として登録して番号を返す"
   requires none
@@ -297,24 +320,34 @@ fn cmd_call(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
   }
   let mut entry = load_entry(&args)?;
   let req = request(&arg_at(&args, 3), &arg_at(&args, 4), &arg_at(&args, 5), &arg_at(&args, 6), &arg_at(&args, 7), &join_input(&input));
-  let outcome = entry.call(&req, now, timeout_ms()).map_err(|e| rejected(&reason_of(&e)))?;
-  // 状態（実行回数・監査・承認要求）を保存できて初めて成功を報告する
-  save_entry(&entry, &args)?;
-  let mut out = List.new();
-  match outcome {
-    CallOutcome.Done(reply) => {
-      out.push(Out.Word("ok".clone()));
-      out.push(Out.Word("done".clone()));
-      out.push(Out.Num(reply.code));
-      out.push(Out.Body(reply.payload.clone()));
+  match entry.call(&req, now, timeout_ms()) {
+    Ok(outcome) => {
+      // 状態（実行回数・監査・承認要求）を保存できて初めて成功を報告する
+      save_entry(&entry, &args)?;
+      let mut out = List.new();
+      match outcome {
+        CallOutcome.Done(reply) => {
+          out.push(Out.Word("ok".clone()));
+          out.push(Out.Word("done".clone()));
+          out.push(Out.Num(reply.code));
+          out.push(Out.Body(reply.payload.clone()));
+        }
+        CallOutcome.Pending(id) => {
+          out.push(Out.Word("ok".clone()));
+          out.push(Out.Word("pending".clone()));
+          out.push(Out.Num(id));
+        }
+      }
+      return Ok(CliResult { code: 0, out: out });
     }
-    CallOutcome.Pending(id) => {
-      out.push(Out.Word("ok".clone()));
-      out.push(Out.Word("pending".clone()));
-      out.push(Out.Num(id));
+    Err(e) => {
+      // 実行を試みた後の失敗では、更新済みの実行回数と監査記録を保存してから拒否を返す
+      if attempted_exec(&e) {
+        save_entry(&entry, &args)?;
+      }
+      return Err(rejected(&reason_of(&e)));
     }
   }
-  return Ok(CliResult { code: 0, out: out });
 }
 
 fn cmd_requests(args: &List<String>) -> Result<CliResult, CliResult>

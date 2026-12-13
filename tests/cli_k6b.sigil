@@ -387,8 +387,13 @@ fn serve_local(port_out: &Atomic<Int>, hits: &Atomic<Int>, stop: &Atomic<Int>) -
                   let _ = stream.write_all(&http_200(&"pay-done".as_bytes()));
                   let _ = stream.shutdown();
                 } else {
-                  let _ = stream.write_all(&http_200(&echo_body));
-                  let _ = stream.shutdown();
+                  if contains_sub(&req, &"GET /v1/bad ".as_bytes()) {
+                    let _ = stream.write_all(&"not-http-response\r\n".as_bytes());
+                    let _ = stream.shutdown();
+                  } else {
+                    let _ = stream.write_all(&http_200(&echo_body));
+                    let _ = stream.shutdown();
+                  }
                 }
               }
               Err(e) => {
@@ -999,6 +1004,100 @@ fn t_final(kek: &String, st: &String) -> Result<Bool, Int>
   return Ok(true);
 }
 
+fn t_init_unreadable(dir: &String, kek: &String) -> Result<Bool, Int>
+  intent "読み取り権限の無い既存ファイルに対し、init が不存在と誤認して上書きせず拒否する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  let p = join_path(&dir, &"unreadable_state");
+  let path = Path.new(&p);
+  let sentinel = "existing-protected-state".as_bytes();
+  let opts = OpenOptions.new().read(false).write(true).create_new(true).follow_symlinks(false);
+  let mut f = opts.open(&path).map_err(|e| 150)?;
+  f.write_all(&sentinel).map_err(|e| 151)?;
+  f.set_mode(0).map_err(|e| 152)?;
+  let r = run_cli(&l4(&"init", &p, &kek, &"3600"), &nothing, 1000);
+  if !rej(&r, &"io") {
+    let _ = f.set_mode(384);
+    let _ = f.close();
+    return Err(153);
+  }
+  // rename で 0600 の新規ファイルへ差し替えられていないことを確認する
+  match file_mode_of(&path) {
+    Ok(m) => {
+      let _ = f.set_mode(384);
+      let _ = f.close();
+      return Err(154);
+    }
+    Err(e) => {}
+  }
+  f.set_mode(384).map_err(|e| 155)?;
+  f.close().map_err(|e| 156)?;
+  if snap(&p) != sentinel {
+    return Err(157);
+  }
+  return Ok(true);
+}
+
+fn t_call_exec_error(dir: &String, kek: &String, target: &String, hits: &Atomic<Int>) -> Result<Bool, Int>
+  intent "HTTP 実行を試みた後の失敗（不正応答・接続失敗）でも実行回数と監査記録が保存される"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let nothing = none_in();
+  let st3 = join_path(&dir, &"state_exec_err");
+  if !ok_plain(&run_cli(&l4(&"init", &st3, &kek, &"3600"), &nothing, 3500)) {
+    return Err(160);
+  }
+  if !ok_plain(&run_cli(&l4(&"put", &st3, &kek, &"api/demo"), &l1(&secret_main()), 3500)) {
+    return Err(161);
+  }
+  if !ok_plain(&run_cli(&l3(&"register", &st3, &kek), &spec_lines(&"bad_op", &target, &"GET", &"/v1/bad", &"1", &"no"), 3500)) {
+    return Err(162);
+  }
+  if !ok_plain(&run_cli(&l3(&"register", &st3, &kek), &spec_lines(&"dead_op", &"127.0.0.1:1", &"GET", &"/v1/status", &"1", &"no"), 3500)) {
+    return Err(163);
+  }
+  let a0 = run_cli(&l3(&"audit", &st3, &kek), &nothing, 3500);
+  if a0.code != 0 || num_at(&a0, 1) != 0 {
+    return Err(164);
+  }
+  // 1. 不正な HTTP 応答: 要求送信後に bad_response で拒否されるが、実行回数と監査（実行前＋失敗結果の 2 件）が保存される
+  let h0 = hits.load();
+  let r_bad = run_cli(&l8(&"call", &st3, &kek, &"agent-1", &"bad_op", &target, &"GET", &"/v1/bad"), &nothing, 3501);
+  if !rej(&r_bad, &"bad_response") || hits.load() != h0 + 1 {
+    return Err(165);
+  }
+  let a1 = run_cli(&l3(&"audit", &st3, &kek), &nothing, 3502);
+  if a1.code != 0 || num_at(&a1, 1) != 2 || !word_is(&a1, 2, &"intact") {
+    return Err(166);
+  }
+  // 実行回数が保存されているため、上限 1 回の 2 回目はネットワークへ出ず over_limit で拒否される
+  let before_over = snap(&st3);
+  let r_over = run_cli(&l8(&"call", &st3, &kek, &"agent-1", &"bad_op", &target, &"GET", &"/v1/bad"), &nothing, 3503);
+  if !rej(&r_over, &"over_limit") || hits.load() != h0 + 1 || snap(&st3) != before_over {
+    return Err(167);
+  }
+  // 2. 接続失敗: connect_failed でも実行回数と監査（+2 件）が保存され、2 回目は over_limit になる
+  let r_conn = run_cli(&l8(&"call", &st3, &kek, &"agent-1", &"dead_op", &"127.0.0.1:1", &"GET", &"/v1/status"), &nothing, 3504);
+  if !rej(&r_conn, &"connect_failed") {
+    return Err(168);
+  }
+  let a2 = run_cli(&l3(&"audit", &st3, &kek), &nothing, 3505);
+  if a2.code != 0 || num_at(&a2, 1) != 4 || !word_is(&a2, 2, &"intact") {
+    return Err(169);
+  }
+  let before_over2 = snap(&st3);
+  let r_over2 = run_cli(&l8(&"call", &st3, &kek, &"agent-1", &"dead_op", &"127.0.0.1:1", &"GET", &"/v1/status"), &nothing, 3506);
+  if !rej(&r_over2, &"over_limit") || snap(&st3) != before_over2 {
+    return Err(170);
+  }
+  return Ok(true);
+}
+
 fn run_client(target: &String, hits: &Atomic<Int>, dir: &String) -> Result<Int, Int>
   intent "ローカル受け口に対する K6b の全検査を順に実行する"
   requires none
@@ -1014,8 +1113,10 @@ fn run_client(target: &String, hits: &Atomic<Int>, dir: &String) -> Result<Int, 
   let st = join_path(&dir, &"state");
   t_missing_state(&kek, &st, &target)?;
   t_init(&dir, &kek, &kek_short, &st)?;
+  t_init_unreadable(&dir, &kek)?;
   t_put_register(&kek, &st, &target)?;
   t_call(&kek, &st, &target, &hits)?;
+  t_call_exec_error(&dir, &kek, &target, &hits)?;
   t_approval(&kek, &st, &target, &hits)?;
   t_expiry(&dir, &kek, &target)?;
   t_broken(&dir, &kek, &kek_wrong, &st)?;
