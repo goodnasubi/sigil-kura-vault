@@ -435,6 +435,7 @@ pub enum CheckpointError {
   BrokenChain,
   DifferentHistory,
   Stale,
+  KeyMismatch,
 }
 
 fn side_tag(side: AuditSide) -> Int
@@ -525,4 +526,18 @@ pub fn verify_checkpoint_exact(img: &Bytes, side: AuditSide, point: &Bytes, publ
     return Err(CheckpointError.Stale);
   }
   return Ok(signed);
+}
+
+pub fn resign_checkpoint(img: &Bytes, side: AuditSide, point: &Bytes, old_public: &EcdsaP256PublicKey, new_key: &EcdsaP256PrivateKey) -> Result<Bytes, CheckpointError>
+  intent "既存確認点を旧公開鍵で検証できた場合に限り、同じ件数・連鎖ハッシュの確認点を新署名鍵で再署名する"
+  requires none
+  ensures none
+  effects none
+{
+  let u_signed = verify_checkpoint(&img, side, &point, &old_public)?;
+  let body = point.slice(0, 45).map_err(|e| CheckpointError.Invalid)?;
+  let sig = ecdsa_p256_sign(&new_key, &body).map_err(|e| CheckpointError.Signing)?;
+  let mut out = body;
+  out.extend(&sig.to_der());
+  return Ok(out);
 }

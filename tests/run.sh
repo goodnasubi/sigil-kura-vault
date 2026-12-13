@@ -740,3 +740,167 @@ for needle in (b"dummy-k11a-bin-", k1, k2, hashlib.sha256(k1).digest(), hashlib.
 assert b"admin:rotate_kek" in state
 PYEOF4
 echo "K11a 実バイナリの一周も通った"
+
+echo "== 32. K11b 登録資格・承認資格・署名鍵の更新と失効の核: 実行試験と実バイナリ一周"
+KURA_TMP_J="$KURA_TMP_G/k11b"; mkdir -p "$KURA_TMP_J"
+KURA_TEST_DIR="$KURA_TMP_J" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* --allow fs.read="$KURA_TMP_J" --allow fs.write="$KURA_TMP_J" tests/credential_rotation_k11b.sigil
+echo "K11b 実行試験も全て通った"
+KC="$KURA_TMP_G/k11b_bin"; mkdir -p "$KC/stdir"
+CST="$KC/stdir/state"; CKEK="$KC/kek"
+CREG1="$KC/reg1"; CREG2="$KC/reg2"; CAPP1="$KC/app1"; CAPP2="$KC/app2"
+CSK1="$KC/sk1"; CSK2="$KC/sk2"; CPUB1="$KC/pub1"; CPUB2="$KC/pub2"
+CCP_G="$KC/gate.cp"; CCP_G_OLD="$KC/gate_old.cp"; CCP_A="$KC/approval.cp"
+(umask 077; head -c 32 /dev/urandom > "$CKEK")
+(umask 077; printf 'dummy-k11b-bin-rg1-%013d' 1 > "$CREG1")
+(umask 077; printf 'dummy-k11b-bin-rg2-%013d' 2 > "$CREG2")
+(umask 077; printf 'dummy-k11b-bin-ap1-%013d' 3 > "$CAPP1")
+(umask 077; printf 'dummy-k11b-bin-ap2-%013d' 4 > "$CAPP2")
+(umask 077; printf 'dummy-k11b-bin-sk1-%013d' 5 > "$CSK1")
+(umask 077; printf 'dummy-k11b-bin-sk2-%013d' 6 > "$CSK2")
+"$K" init "$CST" "$CKEK" 600 >/dev/null
+printf 'dummy-k11b-bin-secret-VAL\n' | "$K" put "$CST" "$CKEK" api/demo >/dev/null
+printf 'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n5\nyes\n' | "$K" register "$CST" "$CKEK" >/dev/null
+printf 'dummy-k11b-bin-arg1\n' | "$K" call "$CST" "$CKEK" agent-1 pay 127.0.0.1:9 POST /v1/pay >/dev/null
+"$K" decide "$CST" "$CKEK" 1 allow alice >/dev/null
+"$K" checkpoint pubkey "$CSK1" "$CPUB1" >/dev/null
+"$K" checkpoint issue "$CST" "$CKEK" "$CSK1" gate "$CCP_G" "$CREG1" "$CAPP1" >/dev/null
+"$K" checkpoint issue "$CST" "$CKEK" "$CSK1" gate "$CCP_G_OLD" "$CREG1" "$CAPP1" >/dev/null
+"$K" checkpoint issue "$CST" "$CKEK" "$CSK1" approval "$CCP_A" "$CREG1" "$CAPP1" >/dev/null
+cp "$CST" "$KC/state.orig"
+# シンボリックリンクの資格・署名鍵・引き継ぎ確認点は拒否する
+ln -s "$CREG2" "$KC/reg2_link"
+ln -s "$CSK2" "$KC/sk2_link"
+ln -s "$CCP_G" "$KC/cp_link"
+if "$K" rotate-credentials "$CST" "$CKEK" "$CREG1" "$KC/reg2_link" "$CAPP1" "$CAPP2" >"$KC/o_sym_reg" 2>&1; then echo "symlink 新登録資格が成功した" >&2; exit 1; fi
+grep -qx bad_new_registration_file "$KC/o_sym_reg"
+if "$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$KC/sk2_link" "$CPUB2" >"$KC/o_sym_sk" 2>&1; then echo "symlink 新署名鍵が成功した" >&2; exit 1; fi
+grep -qx bad_new_signing_key_file "$KC/o_sym_sk"
+if "$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$CSK2" "$CPUB2" --gate "$KC/cp_link" >"$KC/o_sym_cp" 2>&1; then echo "symlink 引き継ぎ確認点が成功した" >&2; exit 1; fi
+grep -qx bad_checkpoint_file "$KC/o_sym_cp"
+# 排他ロック保持中（flock）の rotate-credentials / rotate-signing-key は busy で拒否される
+if flock -x "$KC/stdir/.state.lock" "$K" rotate-credentials "$CST" "$CKEK" "$CREG1" "$CREG2" "$CAPP1" "$CAPP2" >"$KC/o_busy_cred" 2>&1; then echo "ロック保持中の rotate-credentials が成功した" >&2; exit 1; fi
+grep -qx busy "$KC/o_busy_cred"
+if flock -x "$KC/stdir/.state.lock" "$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$CSK2" "$CPUB2" >"$KC/o_busy_sk" 2>&1; then echo "ロック保持中の rotate-signing-key が成功した" >&2; exit 1; fi
+grep -qx busy "$KC/o_busy_sk"
+# 常駐サーバー稼働中もロック競合（busy）で拒否される
+"$SRV" "$CST" "$CKEK" "$CREG1" "$CAPP1" 127.0.0.1 0 >"$KC/srv1.out" 2>"$KC/srv1.err" &
+SRV1_PID=$!
+CPORT1=""
+for _ in $(seq 1 50); do
+  if [ "$(wc -l < "$KC/srv1.out")" -ge 2 ]; then CPORT1="$(sed -n '2p' "$KC/srv1.out")"; break; fi
+  sleep 0.1
+done
+[ -n "$CPORT1" ] || { echo "K11b サーバー(旧資格)の待ち受けポートが取得できない" >&2; exit 1; }
+if "$K" rotate-credentials "$CST" "$CKEK" "$CREG1" "$CREG2" "$CAPP1" "$CAPP2" >"$KC/o_srv_busy_c" 2>&1; then echo "サーバー稼働中の rotate-credentials が成功した" >&2; exit 1; fi
+grep -qx busy "$KC/o_srv_busy_c"
+if "$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$CSK2" "$CPUB2" >"$KC/o_srv_busy_s" 2>&1; then echo "サーバー稼働中の rotate-signing-key が成功した" >&2; exit 1; fi
+grep -qx busy "$KC/o_srv_busy_s"
+kill "$SRV1_PID" 2>/dev/null || true
+wait "$SRV1_PID" 2>/dev/null || true
+# 保存失敗（状態ディレクトリを読み取り専用化）時は io で拒否され、元の状態像が壊れない
+chmod 0500 "$KC/stdir"
+if "$K" rotate-credentials "$CST" "$CKEK" "$CREG1" "$CREG2" "$CAPP1" "$CAPP2" >"$KC/o_ro_c" 2>&1; then chmod 0700 "$KC/stdir"; echo "保存不能ディレクトリでの rotate-credentials が成功した" >&2; exit 1; fi
+chmod 0700 "$KC/stdir"
+grep -qx io "$KC/o_ro_c"
+cmp "$CST" "$KC/state.orig"
+# 正規の資格更新（署名鍵との分離検査つき）
+"$K" rotate-credentials "$CST" "$CKEK" "$CREG1" "$CREG2" "$CAPP1" "$CAPP2" "$CSK1" >"$KC/o_rot_c"
+grep -qx ok "$KC/o_rot_c"
+[ "$(stat -c %a "$CST")" = "600" ] || { echo "資格更新後の状態ファイルの権限が 0600 でない" >&2; exit 1; }
+# 更新後: 旧資格ファイルでの常駐サーバー起動は credential_mismatch で拒否される
+if "$SRV" "$CST" "$CKEK" "$CREG1" "$CAPP1" 127.0.0.1 0 >"$KC/o_srv_old" 2>&1; then echo "旧資格で常駐サーバーが起動した" >&2; exit 1; fi
+grep -qx credential_mismatch "$KC/o_srv_old"
+if "$SRV" "$CST" "$CKEK" "$CREG1" "$CAPP2" 127.0.0.1 0 >"$KC/o_srv_mix" 2>&1; then echo "片方旧資格で常駐サーバーが起動した" >&2; exit 1; fi
+grep -qx credential_mismatch "$KC/o_srv_mix"
+# 新資格で常駐サーバーを起動し、旧資格の登録・決定が 403（K9a 記録つき）で拒否され新資格でのみ通ることを確認
+"$SRV" "$CST" "$CKEK" "$CREG2" "$CAPP2" 127.0.0.1 0 >"$KC/srv2.out" 2>"$KC/srv2.err" &
+SRV2_PID=$!
+CPORT2=""
+for _ in $(seq 1 50); do
+  if [ "$(wc -l < "$KC/srv2.out")" -ge 2 ]; then CPORT2="$(sed -n '2p' "$KC/srv2.out")"; break; fi
+  sleep 0.1
+done
+[ -n "$CPORT2" ] || { echo "K11b サーバー(新資格)の待ち受けポートが取得できない" >&2; exit 1; }
+printf 'dummy-k11b-bin-arg2\n' | "$CL" "$CPORT2" call agent-1 pay 127.0.0.1:9 POST /v1/pay >"$KC/o_cl_call"
+grep -qx pending "$KC/o_cl_call"
+OLD_REG_CODE="$({ cat "$CREG1" && printf '\napi/old-denied\ndummy-k11b-bin-denied\n'; } | curl -s -o "$KC/o_old_reg" -w '%{http_code}' --noproxy '*' --data-binary @- "http://127.0.0.1:${CPORT2}/v1/secrets")"
+[ "$OLD_REG_CODE" = "403" ] || { echo "旧登録資格が 403 で拒否されなかった: $OLD_REG_CODE" >&2; exit 1; }
+grep -qx approval_required "$KC/o_old_reg"
+OLD_APP_CODE="$({ cat "$CAPP1" && printf '\nallow\nalice\n'; } | curl -s -o "$KC/o_old_app" -w '%{http_code}' --noproxy '*' --data-binary @- "http://127.0.0.1:${CPORT2}/v1/requests/2/decide")"
+[ "$OLD_APP_CODE" = "403" ] || { echo "旧承認資格が 403 で拒否されなかった: $OLD_APP_CODE" >&2; exit 1; }
+grep -qx approval_required "$KC/o_old_app"
+NEW_REG_CODE="$({ cat "$CREG2" && printf '\napi/new-ok\ndummy-k11b-bin-secret-NEW\n'; } | curl -s -o "$KC/o_new_reg" -w '%{http_code}' --noproxy '*' --data-binary @- "http://127.0.0.1:${CPORT2}/v1/secrets")"
+[ "$NEW_REG_CODE" = "200" ] || { echo "新登録資格が 200 で通らなかった: $NEW_REG_CODE" >&2; exit 1; }
+grep -qx ok "$KC/o_new_reg"
+NEW_APP_CODE="$({ cat "$CAPP2" && printf '\nallow\nalice\n'; } | curl -s -o "$KC/o_new_app" -w '%{http_code}' --noproxy '*' --data-binary @- "http://127.0.0.1:${CPORT2}/v1/requests/2/decide")"
+[ "$NEW_APP_CODE" = "200" ] || { echo "新承認資格が 200 で通らなかった: $NEW_APP_CODE" >&2; exit 1; }
+grep -qx approved "$KC/o_new_app"
+kill "$SRV2_PID" 2>/dev/null || true
+wait "$SRV2_PID" 2>/dev/null || true
+# 正規の署名鍵更新（新資格との分離検査 + gate/approval 両確認点の引き継ぎ再発行）
+"$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$CSK2" "$CPUB2" "$CREG2" "$CAPP2" --gate "$CCP_G" --approval "$CCP_A" >"$KC/o_rot_s"
+grep -qx ok "$KC/o_rot_s"
+[ "$(stat -c %a "$CST")" = "600" ] || { echo "署名鍵更新後の状態ファイルの権限が 0600 でない" >&2; exit 1; }
+[ "$(stat -c %a "$CPUB2")" = "600" ] || { echo "新公開鍵ファイルの権限が 0600 でない" >&2; exit 1; }
+[ "$(stat -c %a "$CCP_G")" = "600" ] || { echo "引き継ぎ gate 確認点の権限が 0600 でない" >&2; exit 1; }
+[ "$(stat -c %a "$CCP_A")" = "600" ] || { echo "引き継ぎ approval 確認点の権限が 0600 でない" >&2; exit 1; }
+# 旧署名鍵での checkpoint issue は signing_key_mismatch で拒否される
+if "$K" checkpoint issue "$CST" "$CKEK" "$CSK1" gate "$CCP_G" >"$KC/o_old_sk_issue" 2>&1; then echo "旧署名鍵で checkpoint issue が成功した" >&2; exit 1; fi
+grep -qx signing_key_mismatch "$KC/o_old_sk_issue"
+# 引き継いだ gate 確認点は新公開鍵で検証を通り、旧公開鍵で発行済みの確認点も旧公開鍵で検証を通る
+CG_LEN="$("$K" audit "$CST" "$CKEK" | sed -n '2p')"
+CA_LEN="$("$K" audit "$CST" "$CKEK" | sed -n '4p')"
+"$K" checkpoint issue "$CST" "$CKEK" "$CSK2" gate "$CCP_G" "$CREG2" "$CAPP2" >"$KC/o_ig2"
+[ "$(cat "$KC/o_ig2")" = "$(printf 'ok\n%s' "$CG_LEN")" ]
+"$K" checkpoint verify "$CST" "$CKEK" "$CPUB2" gate "$CCP_G" >"$KC/o_vg2"
+[ "$(cat "$KC/o_vg2")" = "$(printf 'ok\nverified\n%s' "$CG_LEN")" ]
+"$K" checkpoint verify "$CST" "$CKEK" "$CPUB1" gate "$CCP_G_OLD" >"$KC/o_vg_old" || grep -qx stale_checkpoint "$KC/o_vg_old"
+# 引き継いだ approval 確認点は更新・K9a 記録分だけ古いため stale_checkpoint -> 新署名鍵で再発行して新公開鍵で検証を通る
+if "$K" checkpoint verify "$CST" "$CKEK" "$CPUB2" approval "$CCP_A" >"$KC/o_va_stale" 2>&1; then echo "古い approval 確認点が exact 検証を通った" >&2; exit 1; fi
+grep -qx stale_checkpoint "$KC/o_va_stale"
+"$K" checkpoint issue "$CST" "$CKEK" "$CSK2" approval "$CCP_A" "$CREG2" "$CAPP2" >"$KC/o_ia2"
+[ "$(cat "$KC/o_ia2")" = "$(printf 'ok\n%s' "$CA_LEN")" ]
+"$K" checkpoint verify "$CST" "$CKEK" "$CPUB2" approval "$CCP_A" >"$KC/o_va2"
+[ "$(cat "$KC/o_va2")" = "$(printf 'ok\nverified\n%s' "$CA_LEN")" ]
+# エージェント向けクライアントには資格・署名鍵更新コマンドが無く、サーバー・クライアントの本文にも更新経路が無い
+for cmd in rotate-credentials rotate-signing-key; do
+  set +e
+  "$CL" 1 "$cmd" >"$KC/o_cl_${cmd}" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" = 2 ] || { echo "クライアントの $cmd の終了コードが 2 でない: $rc" >&2; exit 1; }
+  grep -qx usage "$KC/o_cl_${cmd}"
+done
+if grep -qE 'rotate-credentials|rotate_credentials|rotate-signing-key|rotate_signing_key' kura/server.sigil kura/server_main.sigil kura/client.sigil kura/client_main.sigil; then
+  echo "サーバーまたはクライアントに資格・署名鍵更新経路が現れた" >&2; exit 1
+fi
+# 状態像・確認点・公開鍵・標準出力に秘密・資格・署名鍵・KEK の値が含まれない
+python3 - "$CST" "$CKEK" "$CREG1" "$CREG2" "$CAPP1" "$CAPP2" "$CSK1" "$CSK2" "$KC" "$CPUB1" "$CPUB2" "$CCP_G" "$CCP_A" <<'PYEOF5'
+import glob, sys
+state = open(sys.argv[1], "rb").read()
+secrets = [
+    b"dummy-k11b-bin-secret-",
+    b"dummy-k11b-bin-denied",
+    open(sys.argv[2], "rb").read(),
+    open(sys.argv[3], "rb").read(),
+    open(sys.argv[4], "rb").read(),
+    open(sys.argv[5], "rb").read(),
+    open(sys.argv[6], "rb").read(),
+    open(sys.argv[7], "rb").read(),
+    open(sys.argv[8], "rb").read(),
+]
+blobs = [
+    state,
+    open(sys.argv[10], "rb").read(),
+    open(sys.argv[11], "rb").read(),
+    open(sys.argv[12], "rb").read(),
+    open(sys.argv[13], "rb").read(),
+] + [open(f, "rb").read() for f in glob.glob(sys.argv[9] + "/o_*")]
+for needle in secrets:
+    for blob in blobs:
+        assert needle not in blob, "漏えい検出"
+assert b"admin:rotate_credentials" in state
+assert b"admin:rotate_signing_key" in state
+PYEOF5
+echo "K11b 実バイナリの一周も通った"
+

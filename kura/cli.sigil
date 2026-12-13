@@ -9,6 +9,7 @@ use kura.entry.CallOutcome;
 use kura.entry.EntryError;
 use kura.entry.KuraEntry;
 use kura.entry.RequestSummary;
+use kura.entry.RotateError;
 use kura.gate.OpSpec;
 use kura.gate.op_spec;
 use kura.gate.request;
@@ -642,6 +643,21 @@ fn checkpoint_reason(e: &CheckpointError) -> String
     CheckpointError.BrokenChain => "broken_chain",
     CheckpointError.DifferentHistory => "different_history",
     CheckpointError.Stale => "stale_checkpoint",
+    CheckpointError.KeyMismatch => "signing_key_mismatch",
+  };
+}
+
+fn rotate_reason(e: &RotateError) -> String
+  intent "資格・署名鍵更新の拒否理由を固定の語へ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    RotateError.BadInput => "bad_request",
+    RotateError.CredentialMismatch => "credential_mismatch",
+    RotateError.SigningKeyMismatch => "signing_key_mismatch",
+    RotateError.AuditFailed => "audit_failed",
   };
 }
 
@@ -704,16 +720,25 @@ fn load_secret_32_0600(path: &String, reason: &String) -> Result<Bytes, CliResul
   return res;
 }
 
+fn load_signing_key_with_reason(path: &String, reason: &String) -> Result<LoadedSigningKey, CliResult>
+  intent "署名鍵ファイル（0600・32 バイト・P-256 範囲内）を読み、鍵と照合用ハッシュを返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let buf = load_secret_32_0600(&path, &reason)?;
+  let hash = sha256(&buf);
+  let key = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(buf)).map_err(|e| rejected(&reason))?;
+  return Ok(LoadedSigningKey { key: key, hash: hash });
+}
+
 fn load_signing_key(path: &String) -> Result<LoadedSigningKey, CliResult>
   intent "署名鍵ファイル（0600・32 バイト・P-256 範囲内）を読み、鍵と照合用ハッシュを返す"
   requires none
   ensures none
   effects fs
 {
-  let buf = load_secret_32_0600(&path, &"bad_signing_key_file")?;
-  let hash = sha256(&buf);
-  let key = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(buf)).map_err(|e| rejected(&"bad_signing_key_file"))?;
-  return Ok(LoadedSigningKey { key: key, hash: hash });
+  return load_signing_key_with_reason(&path, &"bad_signing_key_file");
 }
 
 fn load_credential_hash(path: &String, reason: &String) -> Result<Bytes, CliResult>
@@ -789,13 +814,17 @@ fn cmd_checkpoint_issue_locked(state_path: &String, kek: Secret, sk: &EcdsaP256P
   effects fs, random
 {
   let entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  let public = ecdsa_p256_public_key(&sk);
+  let pub_hash = sha256(&public.to_bytes());
+  if !entry.matches_signing_pubkey(&pub_hash) {
+    return Err(rejected(&"signing_key_mismatch"));
+  }
   let cp_p = Path.new(&cp_path);
   let probe = OpenOptions.new().read(true).follow_symlinks(false);
   match probe.open(&cp_p) {
     Ok(f) => {
       let _ = f.close();
       let existing = read_bounded(&cp_p).map_err(|e| rejected(&"bad_checkpoint_file"))?;
-      let public = ecdsa_p256_public_key(&sk);
       let prev = entry.verify_audit_checkpoint(side_of(is_gate), &existing, &public).map_err(|e| rejected(&checkpoint_reason(&e)))?;
     }
     Err(e) => {
@@ -1048,6 +1077,281 @@ fn cmd_rotate_kek(args: &List<String>) -> Result<CliResult, CliResult>
   return res;
 }
 
+fn cmd_rotate_credentials_locked(state_path: &String, kek: Secret, old_reg_hash: &Bytes, new_reg_hash: &Bytes, old_app_hash: &Bytes, new_app_hash: &Bytes) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で状態像の復元・資格拘束の更新・監査記録・0600 原子的保存を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let mut entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  let u_ok = entry.rotate_credentials(&old_reg_hash, &new_reg_hash, &old_app_hash, &new_app_hash).map_err(|e| rejected(&rotate_reason(&e)))?;
+  entry.save_file(&Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_rotate_credentials(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "rotate-credentials: 旧・新の登録資格・承認資格の権限・長さ・分離を検査し、排他ロック下で拘束を更新して原子的に保存する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let n = args.len();
+  if n != 7 && n != 8 {
+    return Err(usage());
+  }
+  let state_path = arg_at(&args, 1);
+  let kek_path = arg_at(&args, 2);
+  let old_reg_path = arg_at(&args, 3);
+  let new_reg_path = arg_at(&args, 4);
+  let old_app_path = arg_at(&args, 5);
+  let new_app_path = arg_at(&args, 6);
+  if state_path.byte_len() == 0 || kek_path.byte_len() == 0 || old_reg_path.byte_len() == 0 || new_reg_path.byte_len() == 0 || old_app_path.byte_len() == 0 || new_app_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  if kek_path == state_path {
+    return Err(rejected(&"bad_key_file"));
+  }
+  if old_reg_path == state_path {
+    return Err(rejected(&"bad_old_registration_file"));
+  }
+  if old_app_path == state_path {
+    return Err(rejected(&"bad_old_approval_file"));
+  }
+  if new_reg_path == state_path || new_reg_path == kek_path || new_reg_path == old_reg_path || new_reg_path == old_app_path {
+    return Err(rejected(&"same_credentials"));
+  }
+  if new_app_path == state_path || new_app_path == kek_path || new_app_path == old_reg_path || new_app_path == old_app_path || new_app_path == new_reg_path {
+    return Err(rejected(&"same_credentials"));
+  }
+  let mut signing_path = "".clone();
+  if n == 8 {
+    signing_path = arg_at(&args, 7);
+    if signing_path.byte_len() == 0 {
+      return Err(usage());
+    }
+    if signing_path == state_path || signing_path == kek_path {
+      return Err(rejected(&"same_signing_key"));
+    }
+    if new_reg_path == signing_path || new_app_path == signing_path {
+      return Err(rejected(&"same_credentials"));
+    }
+  }
+  let old_reg_hash = load_credential_hash(&old_reg_path, &"bad_old_registration_file")?;
+  let new_reg_hash = load_credential_hash(&new_reg_path, &"bad_new_registration_file")?;
+  let old_app_hash = load_credential_hash(&old_app_path, &"bad_old_approval_file")?;
+  let new_app_hash = load_credential_hash(&new_app_path, &"bad_new_approval_file")?;
+  let kek = load_kek_with_hash(&kek_path)?;
+  if ct_eq(&new_reg_hash, &new_app_hash) || ct_eq(&new_reg_hash, &old_reg_hash) || ct_eq(&new_reg_hash, &old_app_hash) || ct_eq(&new_app_hash, &old_reg_hash) || ct_eq(&new_app_hash, &old_app_hash) || ct_eq(&new_reg_hash, &kek.hash) || ct_eq(&new_app_hash, &kek.hash) {
+    return Err(rejected(&"same_credentials"));
+  }
+  if n == 8 {
+    let sk = load_signing_key(&signing_path)?;
+    if ct_eq(&new_reg_hash, &sk.hash) || ct_eq(&new_app_hash, &sk.hash) {
+      return Err(rejected(&"same_credentials"));
+    }
+  }
+  let lock = acquire_state_lock(&state_path)?;
+  let res = cmd_rotate_credentials_locked(&state_path, kek.secret, &old_reg_hash, &new_reg_hash, &old_app_hash, &new_app_hash);
+  release_state_lock(lock);
+  return res;
+}
+
+fn read_existing_checkpoint_file(cp_path: &String) -> Result<Bytes, CliResult>
+  intent "引き継ぎ対象の既存確認点ファイルを symlink 非追従で確認し読み込む"
+  requires none
+  ensures none
+  effects fs
+{
+  let cp_p = Path.new(&cp_path);
+  let probe = OpenOptions.new().read(true).follow_symlinks(false);
+  match probe.open(&cp_p) {
+    Ok(f) => {
+      let _ = f.close();
+    }
+    Err(e) => {
+      return match e {
+        IoError.NotFound(p) => Err(rejected(&"missing_checkpoint")),
+        _ => Err(rejected(&"bad_checkpoint_file")),
+      };
+    }
+  }
+  return read_bounded(&cp_p).map_err(|e| rejected(&"bad_checkpoint_file"));
+}
+
+fn cmd_rotate_signing_key_locked(state_path: &String, kek: Secret, old_sk: &EcdsaP256PrivateKey, new_sk: &EcdsaP256PrivateKey, new_pub_path: &String, has_gate_cp: Bool, gate_cp_path: &String, has_app_cp: Bool, app_cp_path: &String) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で旧署名鍵照合・引き継ぎ確認点検証と再署名・拘束更新・監査記録・0600 原子的保存を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let mut entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  let old_pub = ecdsa_p256_public_key(&old_sk);
+  let old_pub_hash = sha256(&old_pub.to_bytes());
+  let new_pub_bytes = ecdsa_p256_public_key(&new_sk).to_bytes();
+  let new_pub_hash = sha256(&new_pub_bytes);
+  if !entry.matches_signing_pubkey(&old_pub_hash) {
+    return Err(rejected(&"signing_key_mismatch"));
+  }
+  let mut resigned_gate = Bytes.new();
+  if has_gate_cp {
+    let existing = read_existing_checkpoint_file(&gate_cp_path)?;
+    resigned_gate = entry.resign_audit_checkpoint(AuditSide.Gate, &existing, &old_pub, &new_sk).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+  }
+  let mut resigned_app = Bytes.new();
+  if has_app_cp {
+    let existing = read_existing_checkpoint_file(&app_cp_path)?;
+    resigned_app = entry.resign_audit_checkpoint(AuditSide.Approval, &existing, &old_pub, &new_sk).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+  }
+  let u_ok = entry.rotate_signing_key(&old_pub_hash, &new_pub_hash).map_err(|e| rejected(&rotate_reason(&e)))?;
+  entry.save_file(&Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  write_atomic_0600(&Path.new(&new_pub_path), &new_pub_bytes).map_err(|e| rejected(&"io"))?;
+  if has_gate_cp {
+    write_atomic_0600(&Path.new(&gate_cp_path), &resigned_gate).map_err(|e| rejected(&"io"))?;
+  }
+  if has_app_cp {
+    write_atomic_0600(&Path.new(&app_cp_path), &resigned_app).map_err(|e| rejected(&"io"))?;
+  }
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_rotate_signing_key(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "rotate-signing-key: 旧・新の署名鍵の権限・長さ・P-256 範囲・分離を検査し、排他ロック下で拘束を更新・新公開鍵書き出し・必要時は既存確認点引き継ぎ再発行を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let n = args.len();
+  if n < 6 {
+    return Err(usage());
+  }
+  let state_path = arg_at(&args, 1);
+  let kek_path = arg_at(&args, 2);
+  let old_sk_path = arg_at(&args, 3);
+  let new_sk_path = arg_at(&args, 4);
+  let new_pub_path = arg_at(&args, 5);
+  if state_path.byte_len() == 0 || kek_path.byte_len() == 0 || old_sk_path.byte_len() == 0 || new_sk_path.byte_len() == 0 || new_pub_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  let mut i = 6;
+  let mut has_creds = false;
+  let mut reg_path = "".clone();
+  let mut app_path = "".clone();
+  if i < n {
+    let tok = arg_at(&args, i);
+    if tok != "--gate" && tok != "--approval" {
+      if i + 1 >= n {
+        return Err(usage());
+      }
+      let tok2 = arg_at(&args, i + 1);
+      if tok.byte_len() == 0 || tok2.byte_len() == 0 || tok2 == "--gate" || tok2 == "--approval" {
+        return Err(usage());
+      }
+      has_creds = true;
+      reg_path = tok;
+      app_path = tok2;
+      i = i + 2;
+    }
+  }
+  let mut has_gate_cp = false;
+  let mut gate_cp_path = "".clone();
+  let mut has_app_cp = false;
+  let mut app_cp_path = "".clone();
+  while i < n {
+    let flag = arg_at(&args, i);
+    if flag == "--gate" {
+      if has_gate_cp || i + 1 >= n {
+        return Err(usage());
+      }
+      gate_cp_path = arg_at(&args, i + 1);
+      if gate_cp_path.byte_len() == 0 {
+        return Err(usage());
+      }
+      has_gate_cp = true;
+      i = i + 2;
+    } else if flag == "--approval" {
+      if has_app_cp || i + 1 >= n {
+        return Err(usage());
+      }
+      app_cp_path = arg_at(&args, i + 1);
+      if app_cp_path.byte_len() == 0 {
+        return Err(usage());
+      }
+      has_app_cp = true;
+      i = i + 2;
+    } else {
+      return Err(usage());
+    }
+  }
+  if kek_path == state_path {
+    return Err(rejected(&"bad_key_file"));
+  }
+  if old_sk_path == state_path {
+    return Err(rejected(&"bad_old_signing_key_file"));
+  }
+  if new_sk_path == state_path || new_sk_path == kek_path || new_sk_path == old_sk_path {
+    return Err(rejected(&"same_signing_key"));
+  }
+  if new_pub_path == state_path || new_pub_path == kek_path || new_pub_path == old_sk_path || new_pub_path == new_sk_path {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  if has_creds {
+    if reg_path == state_path {
+      return Err(rejected(&"bad_registration_file"));
+    }
+    if app_path == state_path {
+      return Err(rejected(&"bad_approval_file"));
+    }
+    if reg_path == app_path {
+      return Err(rejected(&"same_credentials"));
+    }
+    if new_sk_path == reg_path || new_sk_path == app_path {
+      return Err(rejected(&"same_signing_key"));
+    }
+    if new_pub_path == reg_path || new_pub_path == app_path {
+      return Err(rejected(&"bad_pubkey_file"));
+    }
+  }
+  if has_gate_cp {
+    if gate_cp_path == state_path || gate_cp_path == kek_path || gate_cp_path == old_sk_path || gate_cp_path == new_sk_path || gate_cp_path == new_pub_path {
+      return Err(rejected(&"bad_checkpoint_file"));
+    }
+    if has_creds && (gate_cp_path == reg_path || gate_cp_path == app_path) {
+      return Err(rejected(&"bad_checkpoint_file"));
+    }
+  }
+  if has_app_cp {
+    if app_cp_path == state_path || app_cp_path == kek_path || app_cp_path == old_sk_path || app_cp_path == new_sk_path || app_cp_path == new_pub_path {
+      return Err(rejected(&"bad_checkpoint_file"));
+    }
+    if has_creds && (app_cp_path == reg_path || app_cp_path == app_path) {
+      return Err(rejected(&"bad_checkpoint_file"));
+    }
+    if has_gate_cp && app_cp_path == gate_cp_path {
+      return Err(rejected(&"bad_checkpoint_file"));
+    }
+  }
+  let old_sk = load_signing_key_with_reason(&old_sk_path, &"bad_old_signing_key_file")?;
+  let new_sk = load_signing_key_with_reason(&new_sk_path, &"bad_new_signing_key_file")?;
+  let kek = load_kek_with_hash(&kek_path)?;
+  if ct_eq(&new_sk.hash, &old_sk.hash) || ct_eq(&new_sk.hash, &kek.hash) {
+    return Err(rejected(&"same_signing_key"));
+  }
+  if has_creds {
+    let reg_hash = load_credential_hash(&reg_path, &"bad_registration_file")?;
+    let app_hash = load_credential_hash(&app_path, &"bad_approval_file")?;
+    if ct_eq(&reg_hash, &app_hash) {
+      return Err(rejected(&"same_credentials"));
+    }
+    if ct_eq(&new_sk.hash, &reg_hash) || ct_eq(&new_sk.hash, &app_hash) {
+      return Err(rejected(&"same_signing_key"));
+    }
+  }
+  let lock = acquire_state_lock(&state_path)?;
+  let res = cmd_rotate_signing_key_locked(&state_path, kek.secret, &old_sk.key, &new_sk.key, &new_pub_path, has_gate_cp, &gate_cp_path, has_app_cp, &app_cp_path);
+  release_state_lock(lock);
+  return res;
+}
+
 pub fn needs_input(args: &List<String>) -> Bool
   intent "このコマンドが標準入力（秘密・仕様・依頼の引数）を読むか"
   requires none
@@ -1094,6 +1398,12 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
   }
   if cmd == "rotate-kek" {
     return cmd_rotate_kek(&args);
+  }
+  if cmd == "rotate-credentials" {
+    return cmd_rotate_credentials(&args);
+  }
+  if cmd == "rotate-signing-key" {
+    return cmd_rotate_signing_key(&args);
   }
   return Err(usage());
 }

@@ -10,6 +10,7 @@ use kura.approval_request.RequestStatus;
 use kura.audit.AuditLog;
 use kura.audit.AuditSide;
 use kura.audit.CheckpointError;
+use kura.audit.resign_checkpoint;
 use kura.audit.sign_checkpoint;
 use kura.audit.verify_checkpoint;
 use kura.audit.verify_checkpoint_exact;
@@ -68,6 +69,13 @@ pub enum EntryError {
   BadRequests,
   BadAudit,
   Inconsistent,
+}
+
+pub enum RotateError {
+  BadInput,
+  CredentialMismatch,
+  SigningKeyMismatch,
+  AuditFailed,
 }
 
 pub enum CallOutcome {
@@ -160,8 +168,26 @@ fn count_denied(log: &AuditLog) -> Int
   return n;
 }
 
+fn is_admin_rotate(tag: &String, op: &String) -> Bool
+  intent "承認の監査ログの 1 件が管理更新（KEK・資格・署名鍵）の記録か"
+  requires none
+  ensures none
+  effects none
+{
+  if tag == "admin:rotate_kek" && op == "rotate_kek" {
+    return true;
+  }
+  if tag == "admin:rotate_credentials" && op == "rotate_credentials" {
+    return true;
+  }
+  if tag == "admin:rotate_signing_key" && op == "rotate_signing_key" {
+    return true;
+  }
+  return false;
+}
+
 fn count_admin_rotate(log: &AuditLog) -> Int
-  intent "承認の監査ログにある KEK 更新（admin:rotate_kek）の記録件数"
+  intent "承認の監査ログにある管理更新（KEK・資格・署名鍵）の記録件数"
   requires none
   ensures none
   effects none
@@ -171,15 +197,13 @@ fn count_admin_rotate(log: &AuditLog) -> Int
   while i < log.len() {
     match log.approval_at(i) {
       Some(tag) => {
-        if tag == "admin:rotate_kek" {
-          match log.op_at(i) {
-            Some(op) => {
-              if op == "rotate_kek" {
-                n = n + 1;
-              }
+        match log.op_at(i) {
+          Some(op) => {
+            if is_admin_rotate(&tag, &op) {
+              n = n + 1;
             }
-            None => {}
           }
+          None => {}
         }
       }
       None => {}
@@ -197,6 +221,9 @@ pub struct KuraEntry {
   log: AuditLog,
   held: List<Held>,
   ttl: Int,
+  reg_hash: Bytes,
+  app_hash: Bytes,
+  signing_pub_hash: Bytes,
 }
 
 fn map_gate_error(e: GateError) -> EntryError
@@ -441,7 +468,7 @@ impl KuraEntry {
       return Err(EntryError.BadRequest);
     }
     let vault = Vault.new(kek).map_err(|e| EntryError.VaultFailed)?;
-    return Ok(KuraEntry { vault: vault, gate: Gate.new(), book: ApprovalBook.new(), queue: RequestQueue.new(), log: AuditLog.new(), held: List.new(), ttl: approval_ttl });
+    return Ok(KuraEntry { vault: vault, gate: Gate.new(), book: ApprovalBook.new(), queue: RequestQueue.new(), log: AuditLog.new(), held: List.new(), ttl: approval_ttl, reg_hash: Bytes.new(), app_hash: Bytes.new(), signing_pub_hash: Bytes.new() });
   }
 
   // 範囲: 秘密を名前で登録する（書き込みのみ。値を読み出す入口は無い）。
@@ -674,13 +701,53 @@ impl KuraEntry {
     return AuditSummary { gate_len: self.gate.audit_len(), gate_intact: intact(&gimg), gate_head: head_of(&gimg), approval_len: self.log.len(), approval_intact: self.log.is_intact(), approval_head: self.log.head() };
   }
 
-  // 範囲: 指定した種別（操作ゲート／承認）の監査ログの現在位置を専用鍵で署名する（ADR 0003）。秘密・資格・依頼本文は含めない。
+  // 範囲: 状態像に資格の拘束があるとき、渡された登録資格・承認資格のハッシュが定数時間比較で一致するか（未拘束の既存像は true）。
+  pub fn matches_credentials(self: &KuraEntry, reg_hash: &Bytes, app_hash: &Bytes) -> Bool
+    intent "状態像の資格拘束と渡された登録資格・承認資格ハッシュが一致するか（未拘束なら true）"
+    requires none
+    ensures none
+    effects none
+  {
+    if self.reg_hash.byte_len() == 0 && self.app_hash.byte_len() == 0 {
+      return true;
+    }
+    if self.reg_hash.byte_len() != 32 || self.app_hash.byte_len() != 32 {
+      return false;
+    }
+    if reg_hash.byte_len() != 32 || app_hash.byte_len() != 32 {
+      return false;
+    }
+    return ct_eq(&self.reg_hash, &reg_hash) && ct_eq(&self.app_hash, &app_hash);
+  }
+
+  // 範囲: 状態像に署名公開鍵の拘束があるとき、渡された公開鍵の SHA-256 ハッシュが定数時間比較で一致するか（未拘束の既存像は true）。
+  pub fn matches_signing_pubkey(self: &KuraEntry, pub_hash: &Bytes) -> Bool
+    intent "状態像の署名公開鍵拘束と渡された公開鍵ハッシュが一致するか（未拘束なら true）"
+    requires none
+    ensures none
+    effects none
+  {
+    if self.signing_pub_hash.byte_len() == 0 {
+      return true;
+    }
+    if self.signing_pub_hash.byte_len() != 32 || pub_hash.byte_len() != 32 {
+      return false;
+    }
+    return ct_eq(&self.signing_pub_hash, &pub_hash);
+  }
+
+  // 範囲: 指定した種別（操作ゲート／承認）の監査ログの現在位置を専用鍵で署名する（ADR 0003・ADR 0005）。
+  // 状態像に署名公開鍵の拘束がある場合は一致しない鍵を拒否する。秘密・資格・依頼本文は含めない。
   pub fn sign_audit_checkpoint(self: &KuraEntry, side: AuditSide, key: &EcdsaP256PrivateKey) -> Result<Bytes, CheckpointError>
     intent "指定種別の監査ログの現在位置を署名つき確認点として生成する"
     requires none
     ensures none
     effects none
   {
+    let pub_hash = sha256(&ecdsa_p256_public_key(&key).to_bytes());
+    if !self.matches_signing_pubkey(&pub_hash) {
+      return Err(CheckpointError.KeyMismatch);
+    }
     match side {
       AuditSide.Gate => {
         let gimg = self.gate.audit_bytes();
@@ -689,6 +756,29 @@ impl KuraEntry {
       }
       AuditSide.Approval => {
         return sign_checkpoint(&self.log, AuditSide.Approval, &key);
+      }
+    }
+  }
+
+  // 範囲: 署名鍵更新時の確認点引き継ぎ。旧公開鍵が状態像の拘束と一致し、既存確認点を旧公開鍵で検証できた場合に限り、同じ件数・連鎖ハッシュの確認点を新署名鍵で再署名する（ADR 0005）。
+  pub fn resign_audit_checkpoint(self: &KuraEntry, side: AuditSide, point: &Bytes, old_public: &EcdsaP256PublicKey, new_key: &EcdsaP256PrivateKey) -> Result<Bytes, CheckpointError>
+    intent "既存確認点を旧公開鍵で検証できた場合に限り、同じ件数・連鎖ハッシュの確認点を新署名鍵で再署名する"
+    requires none
+    ensures none
+    effects none
+  {
+    let old_pub_hash = sha256(&old_public.to_bytes());
+    if !self.matches_signing_pubkey(&old_pub_hash) {
+      return Err(CheckpointError.KeyMismatch);
+    }
+    match side {
+      AuditSide.Gate => {
+        let gimg = self.gate.audit_bytes();
+        return resign_checkpoint(&gimg, AuditSide.Gate, &point, &old_public, &new_key);
+      }
+      AuditSide.Approval => {
+        let aimg = self.log.to_bytes();
+        return resign_checkpoint(&aimg, AuditSide.Approval, &point, &old_public, &new_key);
       }
     }
   }
@@ -750,15 +840,75 @@ impl KuraEntry {
     return Ok(n);
   }
 
-  // 範囲: 入口の全状態の像（版つき）を返す。保管庫は暗号化済み、承認簿はトークンを含まず、要求簿・監査ログは引数の SHA-256 だけ。承認トークンは含めない。
-  pub fn to_bytes(self: &KuraEntry) -> Bytes
-    intent "入口の全状態の像を返す（秘密の平文・トークン・生の引数は含まれない）"
+  // 範囲: 登録資格・承認資格の拘束を新資格のハッシュへ更新し、更新の事実を承認の監査ログへ 1 件記録する（ADR 0005）。
+  // 既存の拘束がある場合は旧資格ハッシュの一致を必須とし、監査ログへ追記できない場合は更新を成立させない。資格の値やハッシュは監査記録に入れない。
+  pub fn rotate_credentials(self: &mut KuraEntry, old_reg_hash: &Bytes, new_reg_hash: &Bytes, old_app_hash: &Bytes, new_app_hash: &Bytes) -> Result<Bool, RotateError>
+    intent "登録資格・承認資格の拘束を新資格ハッシュへ更新し、承認の監査ログへ記録する"
     requires none
     ensures none
     effects none
   {
+    if old_reg_hash.byte_len() != 32 || new_reg_hash.byte_len() != 32 || old_app_hash.byte_len() != 32 || new_app_hash.byte_len() != 32 {
+      return Err(RotateError.BadInput);
+    }
+    if ct_eq(&new_reg_hash, &new_app_hash) || ct_eq(&new_reg_hash, &old_reg_hash) || ct_eq(&new_reg_hash, &old_app_hash) || ct_eq(&new_app_hash, &old_reg_hash) || ct_eq(&new_app_hash, &old_app_hash) {
+      return Err(RotateError.BadInput);
+    }
+    if !self.matches_credentials(&old_reg_hash, &old_app_hash) {
+      return Err(RotateError.CredentialMismatch);
+    }
+    let tag = "admin:rotate_credentials";
+    let digest = sha256(&tag.as_bytes());
+    if !self.log.is_intact() {
+      return Err(RotateError.AuditFailed);
+    }
+    let u_can = self.log.can_append(&"operator", &"rotate_credentials", 0, &tag, &digest).map_err(|e| RotateError.AuditFailed)?;
+    let u_seq = self.log.append_digest(&"operator", &"rotate_credentials", 0, &tag, &digest).map_err(|e| RotateError.AuditFailed)?;
+    self.reg_hash = new_reg_hash.clone();
+    self.app_hash = new_app_hash.clone();
+    return Ok(true);
+  }
+
+  // 範囲: 署名公開鍵の拘束を新公開鍵のハッシュへ更新し、更新の事実を承認の監査ログへ 1 件記録する（ADR 0005）。
+  // 既存の拘束がある場合は旧公開鍵ハッシュの一致を必須とし、監査ログへ追記できない場合は更新を成立させない。鍵やハッシュは監査記録に入れない。
+  pub fn rotate_signing_key(self: &mut KuraEntry, old_pub_hash: &Bytes, new_pub_hash: &Bytes) -> Result<Bool, RotateError>
+    intent "署名公開鍵の拘束を新公開鍵ハッシュへ更新し、承認の監査ログへ記録する"
+    requires none
+    ensures none
+    effects none
+  {
+    if old_pub_hash.byte_len() != 32 || new_pub_hash.byte_len() != 32 || ct_eq(&old_pub_hash, &new_pub_hash) {
+      return Err(RotateError.BadInput);
+    }
+    if !self.matches_signing_pubkey(&old_pub_hash) {
+      return Err(RotateError.SigningKeyMismatch);
+    }
+    let tag = "admin:rotate_signing_key";
+    let digest = sha256(&tag.as_bytes());
+    if !self.log.is_intact() {
+      return Err(RotateError.AuditFailed);
+    }
+    let u_can = self.log.can_append(&"operator", &"rotate_signing_key", 0, &tag, &digest).map_err(|e| RotateError.AuditFailed)?;
+    let u_seq = self.log.append_digest(&"operator", &"rotate_signing_key", 0, &tag, &digest).map_err(|e| RotateError.AuditFailed)?;
+    self.signing_pub_hash = new_pub_hash.clone();
+    return Ok(true);
+  }
+
+  // 範囲: 入口の全状態の像（版つき）を返す。拘束が無い間は KENT1、資格または署名公開鍵の拘束があるときは KENT2 で書き出す。
+  // 保管庫は暗号化済み、承認簿はトークンを含まず、要求簿・監査ログは引数の SHA-256 だけ。資格・署名鍵の値そのものと承認トークンは含めない。
+  pub fn to_bytes(self: &KuraEntry) -> Bytes
+    intent "入口の全状態の像を返す（秘密の平文・トークン・生の引数・資格や署名鍵の値そのものは含まれない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let has_bindings = self.reg_hash.byte_len() > 0 || self.app_hash.byte_len() > 0 || self.signing_pub_hash.byte_len() > 0;
     let mut out = Bytes.new();
-    out.extend(&"KENT1".as_bytes());
+    if has_bindings {
+      out.extend(&"KENT2".as_bytes());
+    } else {
+      out.extend(&"KENT1".as_bytes());
+    }
     let mut t = Bytes.new();
     t.push_u64_be(self.ttl);
     put_field(&mut out, &t);
@@ -767,10 +917,15 @@ impl KuraEntry {
     put_field(&mut out, &self.book.to_bytes());
     put_field(&mut out, &self.queue.to_bytes());
     put_field(&mut out, &self.log.to_bytes());
+    if has_bindings {
+      put_field(&mut out, &self.reg_hash);
+      put_field(&mut out, &self.app_hash);
+      put_field(&mut out, &self.signing_pub_hash);
+    }
     return out;
   }
 
-  // 範囲: 像から復元する。未知の版・切り詰め・余分な末尾・どれかの部品の像の不正（部品ごとの理由）は拒否する（失敗は閉じる）。
+  // 範囲: 像から復元する（KENT1・KENT2 の両方を受け付ける）。未知の版・切り詰め・余分な末尾・どれかの部品の像の不正（部品ごとの理由）は拒否する（失敗は閉じる）。
   pub fn from_bytes(kek: Secret, img: &Bytes) -> Result<KuraEntry, EntryError>
     intent "像から入口の全状態を復元する（不正な像は理由付きで拒否する）"
     requires none
@@ -778,7 +933,10 @@ impl KuraEntry {
     effects none
   {
     let magic = img.slice(0, 5).map_err(|e| EntryError.Truncated)?;
-    if magic != "KENT1".as_bytes() {
+    let mut is_v2 = false;
+    if magic == "KENT2".as_bytes() {
+      is_v2 = true;
+    } else if magic != "KENT1".as_bytes() {
       return Err(EntryError.BadImage);
     }
     let f_ttl = get_field(&img, 5)?;
@@ -787,8 +945,35 @@ impl KuraEntry {
     let f_book = get_field(&img, f_gate.next)?;
     let f_queue = get_field(&img, f_book.next)?;
     let f_log = get_field(&img, f_queue.next)?;
-    if f_log.next != img.byte_len() {
-      return Err(EntryError.TrailingData);
+    let mut reg_hash = Bytes.new();
+    let mut app_hash = Bytes.new();
+    let mut signing_pub_hash = Bytes.new();
+    if is_v2 {
+      let f_reg = get_field(&img, f_log.next)?;
+      let f_app = get_field(&img, f_reg.next)?;
+      let f_spub = get_field(&img, f_app.next)?;
+      if f_spub.next != img.byte_len() {
+        return Err(EntryError.TrailingData);
+      }
+      let rl = f_reg.data.byte_len();
+      let al = f_app.data.byte_len();
+      let sl = f_spub.data.byte_len();
+      if (rl != 0 && rl != 32) || (al != 0 && al != 32) || (sl != 0 && sl != 32) {
+        return Err(EntryError.BadImage);
+      }
+      if rl != al {
+        return Err(EntryError.BadImage);
+      }
+      if rl == 32 && ct_eq(&f_reg.data, &f_app.data) {
+        return Err(EntryError.Inconsistent);
+      }
+      reg_hash = f_reg.data;
+      app_hash = f_app.data;
+      signing_pub_hash = f_spub.data;
+    } else {
+      if f_log.next != img.byte_len() {
+        return Err(EntryError.TrailingData);
+      }
     }
     if f_ttl.data.byte_len() != 8 {
       return Err(EntryError.BadImage);
@@ -821,7 +1006,7 @@ impl KuraEntry {
       }
       k = k + 1;
     }
-    // 資格なし試みの記録（K9a）と KEK 更新の記録（K11a）は要求簿に対応しない。
+    // 資格なし試みの記録（K9a）と管理更新の記録（K11a・K11b）は要求簿に対応しない。
     let denied_n = count_denied(&log);
     if denied_n > denied_limit() + 1 {
       return Err(EntryError.Inconsistent);
@@ -830,7 +1015,7 @@ impl KuraEntry {
     if log.len() != want_n + denied_n + admin_n {
       return Err(EntryError.Inconsistent);
     }
-    return Ok(KuraEntry { vault: vault, gate: gate, book: book, queue: queue, log: log, held: List.new(), ttl: ttl });
+    return Ok(KuraEntry { vault: vault, gate: gate, book: book, queue: queue, log: log, held: List.new(), ttl: ttl, reg_hash: reg_hash, app_hash: app_hash, signing_pub_hash: signing_pub_hash });
   }
 
   // 範囲: 入口の全状態を 0600 権限で原子的に 1 つのファイルへ保存する（K5a の storage を再利用）。
