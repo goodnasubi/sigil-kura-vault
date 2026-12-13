@@ -164,6 +164,26 @@ fn join_path(dir: &String, name: &String) -> String
   return b.to_string_utf8().unwrap_or(".".clone());
 }
 
+fn registration_credential() -> Bytes
+  intent "改行も含むダミー登録資格 32 バイト"
+  requires none
+  ensures none
+  effects none
+{
+  return "fedcba9876543210\n123456789abcdef".as_bytes();
+}
+
+fn registration_path(key: &String) -> String
+  intent "試験用の鍵とは別の資格ファイル名"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = key.as_bytes();
+  b.extend(&".registration".as_bytes());
+  return b.to_string_utf8().unwrap_or("".clone());
+}
+
 fn credential() -> Bytes
   intent "改行も含むダミー承認資格 32 バイト"
   requires none
@@ -193,6 +213,7 @@ fn server_args(a: &String, b: &String, c: &String) -> List<String>
   let mut v = List.new();
   v.push(a.clone());
   v.push(b.clone());
+  v.push("registration".clone());
   v.push("approval".clone());
   v.push(c.clone());
   return v;
@@ -378,12 +399,12 @@ fn http_send(port: Int, method: &String, path: &String, body: &Bytes) -> Result<
 }
 
 fn no_leaks(b: &Bytes) -> Bool
-  intent "バイト列に承認資格・ダミー秘密 2 種が含まれないか"
+  intent "バイト列に登録資格・承認資格・ダミー秘密 2 種が含まれないか"
   requires none
   ensures none
   effects none
 {
-  if contains_sub(&b, &credential()) {
+  if contains_sub(&b, &registration_credential()) || contains_sub(&b, &credential()) {
     return false;
   }
   if contains_sub(&b, &secret_main().as_bytes()) {
@@ -518,6 +539,7 @@ fn t_open_boundaries(dir: &String) -> Result<Bool, Int>
   let broken_state = join_path(&dir, &"broken.state");
   let valid_state = join_path(&dir, &"valid.state");
   write_atomic_0600(&Path.new(&key_path), &kek_bytes()).map_err(|e| 20)?;
+  write_atomic_0600(&Path.new(&registration_path(&key_path)), &registration_credential()).map_err(|e| 120)?;
   write_atomic_0600(&Path.new(&approval_path(&key_path)), &credential()).map_err(|e| 120)?;
   write_atomic_0600(&Path.new(&bad_key_path), &"short".as_bytes()).map_err(|e| 21)?;
   write_atomic_0600(&Path.new(&wrong_key_path), &wrong_kek_bytes()).map_err(|e| 22)?;
@@ -526,7 +548,7 @@ fn t_open_boundaries(dir: &String) -> Result<Bool, Int>
   let _ = entry.put_secret(&"api/init", Secret.from_bytes(secret_main().as_bytes())).map_err(|e| 24)?;
   entry.save_file(&Path.new(&valid_state)).map_err(|e| 25)?;
   // 非 loopback ホストを直接 ServerConfig で渡しても拒否
-  let cfg_ext = server_config(&"0.0.0.0", 0, &valid_state, &key_path, &approval_path(&key_path));
+  let cfg_ext = server_config(&"0.0.0.0", 0, &valid_state, &key_path, &registration_path(&key_path), &approval_path(&key_path));
   match LocalServer.open(&cfg_ext) {
     Ok(s) => {
       return Err(26);
@@ -538,7 +560,7 @@ fn t_open_boundaries(dir: &String) -> Result<Bool, Int>
     }
   }
   // 存在しない状態ファイルは空の状態として黙って成立させない
-  let cfg_miss = server_config(&"127.0.0.1", 0, &missing_state, &key_path, &approval_path(&key_path));
+  let cfg_miss = server_config(&"127.0.0.1", 0, &missing_state, &key_path, &registration_path(&key_path), &approval_path(&key_path));
   match LocalServer.open(&cfg_miss) {
     Ok(s) => {
       return Err(28);
@@ -550,7 +572,7 @@ fn t_open_boundaries(dir: &String) -> Result<Bool, Int>
     }
   }
   // 破損した状態像は bad_state_file で拒否
-  let cfg_brk = server_config(&"127.0.0.1", 0, &broken_state, &key_path, &approval_path(&key_path));
+  let cfg_brk = server_config(&"127.0.0.1", 0, &broken_state, &key_path, &registration_path(&key_path), &approval_path(&key_path));
   match LocalServer.open(&cfg_brk) {
     Ok(s) => {
       return Err(30);
@@ -562,7 +584,7 @@ fn t_open_boundaries(dir: &String) -> Result<Bool, Int>
     }
   }
   // 長さ違いの鍵ファイルは bad_key_file
-  let cfg_bkey = server_config(&"127.0.0.1", 0, &valid_state, &bad_key_path, &approval_path(&key_path));
+  let cfg_bkey = server_config(&"127.0.0.1", 0, &valid_state, &bad_key_path, &registration_path(&key_path), &approval_path(&key_path));
   match LocalServer.open(&cfg_bkey) {
     Ok(s) => {
       return Err(32);
@@ -574,7 +596,7 @@ fn t_open_boundaries(dir: &String) -> Result<Bool, Int>
     }
   }
   // 誤った 32 バイト鍵は bad_state_file
-  let cfg_wkey = server_config(&"127.0.0.1", 0, &valid_state, &wrong_key_path, &approval_path(&key_path));
+  let cfg_wkey = server_config(&"127.0.0.1", 0, &valid_state, &wrong_key_path, &registration_path(&key_path), &approval_path(&key_path));
   match LocalServer.open(&cfg_wkey) {
     Ok(s) => {
       return Err(34);
@@ -586,7 +608,7 @@ fn t_open_boundaries(dir: &String) -> Result<Bool, Int>
     }
   }
   // 同じ状態ファイルへの 2 重起動は排他ロックで busy 拒否
-  let cfg_ok = server_config(&"127.0.0.1", 0, &valid_state, &key_path, &approval_path(&key_path));
+  let cfg_ok = server_config(&"127.0.0.1", 0, &valid_state, &key_path, &registration_path(&key_path), &approval_path(&key_path));
   let first = LocalServer.open(&cfg_ok).map_err(|e| 36)?;
   match LocalServer.open(&cfg_ok) {
     Ok(s) => {
@@ -611,7 +633,7 @@ fn build_put_body(name: &String, val: &String) -> Bytes
   ensures none
   effects none
 {
-  let mut b = credential();
+  let mut b = registration_credential();
   b.push(10);
   b.extend(&name.as_bytes());
   b.push(10);
@@ -626,7 +648,7 @@ fn build_op_body(name: &String, ver: &String, target: &String, method: &String, 
   ensures none
   effects none
 {
-  let mut b = credential();
+  let mut b = registration_credential();
   b.push(10);
   b.extend(&name.as_bytes());
   b.push(10);
@@ -688,7 +710,7 @@ fn run_kura_server(state_path: &String, key_path: &String, port_out: &Atomic<Int
   ensures none
   effects clock, fs, net, random, task
 {
-  let cfg = server_config(&"127.0.0.1", 0, &state_path, &key_path, &approval_path(&key_path));
+  let cfg = server_config(&"127.0.0.1", 0, &state_path, &key_path, &registration_path(&key_path), &approval_path(&key_path));
   match LocalServer.open(&cfg) {
     Ok(srv) => {
       port_out.store(srv.local_port());
@@ -857,6 +879,7 @@ fn t_full_flow(dir: &String) -> Result<Bool, Int>
   let key_path = join_path(&dir, &"flow_kek.bin");
   let state_path = join_path(&dir, &"flow.state");
   write_atomic_0600(&Path.new(&key_path), &kek_bytes()).map_err(|e| 40)?;
+  write_atomic_0600(&Path.new(&registration_path(&key_path)), &registration_credential()).map_err(|e| 120)?;
   write_atomic_0600(&Path.new(&approval_path(&key_path)), &credential()).map_err(|e| 120)?;
   let init_entry = KuraEntry.create(Secret.from_bytes(kek_bytes()), 600).map_err(|e| 41)?;
   init_entry.save_file(&Path.new(&state_path)).map_err(|e| 42)?;
@@ -943,6 +966,7 @@ fn t_save_failure_stops(dir: &String) -> Result<Bool, Int>
 {
   let key_path = join_path(&dir, &"sf_kek.bin");
   write_atomic_0600(&Path.new(&key_path), &kek_bytes()).map_err(|e| 80)?;
+  write_atomic_0600(&Path.new(&registration_path(&key_path)), &registration_credential()).map_err(|e| 120)?;
   write_atomic_0600(&Path.new(&approval_path(&key_path)), &credential()).map_err(|e| 120)?;
   // ケース 1: decide 時の保存失敗 -> 500 io を返して即座に save_failed で停止し、後続 /v1/call を受け付けない
   let sub1 = join_path(&dir, &"sf_sub1");

@@ -19,7 +19,7 @@ use kura.storage.read_bounded;
 // - 同時接続は直列処理（1 接続 1 要求、Connection: close）に絞り、実行回数上限・単回承認トークン・状態保存の競合を防ぐ。
 // - 起動時に状態ファイル用の排他ロック（.<file_name>.lock、0600・symlink 非追従）を取り、常駐中ずっと保持する（別起動との競合は busy で拒否）。
 // - 状態像は K6b と同じく既存ファイル＋32 バイト鍵ファイルから復元する。存在しない・破損した像は理由付きで拒否し、空の状態として黙って成立させない。
-// - 状態を変える操作は 0600・原子的保存に成功してから 200 OK を返す。拒否では状態を変えない（ただし実 HTTP 呼び出しを試みた後の失敗は回数と監査を保存して拒否する）。
+// - 状態を変える操作は 0600・原子的保存に成功してから 200 OK を返す。資格の拒否は監査にだけ記録する。その他の拒否では状態を変えない（ただし実 HTTP 呼び出しを試みた後の失敗は回数と監査を保存して拒否する）。
 // - 範囲外: 外部公開・0.0.0.0 等の待ち受け、TLS 終端、承認の通知・画面（UI）、承認者の本人確認（rune-auth）、実在サービスへの本番呼び出し、Sigil 本体の安全上限の変更。
 
 pub struct ServerConfig {
@@ -27,20 +27,22 @@ pub struct ServerConfig {
   port: Int,
   state_path: String,
   key_path: String,
+  registration_path: String,
   approval_path: String,
 }
 
-pub fn server_config(host: &String, port: Int, state_path: &String, key_path: &String, approval_path: &String) -> ServerConfig
+pub fn server_config(host: &String, port: Int, state_path: &String, key_path: &String, registration_path: &String, approval_path: &String) -> ServerConfig
   intent "常駐サーバーの設定を作る（検証は parse_server_args と LocalServer.open で行う）"
   requires none
   ensures none
   effects none
 {
-  return ServerConfig { host: host.clone(), port: port, state_path: state_path.clone(), key_path: key_path.clone(), approval_path: approval_path.clone() };
+  return ServerConfig { host: host.clone(), port: port, state_path: state_path.clone(), key_path: key_path.clone(), registration_path: registration_path.clone(), approval_path: approval_path.clone() };
 }
 
 pub struct LocalServer {
   entry: KuraEntry,
+  registration_hash: Bytes,
   approval_hash: Bytes,
   lock: File,
   listener: TcpListener,
@@ -115,8 +117,8 @@ fn arg_at(args: &List<String>, i: Int) -> String
 }
 
 // 範囲: 常駐サーバーの起動引数を検査する。
-// 形式: <状態ファイル> <鍵ファイル> <承認資格ファイル> <ポート>（ホストは 127.0.0.1 固定）
-//   または <状態ファイル> <鍵ファイル> <承認資格ファイル> <待ち受けホスト> <ポート>（ホストは 127.0.0.1 のみ許可）
+// 形式: <状態ファイル> <鍵ファイル> <登録資格ファイル> <承認資格ファイル> <ポート>（ホストは 127.0.0.1 固定）
+//   または <状態ファイル> <鍵ファイル> <登録資格ファイル> <承認資格ファイル> <待ち受けホスト> <ポート>（ホストは 127.0.0.1 のみ許可）
 pub fn parse_server_args(args: &List<String>) -> Result<ServerConfig, String>
   intent "常駐サーバーの起動引数を検査する（127.0.0.1 以外のホストや範囲外ポートは理由付きで拒否する）"
   requires none
@@ -124,20 +126,21 @@ pub fn parse_server_args(args: &List<String>) -> Result<ServerConfig, String>
   effects none
 {
   let n = args.len();
-  if n != 4 && n != 5 {
+  if n != 5 && n != 6 {
     return Err("usage".clone());
   }
   let state_path = arg_at(&args, 0);
   let key_path = arg_at(&args, 1);
-  let approval_path = arg_at(&args, 2);
-  if approval_path.byte_len() == 0 || state_path.byte_len() == 0 || key_path.byte_len() == 0 {
+  let registration_path = arg_at(&args, 2);
+  let approval_path = arg_at(&args, 3);
+  if registration_path.byte_len() == 0 || approval_path.byte_len() == 0 || state_path.byte_len() == 0 || key_path.byte_len() == 0 {
     return Err("usage".clone());
   }
   let mut host = "127.0.0.1".clone();
-  let mut port_str = arg_at(&args, 3);
-  if n == 5 {
-    host = arg_at(&args, 3);
-    port_str = arg_at(&args, 4);
+  let mut port_str = arg_at(&args, 4);
+  if n == 6 {
+    host = arg_at(&args, 4);
+    port_str = arg_at(&args, 5);
   }
   if host != "127.0.0.1" {
     return Err("host_not_loopback".clone());
@@ -146,7 +149,7 @@ pub fn parse_server_args(args: &List<String>) -> Result<ServerConfig, String>
   if port < 0 || port > 65535 {
     return Err("bad_port".clone());
   }
-  return Ok(ServerConfig { host: host, port: port, state_path: state_path, key_path: key_path, approval_path: approval_path });
+  return Ok(ServerConfig { host: host, port: port, state_path: state_path, key_path: key_path, registration_path: registration_path, approval_path: approval_path });
 }
 
 fn bind_local(host: &String, port: Int) -> Result<TcpListener, String>
@@ -242,23 +245,36 @@ fn attempted_exec(e: &EntryError) -> Bool
   };
 }
 
-fn read_approval_hash(file: &File) -> Result<Bytes, String>
+fn load_credential_hash(path: &String, reason: &String) -> Result<Bytes, String>
+  intent "資格ファイルをシンボリックリンクをたどらず開き、検査後に閉じる"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(true).follow_symlinks(false);
+  let file = opts.open(&Path.new(&path)).map_err(|e| reason.clone())?;
+  let hash_result = read_credential_hash(&file, &reason);
+  file.close().map_err(|e| reason.clone())?;
+  return hash_result;
+}
+
+fn read_credential_hash(file: &File, reason: &String) -> Result<Bytes, String>
   intent "同じファイル記述子で権限 0600 と長さを確認し、照合用ハッシュだけを返す"
   requires none
   ensures none
   effects fs
 {
-  let mode = file.mode().map_err(|e| "bad_approval_file".clone())?;
-  let size = file.byte_len().map_err(|e| "bad_approval_file".clone())?;
+  let mode = file.mode().map_err(|e| reason.clone())?;
+  let size = file.byte_len().map_err(|e| reason.clone())?;
   if mode != 384 || size != 32 {
-    return Err("bad_approval_file".clone());
+    return Err(reason.clone());
   }
   let mut buf = "00000000000000000000000000000000".as_bytes();
-  file.read_exact_at(&mut buf, 0).map_err(|e| "bad_approval_file".clone())?;
+  file.read_exact_at(&mut buf, 0).map_err(|e| reason.clone())?;
   return Ok(sha256(&buf));
 }
 
-fn load_kek(path: &String, approval_hash: &Bytes) -> Result<Secret, String>
+fn load_kek(path: &String, registration_hash: &Bytes, approval_hash: &Bytes) -> Result<Secret, String>
   intent "鍵ファイル（ちょうど 32 バイトの生バイト列）から KEK を読む。読めない・長さが違うときは拒否"
   requires none
   ensures none
@@ -271,7 +287,11 @@ fn load_kek(path: &String, approval_hash: &Bytes) -> Result<Secret, String>
   if b.byte_len() != 32 {
     return Err("bad_key_file".clone());
   }
-  if ct_eq(&sha256(&b), &approval_hash) {
+  let key_hash = sha256(&b);
+  if ct_eq(&key_hash, &registration_hash) {
+    return Err("bad_registration_file".clone());
+  }
+  if ct_eq(&key_hash, &approval_hash) {
     return Err("bad_approval_file".clone());
   }
   return Ok(Secret.from_bytes(b));
@@ -1098,8 +1118,8 @@ fn handle_request_status(entry: &KuraEntry, id: Int, body: &Bytes) -> Result<Htt
   }
 }
 
-fn authenticated_body(body: &Bytes, approval_hash: &Bytes) -> Result<Bytes, HandlerFail>
-  intent "登録・承認の共通資格を検証し、資格と区切りを除いた本文だけを返す"
+fn authenticated_body(body: &Bytes, expected_hash: &Bytes) -> Result<Bytes, HandlerFail>
+  intent "経路ごとの資格を検証し、資格と区切りを除いた本文だけを返す"
   requires none
   ensures none
   effects none
@@ -1109,19 +1129,19 @@ fn authenticated_body(body: &Bytes, approval_hash: &Bytes) -> Result<Bytes, Hand
     return Err(fail_reply(403, &"approval_required"));
   }
   let presented = body.slice(0, 32).map_err(|e| fail_reply(403, &"approval_required"))?;
-  if !ct_eq(&sha256(&presented), &approval_hash) {
+  if !ct_eq(&sha256(&presented), &expected_hash) {
     return Err(fail_reply(403, &"approval_required"));
   }
   return body.slice(33, body.byte_len()).map_err(|e| fail_reply(400, &"bad_request"));
 }
 
-fn authenticated_or_record(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &Path, body: &Bytes, route: &String) -> Result<Bytes, HandlerFail>
+fn authenticated_or_record(entry: &mut KuraEntry, expected_hash: &Bytes, state_path: &Path, body: &Bytes, route: &String) -> Result<Bytes, HandlerFail>
   intent "資格を検証する。資格なし・誤資格（403）の試みは経路の種別だけを監査ログへ記録して保存する（記録できなくても拒否は維持）"
   requires none
   ensures none
   effects fs, random
 {
-  match authenticated_body(&body, &approval_hash) {
+  match authenticated_body(&body, &expected_hash) {
     Ok(b) => {
       return Ok(b);
     }
@@ -1198,7 +1218,7 @@ fn handle_audit(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HandlerFai
   return Ok(HttpReply { status: code, body: out });
 }
 
-fn dispatch_request(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &Path, req: &IncomingReq, now: Int) -> Result<HttpReply, HandlerFail>
+fn dispatch_request(entry: &mut KuraEntry, registration_hash: &Bytes, approval_hash: &Bytes, state_path: &Path, req: &IncomingReq, now: Int) -> Result<HttpReply, HandlerFail>
   intent "HTTP 要求を固定の 7 経路へ振り分ける（秘密を読み出す経路は存在しない）"
   requires none
   ensures none
@@ -1206,14 +1226,14 @@ fn dispatch_request(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &P
 {
   if req.path == "/v1/secrets" {
     if req.method == "POST" {
-      let registration = authenticated_or_record(&mut entry, &approval_hash, &state_path, &req.body, &"put_secret")?;
+      let registration = authenticated_or_record(&mut entry, &registration_hash, &state_path, &req.body, &"put_secret")?;
       return handle_put_secret(&mut entry, &state_path, &registration);
     }
     return Err(fail_reply(405, &"method_not_allowed"));
   }
   if req.path == "/v1/ops" {
     if req.method == "POST" {
-      let registration = authenticated_or_record(&mut entry, &approval_hash, &state_path, &req.body, &"register_op")?;
+      let registration = authenticated_or_record(&mut entry, &registration_hash, &state_path, &req.body, &"register_op")?;
       return handle_register_op(&mut entry, &state_path, &registration);
     }
     return Err(fail_reply(405, &"method_not_allowed"));
@@ -1270,7 +1290,7 @@ fn current_time(clock_override: &Atomic<Int>) -> Int
   return clock.unix_seconds().unwrap_or(0);
 }
 
-fn handle_connection(entry: &mut KuraEntry, approval_hash: &Bytes, spath: &Path, stream: &TcpStream, clock_override: &Atomic<Int>) -> ConnResult
+fn handle_connection(entry: &mut KuraEntry, registration_hash: &Bytes, approval_hash: &Bytes, spath: &Path, stream: &TcpStream, clock_override: &Atomic<Int>) -> ConnResult
   intent "1 接続の HTTP 要求を読み取って処理し、応答と保存失敗による停止要否を返す"
   requires none
   ensures none
@@ -1279,7 +1299,7 @@ fn handle_connection(entry: &mut KuraEntry, approval_hash: &Bytes, spath: &Path,
   match read_http_request(&stream) {
     Ok(req) => {
       let now = current_time(&clock_override);
-      return match dispatch_request(&mut entry, &approval_hash, &spath, &req, now) {
+      return match dispatch_request(&mut entry, &registration_hash, &approval_hash, &spath, &req, now) {
         Ok(r) => ConnResult { reply: r, stop_fatal: false },
         Err(f) => match f {
           HandlerFail.Reply(r) => ConnResult { reply: r, stop_fatal: false },
@@ -1310,19 +1330,22 @@ impl LocalServer {
     if cfg.approval_path == cfg.key_path || cfg.approval_path == cfg.state_path {
       return Err("bad_approval_file".clone());
     }
-    let opts = OpenOptions.new().read(true).follow_symlinks(false);
-    let file = opts.open(&Path.new(&cfg.approval_path)).map_err(|e| "bad_approval_file".clone())?;
-    let hash_result = read_approval_hash(&file);
-    file.close().map_err(|e| "bad_approval_file".clone())?;
-    let approval_hash = hash_result?;
-    let kek = load_kek(&cfg.key_path, &approval_hash)?;
+    if cfg.registration_path == cfg.key_path || cfg.registration_path == cfg.state_path {
+      return Err("bad_registration_file".clone());
+    }
+    let registration_hash = load_credential_hash(&cfg.registration_path, &"bad_registration_file")?;
+    let approval_hash = load_credential_hash(&cfg.approval_path, &"bad_approval_file")?;
+    if cfg.registration_path == cfg.approval_path || ct_eq(&registration_hash, &approval_hash) {
+      return Err("same_credentials".clone());
+    }
+    let kek = load_kek(&cfg.key_path, &registration_hash, &approval_hash)?;
     let lock = acquire_state_lock(&cfg.state_path)?;
     let spath = Path.new(&cfg.state_path);
     match KuraEntry.load_file(kek, &spath) {
       Ok(entry) => {
         match bind_local(&cfg.host, cfg.port) {
           Ok(listener) => {
-            return Ok(LocalServer { entry: entry, approval_hash: approval_hash, lock: lock, listener: listener, state_path: spath });
+            return Ok(LocalServer { entry: entry, registration_hash: registration_hash, approval_hash: approval_hash, lock: lock, listener: listener, state_path: spath });
           }
           Err(r) => {
             release_state_lock(lock);
@@ -1354,6 +1377,7 @@ impl LocalServer {
     ensures none
     effects clock, fs, net, random, task
   {
+    let registration_hash = self.registration_hash;
     let approval_hash = self.approval_hash;
     let mut entry = self.entry;
     let lock = self.lock;
@@ -1368,7 +1392,7 @@ impl LocalServer {
             release_state_lock(lock);
             return Ok(served);
           }
-          let res = handle_connection(&mut entry, &approval_hash, &spath, &stream, &clock_override);
+          let res = handle_connection(&mut entry, &registration_hash, &approval_hash, &spath, &stream, &clock_override);
           let wire = encode_http_reply(&res.reply);
           let _ = stream.write_all(&wire);
           let _ = stream.shutdown();
