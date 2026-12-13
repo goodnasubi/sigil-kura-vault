@@ -1458,6 +1458,31 @@ fn restore_reason(e: &EntryError) -> String
   };
 }
 
+fn export_locked(img: &Bytes, out_path: &String) -> Result<CliResult, CliResult>
+  intent "出力先ロック保持下で検証済みの監査記録を 0600 で原子的に書き出す（既存ファイルは上書きしない。状態像は変えず、監査記録も追記しない）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let u_absent = ensure_absent(&out_path)?;
+  write_atomic_0600(&Path.new(&out_path), &img).map_err(|e| rejected(&"io"))?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_export_locked(state_path: &String, kek: Secret, out_path: &String) -> Result<CliResult, CliResult>
+  intent "状態ロック下で両連鎖を検証し、異なる状態から同じ出力先への並行書き出しも排除する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  let img = entry.audit_export().map_err(|e| rejected(&reason_of(&e)))?;
+  let lock = acquire_state_lock(&out_path)?;
+  let res = export_locked(&img, &out_path);
+  release_state_lock(lock);
+  return res;
+}
+
 fn cmd_backup_locked(state_path: &String, kek: Secret, out_path: &String) -> Result<CliResult, CliResult>
   intent "排他ロック保持下で状態像を鍵で検証してから、暗号化したままの像を 0600 で原子的に書き出す（既存ファイルは上書きしない。状態像は変えず、監査記録も追記しない）"
   requires none
@@ -1471,8 +1496,8 @@ fn cmd_backup_locked(state_path: &String, kek: Secret, out_path: &String) -> Res
   return Ok(word_result(0, &"ok"));
 }
 
-fn cmd_backup(args: &List<String>) -> Result<CliResult, CliResult>
-  intent "backup: 状態像を鍵で検証したうえで、暗号化したままの像をバックアップファイルへ書き出す（秘密・鍵・資格の平文は含まれず、読み出す経路も無い）"
+fn cmd_snapshot(args: &List<String>, audit_only: Bool) -> Result<CliResult, CliResult>
+  intent "backup と audit-export の引数検査と状態ロックを共通化する"
   requires none
   ensures none
   effects fs, random
@@ -1491,6 +1516,11 @@ fn cmd_backup(args: &List<String>) -> Result<CliResult, CliResult>
   }
   let kek = load_kek(&kek_path)?;
   let lock = acquire_state_lock(&state_path)?;
+  if audit_only {
+    let export_res = cmd_export_locked(&state_path, kek, &out_path);
+    release_state_lock(lock);
+    return export_res;
+  }
   let res = cmd_backup_locked(&state_path, kek, &out_path);
   release_state_lock(lock);
   return res;
@@ -1640,7 +1670,10 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
     return cmd_rotate_signing_key(&args);
   }
   if cmd == "backup" {
-    return cmd_backup(&args);
+    return cmd_snapshot(&args, false);
+  }
+  if cmd == "audit-export" {
+    return cmd_snapshot(&args, true);
   }
   if cmd == "restore" {
     return cmd_restore(&args);
