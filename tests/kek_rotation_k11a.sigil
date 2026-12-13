@@ -1,0 +1,780 @@
+module tests.kek_rotation_k11a
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.approval_request.RequestQueue;
+use kura.audit.AuditLog;
+use kura.cli.CliResult;
+use kura.cli.Out;
+use kura.cli.run_cli;
+use kura.entry.EntryError;
+use kura.entry.KuraEntry;
+use kura.gate.Gate;
+use kura.storage.read_bounded;
+use kura.storage.write_atomic_0600;
+use kura.vault.Vault;
+
+// Kura K11a: KEK 更新（kura/cli.sigil の rotate-kek および Vault / KuraEntry の rotate_kek）の試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+// 本物の秘密は使わず、ダミー値とローカル受け口（127.0.0.1）だけで検証する。
+
+fn s(x: &String) -> String
+  intent "文字列の複製"
+  requires none
+  ensures none
+  effects none
+{
+  return x.clone();
+}
+
+fn l1(a: &String) -> List<String>
+  intent "要素 1 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = List.new();
+  v.push(s(&a));
+  return v;
+}
+
+fn l2(a: &String, b: &String) -> List<String>
+  intent "要素 2 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l1(&a);
+  v.push(s(&b));
+  return v;
+}
+
+fn l3(a: &String, b: &String, c: &String) -> List<String>
+  intent "要素 3 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l2(&a, &b);
+  v.push(s(&c));
+  return v;
+}
+
+fn l4(a: &String, b: &String, c: &String, d: &String) -> List<String>
+  intent "要素 4 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l3(&a, &b, &c);
+  v.push(s(&d));
+  return v;
+}
+
+fn l5(a: &String, b: &String, c: &String, d: &String, e: &String) -> List<String>
+  intent "要素 5 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l4(&a, &b, &c, &d);
+  v.push(s(&e));
+  return v;
+}
+
+fn l6(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String) -> List<String>
+  intent "要素 6 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l5(&a, &b, &c, &d, &e);
+  v.push(s(&f));
+  return v;
+}
+
+fn l7(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String) -> List<String>
+  intent "要素 7 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l6(&a, &b, &c, &d, &e, &f);
+  v.push(s(&g));
+  return v;
+}
+
+fn l8(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String) -> List<String>
+  intent "要素 8 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l7(&a, &b, &c, &d, &e, &f, &g);
+  v.push(s(&h));
+  return v;
+}
+
+fn l9(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String, i: &String) -> List<String>
+  intent "要素 9 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l8(&a, &b, &c, &d, &e, &f, &g, &h);
+  v.push(s(&i));
+  return v;
+}
+
+fn none_in() -> List<String>
+  intent "空の標準入力"
+  requires none
+  ensures none
+  effects none
+{
+  return List.new();
+}
+
+fn word_at(r: &CliResult, i: Int) -> String
+  intent "出力 i 番目の語（語でなければ空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Word(w) => w.clone(),
+      _ => "".clone(),
+    },
+    None => "".clone(),
+  };
+}
+
+fn num_at(r: &CliResult, i: Int) -> Int
+  intent "出力 i 番目の数（数でなければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Num(n) => n,
+      _ => -1,
+    },
+    None => -1,
+  };
+}
+
+fn body_at(r: &CliResult, i: Int) -> Bytes
+  intent "出力 i 番目の本体（本体でなければ空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Body(b) => b.clone(),
+      _ => Bytes.new(),
+    },
+    None => Bytes.new(),
+  };
+}
+
+fn is_rejected(r: &CliResult, reason: &String) -> Bool
+  intent "終了コード 1 で rejected と指定の理由の語を返したか"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 1 && word_at(&r, 0) == "rejected" && word_at(&r, 1) == reason;
+}
+
+fn is_usage(r: &CliResult) -> Bool
+  intent "終了コード 2 で usage を返したか"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 2 && word_at(&r, 0) == "usage";
+}
+
+fn join_path(dir: &String, name: &String) -> String
+  intent "ディレクトリとファイル名をつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = dir.as_bytes();
+  b.push(47);
+  b.extend(&name.as_bytes());
+  return b.to_string_utf8().unwrap_or("".clone());
+}
+
+fn bytes_repeat(val: Int, n: Int) -> Bytes
+  intent "同じバイト値を n 個並べたバイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(val);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "バイト列 hay に部分列 needle が含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  if n == 0 {
+    return true;
+  }
+  let h = hay.byte_len();
+  if n > h {
+    return false;
+  }
+  let mut i = 0;
+  while i + n <= h {
+    match hay.slice(i, i + n) {
+      Ok(sl) => {
+        if sl == needle {
+          return true;
+        }
+      }
+      Err(e) => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn decimal_bytes(n: Int) -> Bytes
+  intent "非負整数を 10 進 ASCII バイト列にする"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  if n == 0 {
+    out.push(48);
+    return out;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out;
+}
+
+fn host_port(port: Int) -> String
+  intent "127.0.0.1:<port> の宛先文字列を作る"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects none
+{
+  let mut b = "127.0.0.1:".as_bytes();
+  b.extend(&decimal_bytes(port));
+  return b.to_string_utf8().unwrap_or("127.0.0.1:1");
+}
+
+fn http_200(body: &Bytes) -> Bytes
+  intent "HTTP/1.1 200 OK の応答バイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "HTTP/1.1 200 OK\r\nContent-Length: ".as_bytes();
+  out.extend(&decimal_bytes(body.byte_len()));
+  out.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  out.extend(&body);
+  return out;
+}
+
+fn write_mode(path: &String, data: &Bytes, mode: Int) -> Result<Bool, Int>
+  intent "指定の権限でファイルを作る"
+  requires none
+  ensures none
+  effects fs, random
+{
+  write_atomic_0600(&Path.new(&path), &data).map_err(|e| 900)?;
+  if mode != 384 {
+    let opts = OpenOptions.new().read(true).follow_symlinks(false);
+    let f = opts.open(&Path.new(&path)).map_err(|e| 901)?;
+    f.set_mode(mode).map_err(|e| 902)?;
+    let _ = f.close();
+  }
+  return Ok(true);
+}
+
+fn file_mode(path: &String) -> Result<Int, Int>
+  intent "ファイルの権限モードを取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(true).follow_symlinks(false);
+  let f = opts.open(&Path.new(&path)).map_err(|e| 903)?;
+  let m = f.mode().map_err(|e| 904)?;
+  let _ = f.close();
+  return Ok(m);
+}
+
+fn serve_stub(port_out: &Atomic<Int>, stop: &Atomic<Int>, expect_auth: &Bytes, echo_body: &Bytes) -> Int
+  intent "ダミー秘密の Bearer ヘッダを検証し、応答本文を返すローカル受け口"
+  requires none
+  ensures none
+  effects net.server, task.share, task.suspend
+{
+  match net.listen(&"127.0.0.1", 0, 16) {
+    Ok(listener) => {
+      port_out.store(listener.local_port());
+      let mut served = 0;
+      while stop.load() == 0 {
+        match listener.accept() {
+          Ok(stream) => {
+            if stop.load() != 0 {
+              let _ = stream.shutdown();
+              return served;
+            }
+            match stream.read(4096) {
+              Ok(req) => {
+                served = served + 1;
+                if contains_sub(&req, &expect_auth) {
+                  let _ = stream.write_all(&http_200(&echo_body));
+                } else {
+                  let _ = stream.write_all(&"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny".as_bytes());
+                }
+                let _ = stream.shutdown();
+              }
+              Err(e) => {
+                let _ = stream.shutdown();
+              }
+            }
+          }
+          Err(e) => {
+            return served;
+          }
+        }
+      }
+      return served;
+    }
+    Err(e) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn wake_stop(port: Int, stop: &Atomic<Int>)
+  intent "ローカル受け口の停止フラグを立てて 1 回接続し、accept から抜けさせる"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects net.client, task.share, task.suspend
+{
+  stop.store(1);
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c) => {}
+    Err(e) => {}
+  }
+}
+
+fn put_field(out: &mut Bytes, b: &Bytes)
+  intent "長さ（4 バイト）付きで 1 欄を書く"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u32_be(b.byte_len());
+  out.extend(&b);
+}
+
+fn t_empty_vault_rotation(dir: &String, kek1: &String, kek2: &String) -> Result<Bool, Int>
+  intent "秘密 0 件の空保管庫でも KEK 更新後に旧 KEK が拒否され新 KEK だけで開ける"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let st = join_path(&dir, &"empty.state");
+  let nothing = none_in();
+  let r0 = run_cli(&l4(&"init", &st, &kek1, &"600"), &nothing, 100);
+  if r0.code != 0 || word_at(&r0, 0) != "ok" {
+    return Err(1);
+  }
+  let r1 = run_cli(&l4(&"rotate-kek", &st, &kek1, &kek2), &nothing, 101);
+  if r1.code != 0 || word_at(&r1, 0) != "ok" {
+    return Err(2);
+  }
+  if file_mode(&st)? != 384 {
+    return Err(3);
+  }
+  let r_old = run_cli(&l3(&"audit", &st, &kek1), &nothing, 102);
+  if !is_rejected(&r_old, &"bad_state_file") {
+    return Err(4);
+  }
+  let r_new = run_cli(&l3(&"audit", &st, &kek2), &nothing, 103);
+  if r_new.code != 0 || word_at(&r_new, 0) != "ok" || num_at(&r_new, 1) != 0 || word_at(&r_new, 2) != "intact" || num_at(&r_new, 3) != 1 || word_at(&r_new, 4) != "intact" {
+    return Err(5);
+  }
+  return Ok(true);
+}
+
+fn t_audit_full_prevents_rotation(kek1_bytes: &Bytes, kek2_bytes: &Bytes) -> Result<Bool, Int>
+  intent "監査ログへ追記できないときは KEK 更新を成立させず、旧 KEK のまま保つ"
+  requires none
+  ensures none
+  effects random
+{
+  let mut v = Vault.new(Secret.from_bytes(kek1_bytes.clone())).map_err(|e| 70)?;
+  let u_ver = v.put(&"api/demo", Secret.from_bytes("dummy-k11a-audit-full-secret".as_bytes())).map_err(|e| 71)?;
+  let g = Gate.new();
+  let b = ApprovalBook.new();
+  let q = RequestQueue.new();
+  let log = AuditLog.new_bounded(0).map_err(|e| 72)?;
+  let mut img = "KENT1".as_bytes();
+  let mut ttl = Bytes.new();
+  ttl.push_u64_be(600);
+  put_field(&mut img, &ttl);
+  put_field(&mut img, &v.to_bytes());
+  put_field(&mut img, &g.to_bytes());
+  put_field(&mut img, &b.to_bytes());
+  put_field(&mut img, &q.to_bytes());
+  put_field(&mut img, &log.to_bytes());
+  let mut entry = KuraEntry.from_bytes(Secret.from_bytes(kek1_bytes.clone()), &img).map_err(|e| 73)?;
+  match entry.rotate_kek(Secret.from_bytes(kek2_bytes.clone())) {
+    Ok(n) => {
+      return Err(74);
+    }
+    Err(e) => {
+      match e {
+        EntryError.AuditFailed => {}
+        _ => {
+          return Err(75);
+        }
+      }
+    }
+  }
+  let after = entry.to_bytes();
+  let u_ok_old = KuraEntry.from_bytes(Secret.from_bytes(kek1_bytes.clone()), &after).map_err(|e| 76)?;
+  match KuraEntry.from_bytes(Secret.from_bytes(kek2_bytes.clone()), &after) {
+    Ok(e2) => {
+      return Err(77);
+    }
+    Err(e2) => {}
+  }
+  return Ok(true);
+}
+
+fn run_all(dir: &String, target: &String) -> Result<Int, Int>
+  intent "K11a の全検査（正常系・空保管庫・兼用/権限/長さ/誤鍵拒否・監査上限・確認点連携・非漏えい）を実行する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let kek1_b = bytes_repeat(11, 32);
+  let kek2_b = bytes_repeat(22, 32);
+  let kek3_b = bytes_repeat(33, 32);
+  let wrong_b = bytes_repeat(44, 32);
+  let reg_b = bytes_repeat(55, 32);
+  let app_b = bytes_repeat(66, 32);
+  let sk_b = bytes_repeat(77, 32);
+
+  let kek1 = join_path(&dir, &"kek1");
+  let kek2 = join_path(&dir, &"kek2");
+  let kek3 = join_path(&dir, &"kek3");
+  let wrong = join_path(&dir, &"wrong.kek");
+  let reg = join_path(&dir, &"reg");
+  let app = join_path(&dir, &"app");
+  let sk = join_path(&dir, &"sign.key");
+  let pubk = join_path(&dir, &"sign.pub");
+  let cp_gate = join_path(&dir, &"gate.cp");
+  let cp_app = join_path(&dir, &"approval.cp");
+
+  write_mode(&kek1, &kek1_b, 384)?;
+  write_mode(&kek2, &kek2_b, 384)?;
+  write_mode(&kek3, &kek3_b, 384)?;
+  write_mode(&wrong, &wrong_b, 384)?;
+  write_mode(&reg, &reg_b, 384)?;
+  write_mode(&app, &app_b, 384)?;
+  write_mode(&sk, &sk_b, 384)?;
+
+  // 1. 空保管庫での KEK 更新
+  t_empty_vault_rotation(&dir, &kek1, &kek2)?;
+
+  // 2. 監査ログ上限で追記できないときは更新を成立させない
+  t_audit_full_prevents_rotation(&kek1_b, &kek2_b)?;
+
+  // 3. 通常運用状態を作る
+  let secret_val = "dummy-k11a-secret-token-42";
+  let st = join_path(&dir, &"main.state");
+  let nothing = none_in();
+  if run_cli(&l4(&"init", &st, &kek1, &"600"), &nothing, 1000).code != 0 {
+    return Err(11);
+  }
+  if run_cli(&l4(&"put", &st, &kek1, &"api/demo"), &l1(&secret_val), 1001).code != 0 {
+    return Err(12);
+  }
+  if run_cli(&l3(&"register", &st, &kek1), &l8(&"ping", &"1", &target, &"POST", &"/v1/ping", &"api/demo", &"5", &"no"), 1002).code != 0 {
+    return Err(13);
+  }
+  if run_cli(&l3(&"register", &st, &kek1), &l8(&"pay", &"1", &"127.0.0.1:9", &"POST", &"/v1/pay", &"api/demo", &"5", &"yes"), 1003).code != 0 {
+    return Err(14);
+  }
+  let r_ping1 = run_cli(&l8(&"call", &st, &kek1, &"agent-1", &"ping", &target, &"POST", &"/v1/ping"), &l1(&"dummy-k11a-arg1"), 1004);
+  if r_ping1.code != 0 || word_at(&r_ping1, 1) != "done" || num_at(&r_ping1, 2) != 200 {
+    return Err(15);
+  }
+  if body_at(&r_ping1, 3) != "ok:echo:[REDACTED]:end".as_bytes() {
+    return Err(16);
+  }
+  let r_pay = run_cli(&l8(&"call", &st, &kek1, &"agent-1", &"pay", &"127.0.0.1:9", &"POST", &"/v1/pay"), &l1(&"dummy-k11a-arg2"), 1005);
+  if r_pay.code != 0 || word_at(&r_pay, 1) != "pending" || num_at(&r_pay, 2) != 1 {
+    return Err(17);
+  }
+  if run_cli(&l6(&"decide", &st, &kek1, &"1", &"allow", &"alice"), &nothing, 1006).code != 0 {
+    return Err(18);
+  }
+  if run_cli(&l4(&"checkpoint", &"pubkey", &sk, &pubk), &nothing, 1007).code != 0 {
+    return Err(19);
+  }
+  if run_cli(&l9(&"checkpoint", &"issue", &st, &kek1, &sk, &"gate", &cp_gate, &reg, &app), &nothing, 1008).code != 0 {
+    return Err(20);
+  }
+  if run_cli(&l9(&"checkpoint", &"issue", &st, &kek1, &sk, &"approval", &cp_app, &reg, &app), &nothing, 1009).code != 0 {
+    return Err(21);
+  }
+
+  // 4. 拒否系（引数不足/過多・権限・長さ・兼用・誤鍵）で元の状態像が壊れないこと
+  let snap_before = read_bounded(&Path.new(&st)).map_err(|e| 22)?;
+  let kek_short = join_path(&dir, &"short.kek");
+  let kek_long = join_path(&dir, &"long.kek");
+  let kek_pub = join_path(&dir, &"pub.kek");
+  let kek1_copy = join_path(&dir, &"kek1.copy");
+  let reg_copy = join_path(&dir, &"reg.copy");
+  let app_copy = join_path(&dir, &"app.copy");
+  let sk_copy = join_path(&dir, &"sk.copy");
+  write_mode(&kek_short, &bytes_repeat(99, 31), 384)?;
+  write_mode(&kek_long, &bytes_repeat(99, 33), 384)?;
+  write_mode(&kek_pub, &bytes_repeat(99, 32), 420)?;
+  write_mode(&kek1_copy, &kek1_b, 384)?;
+  write_mode(&reg_copy, &reg_b, 384)?;
+  write_mode(&app_copy, &app_b, 384)?;
+  write_mode(&sk_copy, &sk_b, 384)?;
+  let missing = join_path(&dir, &"missing.kek");
+
+  if !is_usage(&run_cli(&l1(&"rotate-kek"), &nothing, 1010)) {
+    return Err(23);
+  }
+  if !is_usage(&run_cli(&l3(&"rotate-kek", &st, &kek1), &nothing, 1010)) {
+    return Err(24);
+  }
+  if !is_usage(&run_cli(&l5(&"rotate-kek", &st, &kek1, &kek2, &reg), &nothing, 1010)) {
+    return Err(25);
+  }
+  if !is_usage(&run_cli(&l8(&"rotate-kek", &st, &kek1, &kek2, &reg, &app, &sk, &"extra"), &nothing, 1010)) {
+    return Err(26);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &missing, &kek2), &nothing, 1010), &"bad_old_key_file") {
+    return Err(27);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek_short, &kek2), &nothing, 1010), &"bad_old_key_file") {
+    return Err(28);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek_long, &kek2), &nothing, 1010), &"bad_old_key_file") {
+    return Err(29);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek_pub, &kek2), &nothing, 1010), &"bad_old_key_file") {
+    return Err(30);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &st, &kek2), &nothing, 1010), &"bad_old_key_file") {
+    return Err(31);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &missing), &nothing, 1010), &"bad_new_key_file") {
+    return Err(32);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek_short), &nothing, 1010), &"bad_new_key_file") {
+    return Err(33);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek_long), &nothing, 1010), &"bad_new_key_file") {
+    return Err(34);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek_pub), &nothing, 1010), &"bad_new_key_file") {
+    return Err(35);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &st), &nothing, 1010), &"same_key") {
+    return Err(36);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek1), &nothing, 1010), &"same_key") {
+    return Err(37);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek1_copy), &nothing, 1010), &"same_key") {
+    return Err(38);
+  }
+  if !is_rejected(&run_cli(&l6(&"rotate-kek", &st, &kek1, &reg, &reg, &app), &nothing, 1010), &"same_key") {
+    return Err(39);
+  }
+  if !is_rejected(&run_cli(&l6(&"rotate-kek", &st, &kek1, &reg_copy, &reg, &app), &nothing, 1010), &"same_key") {
+    return Err(40);
+  }
+  if !is_rejected(&run_cli(&l6(&"rotate-kek", &st, &kek1, &app, &reg, &app), &nothing, 1010), &"same_key") {
+    return Err(41);
+  }
+  if !is_rejected(&run_cli(&l6(&"rotate-kek", &st, &kek1, &app_copy, &reg, &app), &nothing, 1010), &"same_key") {
+    return Err(42);
+  }
+  if !is_rejected(&run_cli(&l7(&"rotate-kek", &st, &kek1, &sk, &reg, &app, &sk), &nothing, 1010), &"same_key") {
+    return Err(43);
+  }
+  if !is_rejected(&run_cli(&l7(&"rotate-kek", &st, &kek1, &sk_copy, &reg, &app, &sk), &nothing, 1010), &"same_key") {
+    return Err(44);
+  }
+  if !is_rejected(&run_cli(&l6(&"rotate-kek", &st, &kek1, &kek2, &reg, &reg_copy), &nothing, 1010), &"same_credentials") {
+    return Err(45);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &wrong, &kek2), &nothing, 1010), &"bad_state_file") {
+    return Err(46);
+  }
+  let snap_after_rej = read_bounded(&Path.new(&st)).map_err(|e| 47)?;
+  if snap_after_rej != snap_before {
+    return Err(48);
+  }
+
+  // 5. 正規の KEK 更新（7 引数: 登録資格・承認資格・署名鍵つき）
+  let r_rot = run_cli(&l7(&"rotate-kek", &st, &kek1, &kek2, &reg, &app, &sk), &nothing, 1020);
+  if r_rot.code != 0 || word_at(&r_rot, 0) != "ok" {
+    return Err(49);
+  }
+  if file_mode(&st)? != 384 {
+    return Err(50);
+  }
+
+  // 6. 旧 KEK では開けない
+  if !is_rejected(&run_cli(&l3(&"audit", &st, &kek1), &nothing, 1021), &"bad_state_file") {
+    return Err(51);
+  }
+  if !is_rejected(&run_cli(&l3(&"requests", &st, &kek1), &nothing, 1021), &"bad_state_file") {
+    return Err(52);
+  }
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek3), &nothing, 1021), &"bad_state_file") {
+    return Err(53);
+  }
+
+  // 7. 新 KEK で開け、監査・要求要約・確認点・秘密使用が保たれる
+  let r_aud = run_cli(&l3(&"audit", &st, &kek2), &nothing, 1022);
+  if r_aud.code != 0 || word_at(&r_aud, 0) != "ok" || num_at(&r_aud, 1) != 3 || word_at(&r_aud, 2) != "intact" || num_at(&r_aud, 3) != 3 || word_at(&r_aud, 4) != "intact" {
+    return Err(54);
+  }
+  let r_st1 = run_cli(&l4(&"status", &st, &kek2, &"1"), &nothing, 1023);
+  if r_st1.code != 0 || word_at(&r_st1, 0) != "ok" || num_at(&r_st1, 1) != 1 || word_at(&r_st1, 2) != "agent-1" || word_at(&r_st1, 3) != "pay" || word_at(&r_st1, 5) != "approved" || word_at(&r_st1, 6) != "alice" {
+    return Err(55);
+  }
+  // 操作ゲート側の確認点は更新前からそのまま exact 検証を通る
+  let r_vg = run_cli(&l7(&"checkpoint", &"verify", &st, &kek2, &pubk, &"gate", &cp_gate), &nothing, 1024);
+  if r_vg.code != 0 || word_at(&r_vg, 1) != "verified" || num_at(&r_vg, 2) != 3 {
+    return Err(56);
+  }
+  // 承認側の旧確認点は KEK 更新の 1 件分だけ古いため stale_checkpoint となり、再発行で連続性検証を通って更新できる
+  let r_va_old = run_cli(&l7(&"checkpoint", &"verify", &st, &kek2, &pubk, &"approval", &cp_app), &nothing, 1025);
+  if !is_rejected(&r_va_old, &"stale_checkpoint") {
+    return Err(57);
+  }
+  let r_ia_new = run_cli(&l9(&"checkpoint", &"issue", &st, &kek2, &sk, &"approval", &cp_app, &reg, &app), &nothing, 1026);
+  if r_ia_new.code != 0 || num_at(&r_ia_new, 1) != 3 {
+    return Err(58);
+  }
+  let r_va_new = run_cli(&l7(&"checkpoint", &"verify", &st, &kek2, &pubk, &"approval", &cp_app), &nothing, 1027);
+  if r_va_new.code != 0 || word_at(&r_va_new, 1) != "verified" || num_at(&r_va_new, 2) != 3 {
+    return Err(59);
+  }
+  // 更新後も新 KEK で保管中の秘密を使った代行実行と検閲が動く
+  let r_ping2 = run_cli(&l8(&"call", &st, &kek2, &"agent-1", &"ping", &target, &"POST", &"/v1/ping"), &l1(&"dummy-k11a-arg3"), 1028);
+  if r_ping2.code != 0 || word_at(&r_ping2, 1) != "done" || num_at(&r_ping2, 2) != 200 || body_at(&r_ping2, 3) != "ok:echo:[REDACTED]:end".as_bytes() {
+    return Err(60);
+  }
+
+  // 8. 2 回目の KEK 更新（kek2 -> kek3、4 引数）
+  let r_rot2 = run_cli(&l4(&"rotate-kek", &st, &kek2, &kek3), &nothing, 1029);
+  if r_rot2.code != 0 || word_at(&r_rot2, 0) != "ok" {
+    return Err(61);
+  }
+  if !is_rejected(&run_cli(&l3(&"audit", &st, &kek1), &nothing, 1030), &"bad_state_file") {
+    return Err(62);
+  }
+  if !is_rejected(&run_cli(&l3(&"audit", &st, &kek2), &nothing, 1030), &"bad_state_file") {
+    return Err(63);
+  }
+  let r_aud3 = run_cli(&l3(&"audit", &st, &kek3), &nothing, 1030);
+  if r_aud3.code != 0 || num_at(&r_aud3, 1) != 5 || word_at(&r_aud3, 2) != "intact" || num_at(&r_aud3, 3) != 4 || word_at(&r_aud3, 4) != "intact" {
+    return Err(64);
+  }
+
+  // 9. 状態像に秘密・旧鍵・新鍵・鍵ハッシュが含まれず、KEK 更新の監査タグが含まれること
+  let st_bytes = read_bounded(&Path.new(&st)).map_err(|e| 65)?;
+  if contains_sub(&st_bytes, &secret_val.as_bytes()) || contains_sub(&st_bytes, &kek1_b) || contains_sub(&st_bytes, &kek2_b) || contains_sub(&st_bytes, &kek3_b) {
+    return Err(66);
+  }
+  if contains_sub(&st_bytes, &sha256(&kek1_b)) || contains_sub(&st_bytes, &sha256(&kek2_b)) || contains_sub(&st_bytes, &sha256(&kek3_b)) {
+    return Err(67);
+  }
+  if !contains_sub(&st_bytes, &"admin:rotate_kek".as_bytes()) || !contains_sub(&st_bytes, &"operator".as_bytes()) {
+    return Err(68);
+  }
+
+  return Ok(0);
+}
+
+fn run() -> Result<Int, Int>
+  intent "ローカル受け口を起動して K11a の全検査を実行する"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  let dir = env.get(&"KURA_TEST_DIR").ok_or(999)?;
+  return task.scope(|sc| {
+    let port_out = Atomic.new(0);
+    let stop = Atomic.new(0);
+    let s_port = port_out.clone();
+    let s_stop = stop.clone();
+    let expect_auth = "Authorization: Bearer dummy-k11a-secret-token-42".as_bytes();
+    let echo_body = "ok:echo:dummy-k11a-secret-token-42:end".as_bytes();
+    let server = sc.spawn(move || serve_stub(&s_port, &s_stop, &expect_auth, &echo_body));
+    while port_out.load() == 0 {
+      task.yield();
+    }
+    let port = port_out.load();
+    if port < 1 || port > 65535 {
+      let _ = server.join();
+      return Err(10);
+    }
+    let target = host_port(port);
+    let res = run_all(&dir, &target);
+    wake_stop(port, &stop);
+    let _ = server.join();
+    return res;
+  });
+}
+
+pub fn main() -> Int
+  intent "K11a KEK 更新の試験を実行する（0 = 全部通る）"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  return match run() {
+    Ok(n) => n,
+    Err(code) => code,
+  };
+}

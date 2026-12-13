@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -38,6 +38,7 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/audit_k2.sigil
 "$SIGIL" check --root . tests/checkpoint_k10a.sigil
 "$SIGIL" check --root . tests/checkpoint_k10b.sigil
+"$SIGIL" check --root . tests/kek_rotation_k11a.sigil
 "$SIGIL" check --root . kura/gate.sigil
 "$SIGIL" check --root . tests/gate_k3a.sigil
 "$SIGIL" check --root . tests/censor_k3b.sigil
@@ -67,7 +68,7 @@ echo "== 1. 検査（型・意図・効果）"
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
 methods="$(printf '%s\n' "$spec" | sed -n 's/^メソッド \(Vault\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.http_call Vault.load_file Vault.new Vault.put Vault.save_file Vault.to_bytes "
+want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.http_call Vault.load_file Vault.new Vault.put Vault.rotate_kek Vault.save_file Vault.to_bytes "
 if [ "$methods" != "$want" ]; then
   echo "公開メソッドの集合が想定と違う: [$methods] (想定 [$want])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さないことを確認して想定を更新すること" >&2
@@ -192,7 +193,7 @@ echo "K5b も全て通った"
 echo "== 16. K6a 入口の核: 公開 API の面（秘密を読み出す入口が無い。ADR 0001 決定 2）"
 espec="$("$SIGIL" spec --root . kura/entry.sigil)"
 emethods="$(printf '%s\n' "$espec" | sed -n 's/^メソッド \(KuraEntry\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.save_file KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
+ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.rotate_kek KuraEntry.save_file KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
 if [ "$emethods" != "$ewant" ]; then
   echo "入口の公開メソッドの集合が想定と違う: [$emethods] (想定 [$ewant])" >&2
   echo "新しい公開メソッドを足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
@@ -218,9 +219,9 @@ if [ "$cfuncs" != "$cwant" ]; then
   echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
   exit 1
 fi
-# コマンド名の分岐は固定の 9 つだけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
-cmds="$(sed -n 's/^  if cmd == "\([a-z]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
-ccmds="audit call checkpoint decide init put register requests status "
+# コマンド名の分岐は固定の 10 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+cmds="$(sed -n 's/^  if cmd == "\([a-z-]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
+ccmds="audit call checkpoint decide init put register requests rotate-kek status "
 if [ "$cmds" != "$ccmds" ]; then
   echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
   exit 1
@@ -645,3 +646,97 @@ grep -qx usage "$KB/o_cl"
 # 確認点ファイル・公開鍵ファイル・標準出力に秘密・資格・署名鍵が含まれない
 if grep -q 'dummy-k10b-bin-' "$BCP_G" "$BCP_A" "$BPUB" "$KB"/o_*; then echo "秘密・資格・署名鍵が確認点または出力に現れた" >&2; exit 1; fi
 echo "K10b 実バイナリの一周も通った"
+
+echo "== 31. K11a KEK 更新の核: 実行試験と実バイナリ一周"
+KURA_TMP_I="$KURA_TMP_G/k11a"; mkdir -p "$KURA_TMP_I"
+KURA_TEST_DIR="$KURA_TMP_I" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* --allow fs.read="$KURA_TMP_I" --allow fs.write="$KURA_TMP_I" tests/kek_rotation_k11a.sigil
+echo "K11a 実行試験も全て通った"
+KR="$KURA_TMP_G/k11a_bin"; mkdir -p "$KR/stdir"
+RST="$KR/stdir/state"; RKEK1="$KR/kek1"; RKEK2="$KR/kek2"; RREG="$KR/reg"; RAPP="$KR/app"; RSK="$KR/sign.key"; RPUB="$KR/sign.pub"
+RCP_G="$KR/gate.cp"; RCP_A="$KR/approval.cp"
+(umask 077; head -c 32 /dev/urandom > "$RKEK1")
+(umask 077; head -c 32 /dev/urandom > "$RKEK2")
+(umask 077; printf 'dummy-k11a-bin-reg-%013d' 1 > "$RREG")
+(umask 077; printf 'dummy-k11a-bin-app-%013d' 2 > "$RAPP")
+(umask 077; printf 'dummy-k11a-bin-sk--%013d' 3 > "$RSK")
+"$K" init "$RST" "$RKEK1" 600 >/dev/null
+printf 'dummy-k11a-bin-secret-VAL\n' | "$K" put "$RST" "$RKEK1" api/demo >/dev/null
+printf 'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n5\nyes\n' | "$K" register "$RST" "$RKEK1" >/dev/null
+printf 'dummy-k11a-bin-arg1\n' | "$K" call "$RST" "$RKEK1" agent-1 pay 127.0.0.1:9 POST /v1/pay >/dev/null
+"$K" decide "$RST" "$RKEK1" 1 allow alice >/dev/null
+"$K" checkpoint pubkey "$RSK" "$RPUB" >/dev/null
+"$K" checkpoint issue "$RST" "$RKEK1" "$RSK" gate "$RCP_G" "$RREG" "$RAPP" >/dev/null
+"$K" checkpoint issue "$RST" "$RKEK1" "$RSK" approval "$RCP_A" "$RREG" "$RAPP" >/dev/null
+cp "$RST" "$KR/state.orig"
+# シンボリックリンクの旧鍵・新鍵は拒否する
+ln -s "$RKEK1" "$KR/old_link.kek"
+ln -s "$RKEK2" "$KR/new_link.kek"
+if "$K" rotate-kek "$RST" "$KR/old_link.kek" "$RKEK2" >"$KR/o_sym_old" 2>&1; then echo "symlink 旧鍵が成功した" >&2; exit 1; fi
+grep -qx bad_old_key_file "$KR/o_sym_old"
+if "$K" rotate-kek "$RST" "$RKEK1" "$KR/new_link.kek" >"$KR/o_sym_new" 2>&1; then echo "symlink 新鍵が成功した" >&2; exit 1; fi
+grep -qx bad_new_key_file "$KR/o_sym_new"
+# 排他ロック保持中（flock）の rotate-kek は busy で拒否される
+if flock -x "$KR/stdir/.state.lock" "$K" rotate-kek "$RST" "$RKEK1" "$RKEK2" >"$KR/o_busy" 2>&1; then echo "ロック保持中の rotate-kek が成功した" >&2; exit 1; fi
+grep -qx busy "$KR/o_busy"
+# 常駐サーバー稼働中もロック競合（busy）で拒否される
+"$SRV" "$RST" "$RKEK1" "$RREG" "$RAPP" 127.0.0.1 0 >"$KR/srv.out" 2>"$KR/srv.err" &
+SRV_PID=$!
+RPORT=""
+for _ in $(seq 1 50); do
+  if [ "$(wc -l < "$KR/srv.out")" -ge 2 ]; then RPORT="$(sed -n '2p' "$KR/srv.out")"; break; fi
+  sleep 0.1
+done
+[ -n "$RPORT" ] || { echo "K11a サーバーの待ち受けポートが取得できない" >&2; exit 1; }
+if "$K" rotate-kek "$RST" "$RKEK1" "$RKEK2" >"$KR/o_srv_busy" 2>&1; then echo "サーバー稼働中の rotate-kek が成功した" >&2; exit 1; fi
+grep -qx busy "$KR/o_srv_busy"
+kill "$SRV_PID" 2>/dev/null || true
+wait "$SRV_PID" 2>/dev/null || true
+# 保存失敗（状態ディレクトリを読み取り専用化）時は io で拒否され、元の状態像が壊れず旧 KEK で開ける
+chmod 0500 "$KR/stdir"
+if "$K" rotate-kek "$RST" "$RKEK1" "$RKEK2" >"$KR/o_ro" 2>&1; then chmod 0700 "$KR/stdir"; echo "保存不能ディレクトリでの rotate-kek が成功した" >&2; exit 1; fi
+chmod 0700 "$KR/stdir"
+grep -qx io "$KR/o_ro"
+cmp "$RST" "$KR/state.orig"
+"$K" audit "$RST" "$RKEK1" >/dev/null
+# 正規の KEK 更新（登録資格・承認資格・署名鍵つき）
+"$K" rotate-kek "$RST" "$RKEK1" "$RKEK2" "$RREG" "$RAPP" "$RSK" >"$KR/o_rot"
+grep -qx ok "$KR/o_rot"
+[ "$(stat -c %a "$RST")" = "600" ] || { echo "KEK 更新後の状態ファイルの権限が 0600 でない" >&2; exit 1; }
+# 旧 KEK は拒否、新 KEK で開けて監査・要求要約・確認点が保たれる
+if "$K" audit "$RST" "$RKEK1" >"$KR/o_old_aud" 2>&1; then echo "更新後に旧 KEK で開けた" >&2; exit 1; fi
+grep -qx bad_state_file "$KR/o_old_aud"
+"$K" audit "$RST" "$RKEK2" >"$KR/o_new_aud"
+[ "$(cat "$KR/o_new_aud")" = "$(printf 'ok\n1\nintact\n3\nintact')" ]
+"$K" status "$RST" "$RKEK2" 1 >"$KR/o_st1"
+grep -qx approved "$KR/o_st1"
+"$K" checkpoint verify "$RST" "$RKEK2" "$RPUB" gate "$RCP_G" >"$KR/o_vg"
+[ "$(cat "$KR/o_vg")" = "$(printf 'ok\nverified\n1')" ]
+if "$K" checkpoint verify "$RST" "$RKEK2" "$RPUB" approval "$RCP_A" >"$KR/o_va_old" 2>&1; then echo "更新前の承認確認点が exact 検証を通った" >&2; exit 1; fi
+grep -qx stale_checkpoint "$KR/o_va_old"
+"$K" checkpoint issue "$RST" "$RKEK2" "$RSK" approval "$RCP_A" "$RREG" "$RAPP" >"$KR/o_ia"
+[ "$(cat "$KR/o_ia")" = "$(printf 'ok\n3')" ]
+"$K" checkpoint verify "$RST" "$RKEK2" "$RPUB" approval "$RCP_A" >"$KR/o_va"
+[ "$(cat "$KR/o_va")" = "$(printf 'ok\nverified\n3')" ]
+# エージェント向けクライアントには rotate-kek コマンドが無く、サーバー・クライアントの本文にも更新経路が無い
+set +e
+"$CL" 1 rotate-kek >"$KR/o_cl" 2>&1
+rc=$?
+set -e
+[ "$rc" = 2 ] || { echo "クライアントの rotate-kek の終了コードが 2 でない: $rc" >&2; exit 1; }
+grep -qx usage "$KR/o_cl"
+if grep -qE 'rotate-kek|rotate_kek' kura/server.sigil kura/server_main.sigil kura/client.sigil kura/client_main.sigil; then
+  echo "サーバーまたはクライアントに KEK 更新経路が現れた" >&2; exit 1
+fi
+# 状態像・確認点・標準出力に秘密・旧鍵・新鍵・鍵のハッシュが含まれない
+python3 - "$RST" "$RKEK1" "$RKEK2" "$KR" "$RCP_G" "$RCP_A" <<'PYEOF4'
+import glob, hashlib, sys
+state = open(sys.argv[1], "rb").read()
+k1 = open(sys.argv[2], "rb").read()
+k2 = open(sys.argv[3], "rb").read()
+blobs = [state, open(sys.argv[5], "rb").read(), open(sys.argv[6], "rb").read()] + [open(f, "rb").read() for f in glob.glob(sys.argv[4] + "/o_*")]
+for needle in (b"dummy-k11a-bin-", k1, k2, hashlib.sha256(k1).digest(), hashlib.sha256(k2).digest()):
+    for blob in blobs:
+        assert needle not in blob, "漏えい検出"
+assert b"admin:rotate_kek" in state
+PYEOF4
+echo "K11a 実バイナリの一周も通った"
