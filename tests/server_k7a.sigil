@@ -2,6 +2,7 @@ module tests.server_k7a
   targets server
   trust none
 
+use kura.approval_request.RequestStatus;
 use kura.entry.KuraEntry;
 use kura.server.LocalServer;
 use kura.server.parse_server_args;
@@ -660,10 +661,17 @@ fn run_kura_server(state_path: &String, key_path: &String, port_out: &Atomic<Int
   match LocalServer.open(&cfg) {
     Ok(srv) => {
       port_out.store(srv.local_port());
-      return match srv.serve(0, &stop, &clock_ov) {
-        Ok(n) => n,
-        Err(r) => -2,
-      };
+      match srv.serve(0, &stop, &clock_ov) {
+        Ok(n) => {
+          return n;
+        }
+        Err(r) => {
+          if r == "save_failed" {
+            return -3;
+          }
+          return -2;
+        }
+      }
     }
     Err(r) => {
       port_out.store(-1);
@@ -883,6 +891,265 @@ fn t_full_flow(dir: &String) -> Result<Bool, Int>
   return Ok(true);
 }
 
+fn is_pending_status(s: &RequestStatus) -> Bool
+  intent "要求状態が Pending か"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    RequestStatus.Pending => true,
+    _ => false,
+  };
+}
+
+fn t_save_failure_stops(dir: &String) -> Result<Bool, Int>
+  intent "検査 80〜99: 状態保存の失敗時に未コミット状態で継続せず停止し、未永続化の承認が後続 /v1/call で実行されないことを検証する"
+  requires none
+  ensures none
+  effects clock, fs, net, random, task
+{
+  let key_path = join_path(&dir, &"sf_kek.bin");
+  write_atomic_0600(&Path.new(&key_path), &kek_bytes()).map_err(|e| 80)?;
+  // ケース 1: decide 時の保存失敗 -> 500 io を返して即座に save_failed で停止し、後続 /v1/call を受け付けない
+  let sub1 = join_path(&dir, &"sf_sub1");
+  let moved1 = join_path(&dir, &"sf_moved1");
+  fs.create_dir(&Path.new(&sub1)).map_err(|e| 81)?;
+  let state1 = join_path(&sub1, &"s.state");
+  let e1 = KuraEntry.create(Secret.from_bytes(kek_bytes()), 600).map_err(|e| 82)?;
+  e1.save_file(&Path.new(&state1)).map_err(|e| 83)?;
+  let r1 = task.scope(|s| {
+    let be_port = Atomic.new(0);
+    let be_hits = Atomic.new(0);
+    let be_auth = Atomic.new(0);
+    let be_stop = Atomic.new(0);
+    let b_port_c = be_port.clone();
+    let b_hits_c = be_hits.clone();
+    let b_auth_c = be_auth.clone();
+    let b_stop_c = be_stop.clone();
+    let be_task = s.spawn(move || serve_backend(&b_port_c, &b_hits_c, &b_auth_c, &b_stop_c));
+    let mut bport = 0;
+    match wait_port(&be_port) {
+      Ok(p) => {
+        bport = p;
+      }
+      Err(c) => {
+        let _ = be_task.join();
+        return Err(c);
+      }
+    }
+    let target = host_port(bport);
+    let srv_port = Atomic.new(0);
+    let srv_stop = Atomic.new(0);
+    let clk = Atomic.new(100);
+    let s_port_c = srv_port.clone();
+    let s_stop_c = srv_stop.clone();
+    let clk_c = clk.clone();
+    let sp = state1.clone();
+    let kp = key_path.clone();
+    let srv_task = s.spawn(move || run_kura_server(&sp, &kp, &s_port_c, &s_stop_c, &clk_c));
+    let mut sport = 0;
+    match wait_port(&srv_port) {
+      Ok(p) => {
+        sport = p;
+      }
+      Err(c) => {
+        wake_stop(bport, &be_stop);
+        let _ = be_task.join();
+        let _ = srv_task.join();
+        return Err(c);
+      }
+    }
+    let rs = http_send(sport, &"POST", &"/v1/secrets", &build_put_body(&"api/demo", &secret_main()))?;
+    if rs.status != 200 {
+      wake_stop(sport, &srv_stop);
+      let _ = srv_task.join();
+      wake_stop(bport, &be_stop);
+      let _ = be_task.join();
+      return Err(84);
+    }
+    let ro = http_send(sport, &"POST", &"/v1/ops", &build_op_body(&"pay", &"1", &target, &"POST", &"/v1/pay", &"api/demo", &"3", &"yes"))?;
+    if ro.status != 200 {
+      wake_stop(sport, &srv_stop);
+      let _ = srv_task.join();
+      wake_stop(bport, &be_stop);
+      let _ = be_task.join();
+      return Err(85);
+    }
+    let rc = http_send(sport, &"POST", &"/v1/call", &build_call_body(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &arg_a()))?;
+    if rc.status != 200 || rc.body != "ok\npending\n1\n".as_bytes() {
+      wake_stop(sport, &srv_stop);
+      let _ = srv_task.join();
+      wake_stop(bport, &be_stop);
+      let _ = be_task.join();
+      return Err(86);
+    }
+    // 親ディレクトリを移動して状態保存を確実に失敗させる
+    match fs.rename(&Path.new(&sub1), &Path.new(&moved1)) {
+      Ok(u) => {}
+      Err(e) => {
+        wake_stop(sport, &srv_stop);
+        let _ = srv_task.join();
+        wake_stop(bport, &be_stop);
+        let _ = be_task.join();
+        return Err(87);
+      }
+    }
+    let rd = http_send(sport, &"POST", &"/v1/requests/1/decide", &build_decide_body(&"allow", &"alice"))?;
+    if rd.status != 500 || rd.body != "rejected\nio\n".as_bytes() {
+      wake_stop(sport, &srv_stop);
+      let _ = srv_task.join();
+      wake_stop(bport, &be_stop);
+      let _ = be_task.join();
+      return Err(88);
+    }
+    // サーバーは未コミット状態で継続せず save_failed (-3) で停止すること
+    let srv_exit = srv_task.join();
+    if srv_exit != -3 {
+      wake_stop(bport, &be_stop);
+      let _ = be_task.join();
+      return Err(89);
+    }
+    // 後続の /v1/call は接続拒否され、ローカル受け口は一度も呼ばれないこと
+    match http_send(sport, &"POST", &"/v1/call", &build_call_body(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &arg_a())) {
+      Ok(rep) => {
+        wake_stop(bport, &be_stop);
+        let _ = be_task.join();
+        return Err(90);
+      }
+      Err(c) => {}
+    }
+    let hits_after = be_hits.load();
+    wake_stop(bport, &be_stop);
+    let _ = be_task.join();
+    if hits_after != 0 {
+      return Err(91);
+    }
+    return Ok(true);
+  });
+  let _ = r1?;
+  // ディスク上の状態ファイルでは要求 1 が Pending のままで、未永続化の承認は残っていないこと
+  let saved1 = join_path(&moved1, &"s.state");
+  let restored1 = KuraEntry.load_file(Secret.from_bytes(kek_bytes()), &Path.new(&saved1)).map_err(|e| 92)?;
+  match restored1.request_status(1) {
+    Some(st) => {
+      if !is_pending_status(&st.status) {
+        return Err(93);
+      }
+    }
+    None => {
+      return Err(94);
+    }
+  }
+  // ケース 2: secrets 登録時の保存失敗でも 500 io を返して即座に save_failed (-3) で停止すること
+  let sub2 = join_path(&dir, &"sf_sub2");
+  let moved2 = join_path(&dir, &"sf_moved2");
+  fs.create_dir(&Path.new(&sub2)).map_err(|e| 95)?;
+  let state2 = join_path(&sub2, &"s.state");
+  let e2 = KuraEntry.create(Secret.from_bytes(kek_bytes()), 600).map_err(|e| 96)?;
+  e2.save_file(&Path.new(&state2)).map_err(|e| 97)?;
+  let r2 = task.scope(|s| {
+    let srv_port = Atomic.new(0);
+    let srv_stop = Atomic.new(0);
+    let clk = Atomic.new(100);
+    let s_port_c = srv_port.clone();
+    let s_stop_c = srv_stop.clone();
+    let clk_c = clk.clone();
+    let sp = state2.clone();
+    let kp = key_path.clone();
+    let srv_task = s.spawn(move || run_kura_server(&sp, &kp, &s_port_c, &s_stop_c, &clk_c));
+    let mut sport = 0;
+    match wait_port(&srv_port) {
+      Ok(p) => {
+        sport = p;
+      }
+      Err(c) => {
+        let _ = srv_task.join();
+        return Err(c);
+      }
+    }
+    match fs.rename(&Path.new(&sub2), &Path.new(&moved2)) {
+      Ok(u) => {}
+      Err(e) => {
+        wake_stop(sport, &srv_stop);
+        let _ = srv_task.join();
+        return Err(98);
+      }
+    }
+    let rp = http_send(sport, &"POST", &"/v1/secrets", &build_put_body(&"api/uncommitted", &secret_main()))?;
+    if rp.status != 500 || rp.body != "rejected\nio\n".as_bytes() {
+      wake_stop(sport, &srv_stop);
+      let _ = srv_task.join();
+      return Err(99);
+    }
+    if srv_task.join() != -3 {
+      return Err(100);
+    }
+    match http_send(sport, &"GET", &"/v1/audit", &Bytes.new()) {
+      Ok(rep) => {
+        return Err(101);
+      }
+      Err(c) => {}
+    }
+    return Ok(true);
+  });
+  let _ = r2?;
+  // ケース 3: ops 登録時の保存失敗でも 500 io を返して即座に save_failed (-3) で停止すること
+  let sub3 = join_path(&dir, &"sf_sub3");
+  let moved3 = join_path(&dir, &"sf_moved3");
+  fs.create_dir(&Path.new(&sub3)).map_err(|e| 102)?;
+  let state3 = join_path(&sub3, &"s.state");
+  let e3 = KuraEntry.create(Secret.from_bytes(kek_bytes()), 600).map_err(|e| 103)?;
+  e3.save_file(&Path.new(&state3)).map_err(|e| 104)?;
+  let r3 = task.scope(|s| {
+    let srv_port = Atomic.new(0);
+    let srv_stop = Atomic.new(0);
+    let clk = Atomic.new(100);
+    let s_port_c = srv_port.clone();
+    let s_stop_c = srv_stop.clone();
+    let clk_c = clk.clone();
+    let sp = state3.clone();
+    let kp = key_path.clone();
+    let srv_task = s.spawn(move || run_kura_server(&sp, &kp, &s_port_c, &s_stop_c, &clk_c));
+    let mut sport = 0;
+    match wait_port(&srv_port) {
+      Ok(p) => {
+        sport = p;
+      }
+      Err(c) => {
+        let _ = srv_task.join();
+        return Err(c);
+      }
+    }
+    match fs.rename(&Path.new(&sub3), &Path.new(&moved3)) {
+      Ok(u) => {}
+      Err(e) => {
+        wake_stop(sport, &srv_stop);
+        let _ = srv_task.join();
+        return Err(105);
+      }
+    }
+    let rop = http_send(sport, &"POST", &"/v1/ops", &build_op_body(&"op_uncommitted", &"1", &"127.0.0.1:9", &"GET", &"/v1/x", &"api/demo", &"1", &"no"))?;
+    if rop.status != 500 || rop.body != "rejected\nio\n".as_bytes() {
+      wake_stop(sport, &srv_stop);
+      let _ = srv_task.join();
+      return Err(106);
+    }
+    if srv_task.join() != -3 {
+      return Err(107);
+    }
+    match http_send(sport, &"GET", &"/v1/audit", &Bytes.new()) {
+      Ok(rep) => {
+        return Err(108);
+      }
+      Err(c) => {}
+    }
+    return Ok(true);
+  });
+  let _ = r3?;
+  return Ok(true);
+}
+
 pub fn main() -> Int
   intent "K7a ローカル常駐サーバー最小版の全境界検証を実行する（0 = 全て通る）"
   requires none
@@ -911,6 +1178,12 @@ pub fn main() -> Int
     }
   }
   match t_full_flow(&dir) {
+    Ok(ok) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+  match t_save_failure_stops(&dir) {
     Ok(ok) => {}
     Err(code) => {
       return code;

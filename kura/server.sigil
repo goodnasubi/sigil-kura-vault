@@ -56,6 +56,16 @@ struct HttpReply {
   body: Bytes,
 }
 
+enum HandlerFail {
+  Reply(HttpReply),
+  SaveFailed(HttpReply),
+}
+
+struct ConnResult {
+  reply: HttpReply,
+  stop_fatal: Bool,
+}
+
 struct ParsedReqHead {
   method: String,
   path: String,
@@ -913,68 +923,77 @@ fn parse_decide_id_path(path: &String) -> Option<Int>
   return Some(id);
 }
 
-fn save_state(entry: &KuraEntry, state_path: &Path) -> Result<Bool, HttpReply>
-  intent "入口の全状態を 0600・原子的に保存する（失敗時は 500 io）"
+fn fail_reply(status: Int, reason: &String) -> HandlerFail
+  intent "通常の拒否（状態未変更または既知の拒否）を HandlerFail.Reply で包む"
+  requires none
+  ensures none
+  effects none
+{
+  return HandlerFail.Reply(reply_rejected(status, &reason));
+}
+
+fn save_state(entry: &KuraEntry, state_path: &Path) -> Result<Bool, HandlerFail>
+  intent "入口の全状態を 0600・原子的に保存する（失敗時は未コミット状態で継続させないため SaveFailed を返す）"
   requires none
   ensures none
   effects fs, random
 {
-  entry.save_file(&state_path).map_err(|e| reply_rejected(500, &reason_of(&e)))?;
+  entry.save_file(&state_path).map_err(|e| HandlerFail.SaveFailed(reply_rejected(500, &reason_of(&e))))?;
   return Ok(true);
 }
 
-fn handle_put_secret(entry: &mut KuraEntry, state_path: &Path, body: &Bytes) -> Result<HttpReply, HttpReply>
+fn handle_put_secret(entry: &mut KuraEntry, state_path: &Path, body: &Bytes) -> Result<HttpReply, HandlerFail>
   intent "POST /v1/secrets: 秘密を書き込む（読み出し経路は無い）"
   requires none
   ensures none
   effects fs, random
 {
-  let lines = split_lines_strict(&body)?;
+  let lines = split_lines_strict(&body).map_err(|r| HandlerFail.Reply(r))?;
   if lines.len() != 2 {
-    return Err(reply_rejected(400, &"bad_request"));
+    return Err(fail_reply(400, &"bad_request"));
   }
   let name = arg_at(&lines, 0);
   let val = arg_at(&lines, 1);
   if name.byte_len() == 0 || val.byte_len() == 0 {
-    return Err(reply_rejected(400, &"bad_request"));
+    return Err(fail_reply(400, &"bad_request"));
   }
-  entry.put_secret(&name, Secret.from_bytes(val.as_bytes())).map_err(|e| reply_rejected(http_status_of(&e), &reason_of(&e)))?;
+  entry.put_secret(&name, Secret.from_bytes(val.as_bytes())).map_err(|e| fail_reply(http_status_of(&e), &reason_of(&e)))?;
   save_state(&entry, &state_path)?;
   return Ok(reply_ok_only());
 }
 
-fn handle_register_op(entry: &mut KuraEntry, state_path: &Path, body: &Bytes) -> Result<HttpReply, HttpReply>
+fn handle_register_op(entry: &mut KuraEntry, state_path: &Path, body: &Bytes) -> Result<HttpReply, HandlerFail>
   intent "POST /v1/ops: 操作仕様を 8 行の本文から登録する"
   requires none
   ensures none
   effects fs, random
 {
-  let lines = split_lines_strict(&body)?;
+  let lines = split_lines_strict(&body).map_err(|r| HandlerFail.Reply(r))?;
   if lines.len() != 8 {
-    return Err(reply_rejected(400, &"bad_spec"));
+    return Err(fail_reply(400, &"bad_spec"));
   }
-  let version = arg_at(&lines, 1).parse_int().map_err(|e| reply_rejected(400, &"bad_spec"))?;
-  let max_calls = arg_at(&lines, 6).parse_int().map_err(|e| reply_rejected(400, &"bad_spec"))?;
+  let version = arg_at(&lines, 1).parse_int().map_err(|e| fail_reply(400, &"bad_spec"))?;
+  let max_calls = arg_at(&lines, 6).parse_int().map_err(|e| fail_reply(400, &"bad_spec"))?;
   let flag = arg_at(&lines, 7);
   let mut needs = false;
   if flag == "yes" {
     needs = true;
   } else if flag != "no" {
-    return Err(reply_rejected(400, &"bad_spec"));
+    return Err(fail_reply(400, &"bad_spec"));
   }
   let spec = op_spec(&arg_at(&lines, 0), version, &arg_at(&lines, 2), &arg_at(&lines, 3), &arg_at(&lines, 4), &arg_at(&lines, 5), max_calls, needs);
-  entry.register_op(spec).map_err(|e| reply_rejected(http_status_of(&e), &reason_of(&e)))?;
+  entry.register_op(spec).map_err(|e| fail_reply(http_status_of(&e), &reason_of(&e)))?;
   save_state(&entry, &state_path)?;
   return Ok(reply_ok_only());
 }
 
-fn handle_call(entry: &mut KuraEntry, state_path: &Path, body: &Bytes, now: Int) -> Result<HttpReply, HttpReply>
+fn handle_call(entry: &mut KuraEntry, state_path: &Path, body: &Bytes, now: Int) -> Result<HttpReply, HandlerFail>
   intent "POST /v1/call: 操作を依頼する（承認不要・承認済みなら代行実行、未承認なら承認要求を登録）"
   requires none
   ensures none
   effects clock, fs, net.client, random, task.spawn, task.suspend
 {
-  let fields = split_call_body(&body)?;
+  let fields = split_call_body(&body).map_err(|r| HandlerFail.Reply(r))?;
   let off = call_args_offset(&body);
   let args = match body.slice(off, body.byte_len()) {
     Ok(b) => b,
@@ -1004,19 +1023,19 @@ fn handle_call(entry: &mut KuraEntry, state_path: &Path, body: &Bytes, now: Int)
       if attempted_exec(&e) {
         save_state(&entry, &state_path)?;
       }
-      return Err(reply_rejected(http_status_of(&e), &reason_of(&e)));
+      return Err(fail_reply(http_status_of(&e), &reason_of(&e)));
     }
   }
 }
 
-fn handle_requests(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HttpReply>
+fn handle_requests(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HandlerFail>
   intent "GET /v1/requests: 承認要求の一覧を要約だけで返す"
   requires none
   ensures none
   effects none
 {
   if body.byte_len() != 0 {
-    return Err(reply_rejected(400, &"bad_request"));
+    return Err(fail_reply(400, &"bad_request"));
   }
   let all = entry.requests();
   let mut out = Bytes.new();
@@ -1035,14 +1054,14 @@ fn handle_requests(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HttpRep
   return Ok(HttpReply { status: 200, body: out });
 }
 
-fn handle_request_status(entry: &KuraEntry, id: Int, body: &Bytes) -> Result<HttpReply, HttpReply>
+fn handle_request_status(entry: &KuraEntry, id: Int, body: &Bytes) -> Result<HttpReply, HandlerFail>
   intent "GET /v1/requests/<id>: 承認要求 1 件の要約を返す"
   requires none
   ensures none
   effects none
 {
   if body.byte_len() != 0 {
-    return Err(reply_rejected(400, &"bad_request"));
+    return Err(fail_reply(400, &"bad_request"));
   }
   match entry.request_status(id) {
     Some(r) => {
@@ -1052,20 +1071,20 @@ fn handle_request_status(entry: &KuraEntry, id: Int, body: &Bytes) -> Result<Htt
       return Ok(HttpReply { status: 200, body: out });
     }
     None => {
-      return Err(reply_rejected(404, &"not_found"));
+      return Err(fail_reply(404, &"not_found"));
     }
   }
 }
 
-fn handle_decide(entry: &mut KuraEntry, state_path: &Path, id: Int, body: &Bytes, now: Int) -> Result<HttpReply, HttpReply>
+fn handle_decide(entry: &mut KuraEntry, state_path: &Path, id: Int, body: &Bytes, now: Int) -> Result<HttpReply, HandlerFail>
   intent "POST /v1/requests/<id>/decide: 承認者が許可・却下する（トークンはプロセス内保持で返さない）"
   requires none
   ensures none
   effects fs, random
 {
-  let lines = split_lines_strict(&body)?;
+  let lines = split_lines_strict(&body).map_err(|r| HandlerFail.Reply(r))?;
   if lines.len() != 2 {
-    return Err(reply_rejected(400, &"bad_request"));
+    return Err(fail_reply(400, &"bad_request"));
   }
   let verdict = arg_at(&lines, 0);
   let approver = arg_at(&lines, 1);
@@ -1073,9 +1092,9 @@ fn handle_decide(entry: &mut KuraEntry, state_path: &Path, id: Int, body: &Bytes
   if verdict == "allow" {
     approve = true;
   } else if verdict != "reject" {
-    return Err(reply_rejected(400, &"bad_request"));
+    return Err(fail_reply(400, &"bad_request"));
   }
-  let summary = entry.decide(id, &approver, approve, now).map_err(|e| reply_rejected(http_status_of(&e), &reason_of(&e)))?;
+  let summary = entry.decide(id, &approver, approve, now).map_err(|e| fail_reply(http_status_of(&e), &reason_of(&e)))?;
   save_state(&entry, &state_path)?;
   let mut out = Bytes.new();
   push_line(&mut out, &"ok");
@@ -1083,14 +1102,14 @@ fn handle_decide(entry: &mut KuraEntry, state_path: &Path, id: Int, body: &Bytes
   return Ok(HttpReply { status: 200, body: out });
 }
 
-fn handle_audit(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HttpReply>
+fn handle_audit(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HandlerFail>
   intent "GET /v1/audit: 監査ログの完全性と件数だけを返す"
   requires none
   ensures none
   effects none
 {
   if body.byte_len() != 0 {
-    return Err(reply_rejected(400, &"bad_request"));
+    return Err(fail_reply(400, &"bad_request"));
   }
   let s = entry.audit_summary();
   let mut out = Bytes.new();
@@ -1106,7 +1125,7 @@ fn handle_audit(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HttpReply>
   return Ok(HttpReply { status: code, body: out });
 }
 
-fn dispatch_request(entry: &mut KuraEntry, state_path: &Path, req: &IncomingReq, now: Int) -> Result<HttpReply, HttpReply>
+fn dispatch_request(entry: &mut KuraEntry, state_path: &Path, req: &IncomingReq, now: Int) -> Result<HttpReply, HandlerFail>
   intent "HTTP 要求を固定の 7 経路へ振り分ける（秘密を読み出す経路は存在しない）"
   requires none
   ensures none
@@ -1116,38 +1135,38 @@ fn dispatch_request(entry: &mut KuraEntry, state_path: &Path, req: &IncomingReq,
     if req.method == "POST" {
       return handle_put_secret(&mut entry, &state_path, &req.body);
     }
-    return Err(reply_rejected(405, &"method_not_allowed"));
+    return Err(fail_reply(405, &"method_not_allowed"));
   }
   if req.path == "/v1/ops" {
     if req.method == "POST" {
       return handle_register_op(&mut entry, &state_path, &req.body);
     }
-    return Err(reply_rejected(405, &"method_not_allowed"));
+    return Err(fail_reply(405, &"method_not_allowed"));
   }
   if req.path == "/v1/call" {
     if req.method == "POST" {
       return handle_call(&mut entry, &state_path, &req.body, now);
     }
-    return Err(reply_rejected(405, &"method_not_allowed"));
+    return Err(fail_reply(405, &"method_not_allowed"));
   }
   if req.path == "/v1/requests" {
     if req.method == "GET" {
       return handle_requests(&entry, &req.body);
     }
-    return Err(reply_rejected(405, &"method_not_allowed"));
+    return Err(fail_reply(405, &"method_not_allowed"));
   }
   if req.path == "/v1/audit" {
     if req.method == "GET" {
       return handle_audit(&entry, &req.body);
     }
-    return Err(reply_rejected(405, &"method_not_allowed"));
+    return Err(fail_reply(405, &"method_not_allowed"));
   }
   match parse_decide_id_path(&req.path) {
     Some(id) => {
       if req.method == "POST" {
         return handle_decide(&mut entry, &state_path, id, &req.body, now);
       }
-      return Err(reply_rejected(405, &"method_not_allowed"));
+      return Err(fail_reply(405, &"method_not_allowed"));
     }
     None => {}
   }
@@ -1156,11 +1175,11 @@ fn dispatch_request(entry: &mut KuraEntry, state_path: &Path, req: &IncomingReq,
       if req.method == "GET" {
         return handle_request_status(&entry, id, &req.body);
       }
-      return Err(reply_rejected(405, &"method_not_allowed"));
+      return Err(fail_reply(405, &"method_not_allowed"));
     }
     None => {}
   }
-  return Err(reply_rejected(404, &"not_found"));
+  return Err(fail_reply(404, &"not_found"));
 }
 
 fn current_time(clock_override: &Atomic<Int>) -> Int
@@ -1176,8 +1195,8 @@ fn current_time(clock_override: &Atomic<Int>) -> Int
   return clock.unix_seconds().unwrap_or(0);
 }
 
-fn handle_connection(entry: &mut KuraEntry, spath: &Path, stream: &TcpStream, clock_override: &Atomic<Int>) -> HttpReply
-  intent "1 接続の HTTP 要求を読み取って処理し、応答を返す"
+fn handle_connection(entry: &mut KuraEntry, spath: &Path, stream: &TcpStream, clock_override: &Atomic<Int>) -> ConnResult
+  intent "1 接続の HTTP 要求を読み取って処理し、応答と保存失敗による停止要否を返す"
   requires none
   ensures none
   effects clock, fs, net, random, task
@@ -1186,12 +1205,15 @@ fn handle_connection(entry: &mut KuraEntry, spath: &Path, stream: &TcpStream, cl
     Ok(req) => {
       let now = current_time(&clock_override);
       return match dispatch_request(&mut entry, &spath, &req, now) {
-        Ok(r) => r,
-        Err(r) => r,
+        Ok(r) => ConnResult { reply: r, stop_fatal: false },
+        Err(f) => match f {
+          HandlerFail.Reply(r) => ConnResult { reply: r, stop_fatal: false },
+          HandlerFail.SaveFailed(r) => ConnResult { reply: r, stop_fatal: true },
+        },
       };
     }
     Err(err_reply) => {
-      return err_reply;
+      return ConnResult { reply: err_reply, stop_fatal: false };
     }
   }
 }
@@ -1242,9 +1264,9 @@ impl LocalServer {
     return self.listener.local_port();
   }
 
-  // 範囲: 127.0.0.1 の待ち受け上で HTTP/1.1 要求を直列に処理する。終了時は排他ロックを解放する。
+  // 範囲: 127.0.0.1 の待ち受け上で HTTP/1.1 要求を直列に処理する。状態保存に失敗した場合は未コミット状態で継続せず、500 を返してロックを解放し save_failed で停止する。
   pub fn serve(self: LocalServer, max_requests: Int, stop: &Atomic<Int>, clock_override: &Atomic<Int>) -> Result<Int, String>
-    intent "ローカル常駐サーバーの要求処理ループを回す（1 接続 1 要求の直列処理）"
+    intent "ローカル常駐サーバーの要求処理ループを回す（1 接続 1 要求の直列処理。保存失敗時は未コミット状態で継続せず停止）"
     requires none
     ensures none
     effects clock, fs, net, random, task
@@ -1262,11 +1284,15 @@ impl LocalServer {
             release_state_lock(lock);
             return Ok(served);
           }
-          let reply = handle_connection(&mut entry, &spath, &stream, &clock_override);
-          let wire = encode_http_reply(&reply);
+          let res = handle_connection(&mut entry, &spath, &stream, &clock_override);
+          let wire = encode_http_reply(&res.reply);
           let _ = stream.write_all(&wire);
           let _ = stream.shutdown();
           served = served + 1;
+          if res.stop_fatal {
+            release_state_lock(lock);
+            return Err("save_failed".clone());
+          }
         }
         Err(e) => {
           release_state_lock(lock);
