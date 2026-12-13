@@ -1343,6 +1343,10 @@ impl LocalServer {
     let spath = Path.new(&cfg.state_path);
     match KuraEntry.load_file(kek, &spath) {
       Ok(entry) => {
+        if !entry.matches_credentials(&registration_hash, &approval_hash) {
+          release_state_lock(lock);
+          return Err("credential_mismatch".clone());
+        }
         match bind_local(&cfg.host, cfg.port) {
           Ok(listener) => {
             return Ok(LocalServer { entry: entry, registration_hash: registration_hash, approval_hash: approval_hash, lock: lock, listener: listener, state_path: spath });
