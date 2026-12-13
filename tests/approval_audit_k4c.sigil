@@ -160,7 +160,7 @@ fn read_field(img: &Bytes, off: Int) -> Option<ParsedField>
 }
 
 fn check_entry_in_image(img: &Bytes, target_idx: Int, want_actor: &String, want_op: &String, want_ver: Int, want_approval: &String, want_digest: &Bytes) -> Bool
-  intent "KAUD1 像の target_idx 番目の記録が、行為者・操作名・版・承認欄・args_digest と一致するか"
+  intent "KAUD2 像の target_idx 番目の記録が、行為者・操作名・版・承認欄・args_digest と一致するか"
   requires none
   ensures none
   effects none
@@ -174,11 +174,11 @@ fn check_entry_in_image(img: &Bytes, target_idx: Int, want_actor: &String, want_
       return false;
     }
   }
-  if magic != "KAUD1".as_bytes() {
+  if magic != "KAUD2".as_bytes() {
     return false;
   }
   let mut count = 0;
-  match img.read_u32_be(5) {
+  match img.read_u32_be(13) {
     Some(c) => {
       count = c;
     }
@@ -189,7 +189,7 @@ fn check_entry_in_image(img: &Bytes, target_idx: Int, want_actor: &String, want_
   if target_idx < 0 || target_idx >= count {
     return false;
   }
-  let mut off = 9;
+  let mut off = 17;
   let mut k = 0;
   while k <= target_idx {
     let mut f_seq = ParsedField { data: Bytes.new(), next: 0 };

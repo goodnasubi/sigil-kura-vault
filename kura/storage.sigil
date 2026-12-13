@@ -1,0 +1,203 @@
+module kura.storage
+  targets server
+  trust none
+
+// Kura K5a: 保管庫・監査ログのファイル保存・読み込みの共通補助（ADR 0001 決定 2・決定 5）。
+// - 原子的置換: 親ディレクトリ直下に乱数名の一時ファイル（.tmp.<file_name>.<16バイト乱数hex>）を
+//   O_CREAT|O_EXCL・symlink 非追従で排他作成し、データ書き込み前に 0600 権限を設定し、
+//   write_all -> sync_all -> close -> rename -> 親ディレクトリ sync の順で永続化する。
+// - rename 前に失敗した場合は一時ファイルを掃除し、既存ファイルを壊さない。
+// - エラーはパスや生エラー文字列を持たない列挙子に丸めて閉じる。
+
+pub enum StorageError {
+  Io,
+  Random,
+}
+
+fn max_file_bytes() -> Int
+  intent "保存・読み込みのファイルサイズ上限（64 MiB、File.write_all の単一 I/O 上限と一致）"
+  requires none
+  ensures none
+  effects none
+{
+  return 67108864;
+}
+
+fn hex_nibble(n: Int) -> Int
+  intent "0..15 を小文字 16 進 ASCII バイトに変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if n < 10 {
+    return 48 + n;
+  }
+  return 97 + (n - 10);
+}
+
+fn bytes_to_hex(b: &Bytes) -> Bytes
+  intent "バイト列を小文字 16 進 ASCII バイト列へ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let v = b.get(i).unwrap_or(0);
+    out.push(hex_nibble(v >> 4 & 15));
+    out.push(hex_nibble(v & 15));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn make_tmp_name(fname: &String, rand_bytes: &Bytes) -> Result<String, StorageError>
+  intent "一時ファイル名 .tmp.<file_name>.<16バイト乱数hex> を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&".tmp.".as_bytes());
+  out.extend(&fname.as_bytes());
+  out.push(46);
+  out.extend(&bytes_to_hex(&rand_bytes));
+  return out.to_string_utf8().map_err(|e| StorageError.Io);
+}
+
+fn write_and_replace(file: File, tmp_path: &Path, target: &Path, parent: &Path, data: &Bytes) -> Result<Unit, StorageError>
+  intent "一時ファイルを 0600 にして書き込み・同期・閉鎖し、原子的置換と親ディレクトリ同期を行う（rename 前の失敗時は一時ファイルを掃除する）"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut f = file;
+  match f.set_mode(384) {
+    Ok(u) => {}
+    Err(e) => {
+      let u1 = f.close();
+      let u2 = fs.remove_file(&tmp_path);
+      return Err(StorageError.Io);
+    }
+  }
+  match f.write_all(&data) {
+    Ok(u) => {}
+    Err(e) => {
+      let u1 = f.close();
+      let u2 = fs.remove_file(&tmp_path);
+      return Err(StorageError.Io);
+    }
+  }
+  match f.sync_all() {
+    Ok(u) => {}
+    Err(e) => {
+      let u1 = f.close();
+      let u2 = fs.remove_file(&tmp_path);
+      return Err(StorageError.Io);
+    }
+  }
+  match f.close() {
+    Ok(u) => {}
+    Err(e) => {
+      let u2 = fs.remove_file(&tmp_path);
+      return Err(StorageError.Io);
+    }
+  }
+  match fs.rename(&tmp_path, &target) {
+    Ok(u) => {}
+    Err(e) => {
+      let u2 = fs.remove_file(&tmp_path);
+      return Err(StorageError.Io);
+    }
+  }
+  let dir = Dir.open(&parent).map_err(|e| StorageError.Io)?;
+  match dir.sync() {
+    Ok(u) => {}
+    Err(e) => {
+      let u1 = dir.close();
+      return Err(StorageError.Io);
+    }
+  }
+  return dir.close().map_err(|e| StorageError.Io);
+}
+
+fn parent_dir(path: &Path) -> Path
+  intent "保存先の親ディレクトリを得る（無い・空のときはカレントディレクトリ '.'）"
+  requires none
+  ensures none
+  effects none
+{
+  match path.parent() {
+    Some(p) => {
+      if p.is_empty() {
+        return Path.new(&".");
+      }
+      return p;
+    }
+    None => {
+      return Path.new(&".");
+    }
+  }
+}
+
+// 範囲: データを 0600 権限で原子的にファイルへ保存する。
+pub fn write_atomic_0600(path: &Path, data: &Bytes) -> Result<Unit, StorageError>
+  intent "バイト列を 0600 権限で原子的にファイルへ保存する（既存ファイルを壊さず、一時ファイルを残さない）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if data.byte_len() > max_file_bytes() {
+    return Err(StorageError.Io);
+  }
+  if path.is_empty() {
+    return Err(StorageError.Io);
+  }
+  let pb = path.as_bytes();
+  if pb.byte_len() == 0 || pb.get(pb.byte_len() - 1).unwrap_or(0) == 47 {
+    return Err(StorageError.Io);
+  }
+  let fname = path.file_name().ok_or(StorageError.Io)?;
+  if fname.byte_len() == 0 {
+    return Err(StorageError.Io);
+  }
+  let parent = parent_dir(&path);
+
+  let mut attempt = 0;
+  while attempt < 8 {
+    let rand_bytes = random.bytes(16).ok_or(StorageError.Random)?;
+    if rand_bytes.byte_len() != 16 {
+      return Err(StorageError.Random);
+    }
+    let tmp_name = make_tmp_name(&fname, &rand_bytes)?;
+    let tmp_path = parent.join(&tmp_name);
+    let opts = OpenOptions.new().read(false).write(true).create_new(true).follow_symlinks(false);
+    match opts.open(&tmp_path) {
+      Ok(f) => {
+        return write_and_replace(f, &tmp_path, &path, &parent, &data);
+      }
+      Err(e) => {
+        match e {
+          IoError.AlreadyExists(p) => {
+            attempt = attempt + 1;
+          }
+          _ => {
+            return Err(StorageError.Io);
+          }
+        }
+      }
+    }
+  }
+  return Err(StorageError.Io);
+}
+
+// 範囲: 上限付きで通常ファイルを読み込む。存在しない・ディレクトリ・symlink・権限不足・サイズ超過はすべて拒否する。
+pub fn read_bounded(path: &Path) -> Result<Bytes, StorageError>
+  intent "上限付きでファイルを読み込む（異常系はすべて StorageError.Io で閉じる）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  return fs.read_bytes(&path, max_file_bytes()).map_err(|e| StorageError.Io);
+}
