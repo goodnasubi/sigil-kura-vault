@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -34,6 +34,7 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . kura/client.sigil
 "$SIGIL" check --root . kura/client_main.sigil
 "$SIGIL" check --root . tests/client_k8a.sigil
+"$SIGIL" check --root . docs/demo/kura_demo.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
@@ -443,3 +444,7 @@ set -e
 grep -qx connect_failed "$KURA_TMP_G/c7"
 echo "K8a 実バイナリの一周も通った"
 
+echo "== 27. K8b デモ手順書の部品デモ（docs/demo/kura_demo.sigil）が検査と実行を通る（0 = 最後まで期待どおり）"
+"$SIGIL" --root . --allow console --allow random docs/demo/kura_demo.sigil >"$KURA_TMP_G/demo.out"
+tail -n 1 "$KURA_TMP_G/demo.out" | grep -qx 'デモは最後まで期待どおりに動いた'
+echo "K8b デモも通った"

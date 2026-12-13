@@ -154,6 +154,9 @@ fn outcome(r: &Result<Bytes, GateError>) -> String
       GateError.NoSecret => "拒否 NoSecret（秘密が無い）",
       GateError.AuditFailed => "拒否 AuditFailed（監査に記録できない）",
       GateError.ExecFailed => "拒否 ExecFailed（実行に失敗）",
+      GateError.ConnectFailed => "拒否 ConnectFailed（宛先に接続できない）",
+      GateError.Timeout => "拒否 Timeout（時間切れ）",
+      GateError.BadResponse => "拒否 BadResponse（宛先の応答が不正）",
     },
   };
 }
