@@ -1,0 +1,95 @@
+module kura.main
+  targets server
+  trust none
+
+use kura.cli.CliResult;
+use kura.cli.Out;
+use kura.cli.needs_input;
+use kura.cli.run_cli;
+
+// Kura K6b: ローカル CLI の入口。引数と標準入力を集めて `run_cli` に渡し、結果を 1 行 1 語で標準出力へ出し、終了コードで合否を返す。
+// 使い方・コマンド一覧は README と kura/cli.sigil を参照。秘密の値と依頼の引数は標準入力で受け、引数には書かない。
+
+fn read_input() -> List<String>
+  intent "標準入力を行ごとにすべて読む（秘密・仕様・依頼の引数を引数に残さないため）"
+  requires none
+  ensures none
+  effects console
+{
+  let mut lines = List.new();
+  let mut more = true;
+  while more {
+    match console.read_line() {
+      Option.Some(line) => {
+        lines.push(line);
+      }
+      Option.None => {
+        more = false;
+      }
+    }
+  }
+  return lines;
+}
+
+fn print_body(b: &Bytes)
+  intent "応答本体（K3b-1 の検閲済み）を 1 行で出す。UTF-8 でなければ語 non_utf8 と長さ"
+  requires none
+  ensures none
+  effects console
+{
+  match b.to_string_utf8() {
+    Ok(t) => {
+      console.log(&t);
+    }
+    Err(e) => {
+      console.log(&"non_utf8");
+      console.log(&b.byte_len());
+    }
+  }
+}
+
+fn print_result(r: &CliResult)
+  intent "結果を 1 行 1 値（語・数・応答本体）で標準出力へ出す"
+  requires none
+  ensures none
+  effects console
+{
+  let mut i = 0;
+  while i < r.out.len() {
+    match r.out.get(i) {
+      Some(o) => {
+        match o {
+          Out.Word(w) => {
+            console.log(&w);
+          }
+          Out.Num(n) => {
+            console.log(&n);
+          }
+          Out.Body(b) => {
+            print_body(&b);
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+}
+
+pub fn main() -> Int
+  intent "ローカル CLI（コマンドを 1 つ実行し、結果を出力して終了コードで合否を返す）"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net.client, process, random, task.spawn, task.suspend
+{
+  let args = env.args();
+  let mut input = List.new();
+  if needs_input(&args) {
+    input = read_input();
+  }
+  let now = clock.unix_seconds().unwrap_or(0);
+  let r = run_cli(&args, &input, now);
+  print_result(&r);
+  process.exit(r.code);
+  return r.code;
+}

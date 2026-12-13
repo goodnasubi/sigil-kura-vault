@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -25,6 +25,9 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/persistence_k5b.sigil
 "$SIGIL" check --root . kura/entry.sigil
 "$SIGIL" check --root . tests/entry_k6a.sigil
+"$SIGIL" check --root . kura/cli.sigil
+"$SIGIL" check --root . kura/main.sigil
+"$SIGIL" check --root . tests/cli_k6b.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
@@ -169,3 +172,49 @@ KURA_TMP_C="$(mktemp -d)"
 trap 'rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C"' EXIT
 KURA_TEST_DIR="$KURA_TMP_C" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* --allow fs.read="$KURA_TMP_C" --allow fs.write="$KURA_TMP_C" tests/entry_k6a.sigil
 echo "K6a も全て通った"
+
+echo "== 18. K6b ローカル CLI: 公開 API の面（秘密を読み出す入口・コマンドが無い。ADR 0001 決定 2）"
+cspec="$("$SIGIL" spec --root . kura/cli.sigil)"
+cfuncs="$(printf '%s\n' "$cspec" | sed -n 's/^関数 \([a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+cwant="needs_input run_cli "
+if [ "$cfuncs" != "$cwant" ]; then
+  echo "CLI の公開関数の集合が想定と違う: [$cfuncs] (想定 [$cwant])" >&2
+  echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
+  exit 1
+fi
+# コマンド名の分岐は固定の 8 つだけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+cmds="$(sed -n 's/^  if cmd == "\([a-z]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
+ccmds="audit call decide init put register requests status "
+if [ "$cmds" != "$ccmds" ]; then
+  echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
+  exit 1
+fi
+echo "ok: CLI の公開関数 = $cfuncs / コマンド = $cmds"
+
+echo "== 19. K6b ローカル CLI: 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+KURA_TMP_D="$(mktemp -d)"
+trap 'rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C" "$KURA_TMP_D"' EXIT
+KURA_TEST_DIR="$KURA_TMP_D" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* --allow fs.read="$KURA_TMP_D" --allow fs.write="$KURA_TMP_D" tests/cli_k6b.sigil
+echo "K6b も全て通った"
+
+echo "== 20. K6b ローカル CLI: 実バイナリでの一周（承認が要る操作は実行されず、秘密が状態ファイル・出力に出ない）"
+KURA_TMP_E="$(mktemp -d)"
+trap 'rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C" "$KURA_TMP_D" "$KURA_TMP_E"' EXIT
+"$SIGIL" build --raw-argv kura/main.sigil main -o "$KURA_TMP_E/kura" >/dev/null
+head -c 32 /dev/urandom > "$KURA_TMP_E/kek"
+K="$KURA_TMP_E/kura"; ST="$KURA_TMP_E/state"; KEK="$KURA_TMP_E/kek"
+"$K" init "$ST" "$KEK" 3600 >/dev/null
+if "$K" init "$ST" "$KEK" 3600 >"$KURA_TMP_E/out2" 2>&1; then echo "既存の状態ファイルへの init が成功した" >&2; exit 1; fi
+printf 'dummy-cli-secret-K6B-SMOKE\n' | "$K" put "$ST" "$KEK" api/demo >"$KURA_TMP_E/out3"
+printf 'deploy\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n' | "$K" register "$ST" "$KEK" >/dev/null
+printf 'dummy-cli-arg-K6B-SMOKE\n' | "$K" call "$ST" "$KEK" agent-1 deploy 127.0.0.1:9 POST /v1/pay >"$KURA_TMP_E/out4"
+grep -qx pending "$KURA_TMP_E/out4"
+if "$K" decide "$ST" "$KEK" 1 allow agent-1 >"$KURA_TMP_E/out5" 2>&1; then echo "行為者本人の決定が成功した" >&2; exit 1; fi
+grep -qx self_approval "$KURA_TMP_E/out5"
+"$K" decide "$ST" "$KEK" 1 allow alice >"$KURA_TMP_E/out6"
+"$K" requests "$ST" "$KEK" >"$KURA_TMP_E/out7"
+"$K" audit "$ST" "$KEK" >"$KURA_TMP_E/out8"
+if "$K" bogus >"$KURA_TMP_E/out9" 2>&1; then echo "未知のコマンドが成功した" >&2; exit 1; fi
+if grep -q 'dummy-cli-' "$ST" "$KURA_TMP_E"/out*; then echo "秘密・依頼の引数が状態ファイルまたは出力に現れた" >&2; exit 1; fi
+[ "$(stat -c %a "$ST")" = "600" ] || { echo "状態ファイルの権限が 0600 でない" >&2; exit 1; }
+echo "K6b 実バイナリの一周も通った"
