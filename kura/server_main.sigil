@@ -1,0 +1,63 @@
+module kura.server_main
+  targets server
+  trust none
+
+use kura.server.LocalServer;
+use kura.server.parse_server_args;
+
+// Kura K7a: ローカル常駐サーバーの実行ファイル入口。
+// 使い方: kura-server <状態ファイル> <鍵ファイル> [127.0.0.1] <ポート>
+// 127.0.0.1 以外の待ち受け指定・不正な鍵ファイル・欠落または破損した状態像・排他ロック競合は、
+// ポートを開かずに理由の語だけを出して非ゼロで終了する（失敗は閉じる）。秘密・承認トークンは出力しない。
+
+fn fail_with(code: Int, reason: &String) -> Int
+  intent "拒否の理由の語だけを標準出力へ出し、非ゼロの終了コードで終わる"
+  requires none
+  ensures none
+  effects console, process
+{
+  console.log(&"rejected");
+  console.log(&reason);
+  process.exit(code);
+  return code;
+}
+
+pub fn main() -> Int
+  intent "ローカル常駐サーバー最小版を起動する（127.0.0.1 限定）"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net, process, random, task
+{
+  let args = env.args();
+  match parse_server_args(&args) {
+    Ok(cfg) => {
+      match LocalServer.open(&cfg) {
+        Ok(srv) => {
+          let port = srv.local_port();
+          console.log(&"listening");
+          console.log(&port);
+          let stop = Atomic.new(0);
+          let clock_ov = Atomic.new(-1);
+          match srv.serve(0, &stop, &clock_ov) {
+            Ok(n) => {
+              process.exit(0);
+              return 0;
+            }
+            Err(r) => {
+              return fail_with(1, &r);
+            }
+          }
+        }
+        Err(r) => {
+          return fail_with(1, &r);
+        }
+      }
+    }
+    Err(r) => {
+      if r == "usage" {
+        return fail_with(2, &r);
+      }
+      return fail_with(1, &r);
+    }
+  }
+}

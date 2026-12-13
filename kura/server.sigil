@@ -1,0 +1,1280 @@
+module kura.server
+  targets server
+  trust none
+
+use kura.approval_request.RequestStatus;
+use kura.entry.CallOutcome;
+use kura.entry.EntryError;
+use kura.entry.KuraEntry;
+use kura.entry.RequestSummary;
+use kura.gate.op_spec;
+use kura.gate.request;
+use kura.storage.read_bounded;
+
+// Kura K7a: ローカル常駐サーバー最小版（127.0.0.1 限定。ADR 0001 決定 2・決定 3・決定 5）。
+// K6a の入口の核 `KuraEntry` を 1 プロセス内に保持し、127.0.0.1 でのみ HTTP/1.1 要求を直列に受け付ける。
+// - 待ち受け先は 127.0.0.1 だけに限定する。0.0.0.0・::・::1・localhost 等の指定は理由付き（host_not_loopback）で拒否する。
+// - 秘密は書き込みのみ（POST /v1/secrets）。値を読み出す経路は作らない。承認トークンはプロセス内の KuraEntry にだけ保持し、
+//   応答・標準出力・標準エラー・状態像に含めない。
+// - 同時接続は直列処理（1 接続 1 要求、Connection: close）に絞り、実行回数上限・単回承認トークン・状態保存の競合を防ぐ。
+// - 起動時に状態ファイル用の排他ロック（.<file_name>.lock、0600・symlink 非追従）を取り、常駐中ずっと保持する（別起動との競合は busy で拒否）。
+// - 状態像は K6b と同じく既存ファイル＋32 バイト鍵ファイルから復元する。存在しない・破損した像は理由付きで拒否し、空の状態として黙って成立させない。
+// - 状態を変える操作は 0600・原子的保存に成功してから 200 OK を返す。拒否では状態を変えない（ただし実 HTTP 呼び出しを試みた後の失敗は回数と監査を保存して拒否する）。
+// - 範囲外: 外部公開・0.0.0.0 等の待ち受け、TLS 終端、承認の通知・画面（UI）、承認者の本人確認（rune-auth）、実在サービスへの本番呼び出し、Sigil 本体の安全上限の変更。
+
+pub struct ServerConfig {
+  host: String,
+  port: Int,
+  state_path: String,
+  key_path: String,
+}
+
+pub fn server_config(host: &String, port: Int, state_path: &String, key_path: &String) -> ServerConfig
+  intent "常駐サーバーの設定を作る（検証は parse_server_args と LocalServer.open で行う）"
+  requires none
+  ensures none
+  effects none
+{
+  return ServerConfig { host: host.clone(), port: port, state_path: state_path.clone(), key_path: key_path.clone() };
+}
+
+pub struct LocalServer {
+  entry: KuraEntry,
+  lock: File,
+  listener: TcpListener,
+  state_path: Path,
+}
+
+struct IncomingReq {
+  method: String,
+  path: String,
+  body: Bytes,
+}
+
+struct HttpReply {
+  status: Int,
+  body: Bytes,
+}
+
+struct ParsedReqHead {
+  method: String,
+  path: String,
+  body_offset: Int,
+  content_length: Int,
+}
+
+fn call_timeout_ms() -> Int
+  intent "代行実行 1 回あたりの待ち時間（ミリ秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 5000;
+}
+
+fn max_head_bytes() -> Int
+  intent "受信する HTTP ヘッダの上限（8 KiB）"
+  requires none
+  ensures none
+  effects none
+{
+  return 8192;
+}
+
+fn max_body_bytes() -> Int
+  intent "受信する HTTP 本文の上限（64 KiB）"
+  requires none
+  ensures none
+  effects none
+{
+  return 65536;
+}
+
+fn arg_at(args: &List<String>, i: Int) -> String
+  intent "i 番目の引数（無ければ空文字列）"
+  requires none
+  ensures none
+  effects none
+{
+  return match args.get(i) {
+    Some(v) => v.clone(),
+    None => "".clone(),
+  };
+}
+
+// 範囲: 常駐サーバーの起動引数を検査する。
+// 形式: <状態ファイル> <鍵ファイル> <ポート>（ホストは 127.0.0.1 固定）
+//   または <状態ファイル> <鍵ファイル> <待ち受けホスト> <ポート>（ホストは 127.0.0.1 のみ許可）
+pub fn parse_server_args(args: &List<String>) -> Result<ServerConfig, String>
+  intent "常駐サーバーの起動引数を検査する（127.0.0.1 以外のホストや範囲外ポートは理由付きで拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = args.len();
+  if n != 3 && n != 4 {
+    return Err("usage".clone());
+  }
+  let state_path = arg_at(&args, 0);
+  let key_path = arg_at(&args, 1);
+  if state_path.byte_len() == 0 || key_path.byte_len() == 0 {
+    return Err("usage".clone());
+  }
+  let mut host = "127.0.0.1".clone();
+  let mut port_str = arg_at(&args, 2);
+  if n == 4 {
+    host = arg_at(&args, 2);
+    port_str = arg_at(&args, 3);
+  }
+  if host != "127.0.0.1" {
+    return Err("host_not_loopback".clone());
+  }
+  let port = port_str.parse_int().map_err(|e| "bad_port".clone())?;
+  if port < 0 || port > 65535 {
+    return Err("bad_port".clone());
+  }
+  return Ok(ServerConfig { host: host, port: port, state_path: state_path, key_path: key_path });
+}
+
+fn bind_local(host: &String, port: Int) -> Result<TcpListener, String>
+  intent "127.0.0.1 限定で TCP の待ち受けを開く（127.0.0.1 以外は host_not_loopback で拒否）"
+  requires none
+  ensures none
+  effects net.server
+{
+  if host != "127.0.0.1" {
+    return Err("host_not_loopback".clone());
+  }
+  if port < 0 || port > 65535 {
+    return Err("bad_port".clone());
+  }
+  return net.listen(&"127.0.0.1", port, 16).map_err(|e| "bind_failed".clone());
+}
+
+fn reason_of(e: &EntryError) -> String
+  intent "入口のエラーを、秘密・生の引数・内部の経路を含まない固定の理由の語へ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EntryError.BadRequest => "bad_request",
+    EntryError.BadSpec => "bad_spec",
+    EntryError.UnknownOp => "unknown_op",
+    EntryError.Destination => "destination_mismatch",
+    EntryError.OverLimit => "over_limit",
+    EntryError.NoSecret => "no_secret",
+    EntryError.AuditFailed => "audit_failed",
+    EntryError.ExecFailed => "exec_failed",
+    EntryError.ConnectFailed => "connect_failed",
+    EntryError.Timeout => "timeout",
+    EntryError.BadResponse => "bad_response",
+    EntryError.NotFound => "not_found",
+    EntryError.AlreadyDecided => "already_decided",
+    EntryError.Expired => "expired",
+    EntryError.SelfApproval => "self_approval",
+    EntryError.IssueFailed => "issue_failed",
+    EntryError.QueueFailed => "queue_failed",
+    EntryError.VaultFailed => "vault_failed",
+    EntryError.Io => "io",
+    EntryError.BadImage => "bad_state_file",
+    EntryError.Truncated => "bad_state_file",
+    EntryError.TrailingData => "bad_state_file",
+    EntryError.BadVault => "bad_state_file",
+    EntryError.BadGate => "bad_state_file",
+    EntryError.BadApprovals => "bad_state_file",
+    EntryError.BadRequests => "bad_state_file",
+    EntryError.BadAudit => "bad_state_file",
+    EntryError.Inconsistent => "bad_state_file",
+  };
+}
+
+fn http_status_of(e: &EntryError) -> Int
+  intent "入口のエラーに対応する HTTP ステータスコードを返す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EntryError.BadRequest => 400,
+    EntryError.BadSpec => 400,
+    EntryError.UnknownOp => 403,
+    EntryError.Destination => 403,
+    EntryError.OverLimit => 403,
+    EntryError.NoSecret => 403,
+    EntryError.SelfApproval => 403,
+    EntryError.AlreadyDecided => 409,
+    EntryError.Expired => 403,
+    EntryError.NotFound => 404,
+    EntryError.Timeout => 504,
+    EntryError.ConnectFailed => 502,
+    EntryError.BadResponse => 502,
+    EntryError.ExecFailed => 502,
+    _ => 500,
+  };
+}
+
+fn attempted_exec(e: &EntryError) -> Bool
+  intent "実 HTTP 呼び出しを試みた後の失敗か（実行回数と監査記録を保存してから拒否を返す）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EntryError.ExecFailed => true,
+    EntryError.ConnectFailed => true,
+    EntryError.Timeout => true,
+    EntryError.BadResponse => true,
+    _ => false,
+  };
+}
+
+fn load_kek(path: &String) -> Result<Secret, String>
+  intent "鍵ファイル（ちょうど 32 バイトの生バイト列）から KEK を読む。読めない・長さが違うときは拒否"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if path.byte_len() == 0 {
+    return Err("bad_key_file".clone());
+  }
+  let b = read_bounded(&Path.new(&path)).map_err(|e| "bad_key_file".clone())?;
+  if b.byte_len() != 32 {
+    return Err("bad_key_file".clone());
+  }
+  return Ok(Secret.from_bytes(b));
+}
+
+fn lock_parent_dir(path: &Path) -> Path
+  intent "ロックファイルを置く親ディレクトリを得る（無い・空のときは '.'）"
+  requires none
+  ensures none
+  effects none
+{
+  match path.parent() {
+    Some(p) => {
+      if p.is_empty() {
+        return Path.new(&".");
+      }
+      return p;
+    }
+    None => {
+      return Path.new(&".");
+    }
+  }
+}
+
+fn state_lock_path(state_path: &String) -> Result<Path, String>
+  intent "状態ファイルと同じ親ディレクトリに置く排他ロックファイルの経路を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  if state_path.byte_len() == 0 {
+    return Err("io".clone());
+  }
+  let pb = state_path.as_bytes();
+  if pb.byte_len() == 0 || pb.get(pb.byte_len() - 1).unwrap_or(0) == 47 {
+    return Err("io".clone());
+  }
+  let path = Path.new(&state_path);
+  let fname = path.file_name().ok_or("io".clone())?;
+  if fname.byte_len() == 0 {
+    return Err("io".clone());
+  }
+  let mut name_bytes = Bytes.new();
+  name_bytes.push(46);
+  name_bytes.extend(&fname.as_bytes());
+  name_bytes.extend(&".lock".as_bytes());
+  let lock_name = name_bytes.to_string_utf8().map_err(|e| "io".clone())?;
+  return Ok(lock_parent_dir(&path).join(&lock_name));
+}
+
+fn acquire_state_lock(state_path: &String) -> Result<File, String>
+  intent "状態ファイル用の共通ロックファイル（0600・symlink 非追従）に排他ロックを取得する。他起動が保持中なら busy で拒否"
+  requires none
+  ensures none
+  effects fs
+{
+  let lock_path = state_lock_path(&state_path)?;
+  let opts = OpenOptions.new().read(true).write(true).create(true).follow_symlinks(false);
+  let f = opts.open(&lock_path).map_err(|e| "io".clone())?;
+  match f.try_lock_exclusive() {
+    Ok(acquired) => {
+      if acquired {
+        match f.set_mode(384) {
+          Ok(u) => {
+            return Ok(f);
+          }
+          Err(e) => {
+            let u1 = f.unlock();
+            let u2 = f.close();
+            return Err("io".clone());
+          }
+        }
+      } else {
+        let u = f.close();
+        return Err("busy".clone());
+      }
+    }
+    Err(e) => {
+      let u = f.close();
+      return Err("io".clone());
+    }
+  }
+}
+
+fn release_state_lock(lock: File)
+  intent "排他ロックを解放してロックファイルを閉じる"
+  requires none
+  ensures none
+  effects fs
+{
+  let u1 = lock.unlock();
+  let u2 = lock.close();
+}
+
+fn push_decimal(out: &mut Bytes, n: Int)
+  intent "整数を 10 進 ASCII 文字列として out の末尾に追加する"
+  requires none
+  ensures none
+  effects none
+{
+  if n < 0 {
+    out.push(45);
+    let mut pos = 0 - n;
+    if pos == 0 {
+      out.push(48);
+      return;
+    }
+    let mut rev = Bytes.new();
+    while pos > 0 {
+      rev.push(48 + pos % 10);
+      pos = pos / 10;
+    }
+    let mut i = rev.byte_len() - 1;
+    while i >= 0 {
+      out.push(rev.get(i).unwrap_or(48));
+      i = i - 1;
+    }
+    return;
+  }
+  if n == 0 {
+    out.push(48);
+    return;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+}
+
+fn push_line(out: &mut Bytes, s: &String)
+  intent "文字列と LF を out へ追加する"
+  requires none
+  ensures none
+  effects none
+{
+  out.extend(&s.as_bytes());
+  out.push(10);
+}
+
+fn push_num_line(out: &mut Bytes, n: Int)
+  intent "整数と LF を out へ追加する"
+  requires none
+  ensures none
+  effects none
+{
+  push_decimal(&mut out, n);
+  out.push(10);
+}
+
+fn status_word(s: &RequestStatus) -> String
+  intent "承認要求の状態の語"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    RequestStatus.Pending => "pending",
+    RequestStatus.Approved => "approved",
+    RequestStatus.Rejected => "rejected",
+  };
+}
+
+fn intact_word(b: Bool) -> String
+  intent "監査ログの完全性の語"
+  requires none
+  ensures none
+  effects none
+{
+  return match b {
+    true => "intact",
+    false => "broken",
+  };
+}
+
+fn push_summary_lines(out: &mut Bytes, r: &RequestSummary)
+  intent "承認要求の要約（7 行: 番号・行為者・操作・版・状態・決定者・期限）を追加する。秘密・引数・トークンは含まれない"
+  requires none
+  ensures none
+  effects none
+{
+  push_num_line(&mut out, r.id);
+  push_line(&mut out, &r.actor);
+  push_line(&mut out, &r.op);
+  push_num_line(&mut out, r.spec_version);
+  push_line(&mut out, &status_word(&r.status));
+  push_line(&mut out, &r.decided_by);
+  push_num_line(&mut out, r.expires_at);
+}
+
+fn reply_rejected(status: Int, reason: &String) -> HttpReply
+  intent "拒否応答を作る（秘密・トークン・生の引数を含まない固定の語だけ）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  push_line(&mut b, &"rejected");
+  push_line(&mut b, &reason);
+  return HttpReply { status: status, body: b };
+}
+
+fn reply_ok_only() -> HttpReply
+  intent "ok だけの 200 応答を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  push_line(&mut b, &"ok");
+  return HttpReply { status: 200, body: b };
+}
+
+fn status_phrase(code: Int) -> String
+  intent "HTTP ステータスコードの理由句"
+  requires none
+  ensures none
+  effects none
+{
+  if code == 200 {
+    return "OK";
+  }
+  if code == 400 {
+    return "Bad Request";
+  }
+  if code == 403 {
+    return "Forbidden";
+  }
+  if code == 404 {
+    return "Not Found";
+  }
+  if code == 405 {
+    return "Method Not Allowed";
+  }
+  if code == 408 {
+    return "Request Timeout";
+  }
+  if code == 409 {
+    return "Conflict";
+  }
+  if code == 413 {
+    return "Payload Too Large";
+  }
+  if code == 502 {
+    return "Bad Gateway";
+  }
+  if code == 504 {
+    return "Gateway Timeout";
+  }
+  return "Internal Server Error";
+}
+
+fn encode_http_reply(r: &HttpReply) -> Bytes
+  intent "HTTP/1.1 応答バイト列を組み立てる（Connection: close 固定）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "HTTP/1.1 ".as_bytes();
+  push_decimal(&mut out, r.status);
+  out.push(32);
+  out.extend(&status_phrase(r.status).as_bytes());
+  out.extend(&"\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ".as_bytes());
+  push_decimal(&mut out, r.body.byte_len());
+  out.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  out.extend(&r.body);
+  return out;
+}
+
+fn ascii_lower(c: Int) -> Int
+  intent "ASCII 英大文字を小文字にする"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 65 && c <= 90 {
+    return c + 32;
+  }
+  return c;
+}
+
+fn eq_ci(buf: &Bytes, start: Int, end: Int, lower_lit: &Bytes) -> Bool
+  intent "buf[start..end] が小文字の ASCII リテラルと大文字小文字を無視して一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  let m = lower_lit.byte_len();
+  if end - start != m {
+    return false;
+  }
+  let mut i = 0;
+  while i < m {
+    if ascii_lower(buf.get(start + i).unwrap_or(0)) != lower_lit.get(i).unwrap_or(0) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn parse_uint(b: &Bytes, start: Int, end: Int, max_val: Int) -> Option<Int>
+  intent "b[start..end] を 10 進非負整数として読む"
+  requires none
+  ensures none
+  effects none
+{
+  if start < 0 || end <= start || end > b.byte_len() {
+    return None;
+  }
+  let mut val = 0;
+  let mut i = start;
+  while i < end {
+    let c = b.get(i).unwrap_or(0);
+    if c < 48 || c > 57 {
+      return None;
+    }
+    let d = c - 48;
+    if val > (max_val - d) / 10 {
+      return None;
+    }
+    val = val * 10 + d;
+    i = i + 1;
+  }
+  return Some(val);
+}
+
+fn find_crlf2(buf: &Bytes) -> Option<Int>
+  intent "buf の中で最初の CRLF CRLF の開始位置を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = buf.byte_len();
+  let mut i = 0;
+  while i + 3 < n {
+    if buf.get(i).unwrap_or(0) == 13 && buf.get(i + 1).unwrap_or(0) == 10 && buf.get(i + 2).unwrap_or(0) == 13 && buf.get(i + 3).unwrap_or(0) == 10 {
+      return Some(i);
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn parse_req_head(buf: &Bytes, head_end: Int) -> Result<ParsedReqHead, HttpReply>
+  intent "HTTP/1.1 要求の開始行とヘッダを厳密に検査する（不正・非対応は閉じる）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut line_end = -1;
+  let mut i = 0;
+  while i + 1 < head_end && line_end < 0 {
+    if buf.get(i).unwrap_or(0) == 13 && buf.get(i + 1).unwrap_or(0) == 10 {
+      line_end = i;
+    }
+    i = i + 1;
+  }
+  if line_end < 0 {
+    line_end = head_end;
+  }
+  let mut sp1 = -1;
+  let mut sp2 = -1;
+  let mut j = 0;
+  while j < line_end {
+    if buf.get(j).unwrap_or(0) == 32 {
+      if sp1 < 0 {
+        sp1 = j;
+      } else if sp2 < 0 {
+        sp2 = j;
+      } else {
+        return Err(reply_rejected(400, &"bad_request"));
+      }
+    }
+    j = j + 1;
+  }
+  if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= line_end {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  let ver = buf.slice(sp2 + 1, line_end).map_err(|e| reply_rejected(400, &"bad_request"))?;
+  if ver != "HTTP/1.1".as_bytes() && ver != "HTTP/1.0".as_bytes() {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  let method = buf.slice(0, sp1).map_err(|e| reply_rejected(400, &"bad_request"))?.to_string_utf8().map_err(|e| reply_rejected(400, &"bad_request"))?;
+  let path = buf.slice(sp1 + 1, sp2).map_err(|e| reply_rejected(400, &"bad_request"))?.to_string_utf8().map_err(|e| reply_rejected(400, &"bad_request"))?;
+  if method.byte_len() == 0 || method.byte_len() > 16 || path.byte_len() == 0 || path.byte_len() > 256 {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  let cl_name = "content-length".as_bytes();
+  let te_name = "transfer-encoding".as_bytes();
+  let mut has_length = false;
+  let mut content_length = 0;
+  let mut pos = line_end + 2;
+  while pos < head_end {
+    let mut eol = head_end;
+    let mut k = pos;
+    while k + 1 < head_end && eol == head_end {
+      if buf.get(k).unwrap_or(0) == 13 && buf.get(k + 1).unwrap_or(0) == 10 {
+        eol = k;
+      }
+      k = k + 1;
+    }
+    let mut colon = -1;
+    let mut c = pos;
+    while c < eol && colon < 0 {
+      if buf.get(c).unwrap_or(0) == 58 {
+        colon = c;
+      }
+      c = c + 1;
+    }
+    if colon <= pos {
+      return Err(reply_rejected(400, &"bad_request"));
+    }
+    if eq_ci(&buf, pos, colon, &te_name) {
+      return Err(reply_rejected(400, &"bad_request"));
+    }
+    if eq_ci(&buf, pos, colon, &cl_name) {
+      let mut vs = colon + 1;
+      while vs < eol && (buf.get(vs).unwrap_or(0) == 32 || buf.get(vs).unwrap_or(0) == 9) {
+        vs = vs + 1;
+      }
+      let mut ve = eol;
+      while ve > vs && (buf.get(ve - 1).unwrap_or(0) == 32 || buf.get(ve - 1).unwrap_or(0) == 9) {
+        ve = ve - 1;
+      }
+      let len = parse_uint(&buf, vs, ve, 2147483647).ok_or(reply_rejected(400, &"bad_request"))?;
+      if len > max_body_bytes() {
+        return Err(reply_rejected(413, &"too_large"));
+      }
+      if has_length && content_length != len {
+        return Err(reply_rejected(400, &"bad_request"));
+      }
+      has_length = true;
+      content_length = len;
+    }
+    pos = eol + 2;
+  }
+  return Ok(ParsedReqHead { method: method, path: path, body_offset: head_end + 4, content_length: content_length });
+}
+
+fn read_http_request(stream: &TcpStream) -> Result<IncomingReq, HttpReply>
+  intent "接続から HTTP/1.1 要求を上限付きで 1 件読む"
+  requires none
+  ensures none
+  effects net.server, task.suspend
+{
+  let max_wire = max_head_bytes() + max_body_bytes();
+  let mut buf = Bytes.new();
+  let mut parsed = false;
+  let mut head = ParsedReqHead { method: "".clone(), path: "".clone(), body_offset: 0, content_length: 0 };
+  while true {
+    let mut want = 4096;
+    let rem = max_wire - buf.byte_len() + 1;
+    if rem < want {
+      want = rem;
+    }
+    if want < 1 {
+      return Err(reply_rejected(413, &"too_large"));
+    }
+    let chunk = stream.read(want).map_err(|e| reply_rejected(400, &"bad_request"))?;
+    if chunk.byte_len() == 0 {
+      if !parsed {
+        return Err(reply_rejected(400, &"bad_request"));
+      }
+      let have = buf.byte_len() - head.body_offset;
+      if have < head.content_length {
+        return Err(reply_rejected(400, &"bad_request"));
+      }
+      let body = buf.slice(head.body_offset, head.body_offset + head.content_length).map_err(|e| reply_rejected(400, &"bad_request"))?;
+      return Ok(IncomingReq { method: head.method, path: head.path, body: body });
+    }
+    buf.extend(&chunk);
+    if !parsed {
+      match find_crlf2(&buf) {
+        Some(h_end) => {
+          if h_end + 4 > max_head_bytes() {
+            return Err(reply_rejected(413, &"too_large"));
+          }
+          head = parse_req_head(&buf, h_end)?;
+          parsed = true;
+        }
+        None => {
+          if buf.byte_len() > max_head_bytes() {
+            return Err(reply_rejected(413, &"too_large"));
+          }
+        }
+      }
+    }
+    if parsed {
+      let have = buf.byte_len() - head.body_offset;
+      if have >= head.content_length {
+        let body = buf.slice(head.body_offset, head.body_offset + head.content_length).map_err(|e| reply_rejected(400, &"bad_request"))?;
+        return Ok(IncomingReq { method: head.method, path: head.path, body: body });
+      }
+    }
+  }
+  return Err(reply_rejected(400, &"bad_request"));
+}
+
+fn split_lines_strict(body: &Bytes) -> Result<List<String>, HttpReply>
+  intent "要求本文を LF 区切りの UTF-8 行一覧に分ける（末尾の単独 LF は 1 つだけ除く。CR・NUL は拒否）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = body.byte_len();
+  if n == 0 {
+    return Ok(List.new());
+  }
+  if body.get(n - 1).unwrap_or(0) == 10 {
+    n = n - 1;
+  }
+  let mut lines = List.new();
+  let mut start = 0;
+  let mut i = 0;
+  while i <= n {
+    let at_end = i == n;
+    let mut is_lf = false;
+    if !at_end {
+      let c = body.get(i).unwrap_or(0);
+      if c == 0 || c == 13 {
+        return Err(reply_rejected(400, &"bad_request"));
+      }
+      if c == 10 {
+        is_lf = true;
+      }
+    }
+    if at_end || is_lf {
+      let part = body.slice(start, i).map_err(|e| reply_rejected(400, &"bad_request"))?;
+      let line = part.to_string_utf8().map_err(|e| reply_rejected(400, &"bad_request"))?;
+      lines.push(line);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return Ok(lines);
+}
+
+fn split_call_body(body: &Bytes) -> Result<List<String>, HttpReply>
+  intent "POST /v1/call の本文から先頭 5 行（行為者・操作・宛先・メソッド・パス）を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = body.byte_len();
+  let mut fields = List.new();
+  let mut start = 0;
+  let mut i = 0;
+  while fields.len() < 5 && i <= n {
+    let at_end = i == n;
+    let mut is_lf = false;
+    if !at_end {
+      let c = body.get(i).unwrap_or(0);
+      if c == 0 || c == 13 {
+        return Err(reply_rejected(400, &"bad_request"));
+      }
+      if c == 10 {
+        is_lf = true;
+      }
+    }
+    if at_end || is_lf {
+      let part = body.slice(start, i).map_err(|e| reply_rejected(400, &"bad_request"))?;
+      let line = part.to_string_utf8().map_err(|e| reply_rejected(400, &"bad_request"))?;
+      fields.push(line);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if fields.len() != 5 {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  return Ok(fields);
+}
+
+fn call_args_offset(body: &Bytes) -> Int
+  intent "POST /v1/call の本文で 5 個目の LF の直後（依頼の引数の開始位置。無ければ本文末尾）を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = body.byte_len();
+  let mut lfs = 0;
+  let mut i = 0;
+  while i < n {
+    if body.get(i).unwrap_or(0) == 10 {
+      lfs = lfs + 1;
+      if lfs == 5 {
+        return i + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
+fn parse_request_id_path(path: &String) -> Option<Int>
+  intent "/v1/requests/<id> から正の要求番号を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  let b = path.as_bytes();
+  let prefix = "/v1/requests/".as_bytes();
+  let pn = prefix.byte_len();
+  let n = b.byte_len();
+  if n <= pn {
+    return None;
+  }
+  match b.slice(0, pn) {
+    Ok(head) => {
+      if head != prefix {
+        return None;
+      }
+    }
+    Err(e) => {
+      return None;
+    }
+  }
+  let id = parse_uint(&b, pn, n, 2147483647)?;
+  if id < 1 {
+    return None;
+  }
+  return Some(id);
+}
+
+fn parse_decide_id_path(path: &String) -> Option<Int>
+  intent "/v1/requests/<id>/decide から正の要求番号を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  let b = path.as_bytes();
+  let prefix = "/v1/requests/".as_bytes();
+  let suffix = "/decide".as_bytes();
+  let pn = prefix.byte_len();
+  let sn = suffix.byte_len();
+  let n = b.byte_len();
+  if n <= pn + sn {
+    return None;
+  }
+  match b.slice(0, pn) {
+    Ok(head) => {
+      if head != prefix {
+        return None;
+      }
+    }
+    Err(e) => {
+      return None;
+    }
+  }
+  match b.slice(n - sn, n) {
+    Ok(tail) => {
+      if tail != suffix {
+        return None;
+      }
+    }
+    Err(e) => {
+      return None;
+    }
+  }
+  let id = parse_uint(&b, pn, n - sn, 2147483647)?;
+  if id < 1 {
+    return None;
+  }
+  return Some(id);
+}
+
+fn save_state(entry: &KuraEntry, state_path: &Path) -> Result<Bool, HttpReply>
+  intent "入口の全状態を 0600・原子的に保存する（失敗時は 500 io）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  entry.save_file(&state_path).map_err(|e| reply_rejected(500, &reason_of(&e)))?;
+  return Ok(true);
+}
+
+fn handle_put_secret(entry: &mut KuraEntry, state_path: &Path, body: &Bytes) -> Result<HttpReply, HttpReply>
+  intent "POST /v1/secrets: 秘密を書き込む（読み出し経路は無い）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let lines = split_lines_strict(&body)?;
+  if lines.len() != 2 {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  let name = arg_at(&lines, 0);
+  let val = arg_at(&lines, 1);
+  if name.byte_len() == 0 || val.byte_len() == 0 {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  entry.put_secret(&name, Secret.from_bytes(val.as_bytes())).map_err(|e| reply_rejected(http_status_of(&e), &reason_of(&e)))?;
+  save_state(&entry, &state_path)?;
+  return Ok(reply_ok_only());
+}
+
+fn handle_register_op(entry: &mut KuraEntry, state_path: &Path, body: &Bytes) -> Result<HttpReply, HttpReply>
+  intent "POST /v1/ops: 操作仕様を 8 行の本文から登録する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let lines = split_lines_strict(&body)?;
+  if lines.len() != 8 {
+    return Err(reply_rejected(400, &"bad_spec"));
+  }
+  let version = arg_at(&lines, 1).parse_int().map_err(|e| reply_rejected(400, &"bad_spec"))?;
+  let max_calls = arg_at(&lines, 6).parse_int().map_err(|e| reply_rejected(400, &"bad_spec"))?;
+  let flag = arg_at(&lines, 7);
+  let mut needs = false;
+  if flag == "yes" {
+    needs = true;
+  } else if flag != "no" {
+    return Err(reply_rejected(400, &"bad_spec"));
+  }
+  let spec = op_spec(&arg_at(&lines, 0), version, &arg_at(&lines, 2), &arg_at(&lines, 3), &arg_at(&lines, 4), &arg_at(&lines, 5), max_calls, needs);
+  entry.register_op(spec).map_err(|e| reply_rejected(http_status_of(&e), &reason_of(&e)))?;
+  save_state(&entry, &state_path)?;
+  return Ok(reply_ok_only());
+}
+
+fn handle_call(entry: &mut KuraEntry, state_path: &Path, body: &Bytes, now: Int) -> Result<HttpReply, HttpReply>
+  intent "POST /v1/call: 操作を依頼する（承認不要・承認済みなら代行実行、未承認なら承認要求を登録）"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let fields = split_call_body(&body)?;
+  let off = call_args_offset(&body);
+  let args = match body.slice(off, body.byte_len()) {
+    Ok(b) => b,
+    Err(e) => Bytes.new(),
+  };
+  let req = request(&arg_at(&fields, 0), &arg_at(&fields, 1), &arg_at(&fields, 2), &arg_at(&fields, 3), &arg_at(&fields, 4), &args);
+  match entry.call(&req, now, call_timeout_ms()) {
+    Ok(outcome) => {
+      save_state(&entry, &state_path)?;
+      let mut out = Bytes.new();
+      match outcome {
+        CallOutcome.Done(reply) => {
+          push_line(&mut out, &"ok");
+          push_line(&mut out, &"done");
+          push_num_line(&mut out, reply.code);
+          out.extend(&reply.payload);
+        }
+        CallOutcome.Pending(id) => {
+          push_line(&mut out, &"ok");
+          push_line(&mut out, &"pending");
+          push_num_line(&mut out, id);
+        }
+      }
+      return Ok(HttpReply { status: 200, body: out });
+    }
+    Err(e) => {
+      if attempted_exec(&e) {
+        save_state(&entry, &state_path)?;
+      }
+      return Err(reply_rejected(http_status_of(&e), &reason_of(&e)));
+    }
+  }
+}
+
+fn handle_requests(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HttpReply>
+  intent "GET /v1/requests: 承認要求の一覧を要約だけで返す"
+  requires none
+  ensures none
+  effects none
+{
+  if body.byte_len() != 0 {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  let all = entry.requests();
+  let mut out = Bytes.new();
+  push_line(&mut out, &"ok");
+  push_num_line(&mut out, all.len());
+  let mut i = 0;
+  while i < all.len() {
+    match all.get(i) {
+      Some(r) => {
+        push_summary_lines(&mut out, &r);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(HttpReply { status: 200, body: out });
+}
+
+fn handle_request_status(entry: &KuraEntry, id: Int, body: &Bytes) -> Result<HttpReply, HttpReply>
+  intent "GET /v1/requests/<id>: 承認要求 1 件の要約を返す"
+  requires none
+  ensures none
+  effects none
+{
+  if body.byte_len() != 0 {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  match entry.request_status(id) {
+    Some(r) => {
+      let mut out = Bytes.new();
+      push_line(&mut out, &"ok");
+      push_summary_lines(&mut out, &r);
+      return Ok(HttpReply { status: 200, body: out });
+    }
+    None => {
+      return Err(reply_rejected(404, &"not_found"));
+    }
+  }
+}
+
+fn handle_decide(entry: &mut KuraEntry, state_path: &Path, id: Int, body: &Bytes, now: Int) -> Result<HttpReply, HttpReply>
+  intent "POST /v1/requests/<id>/decide: 承認者が許可・却下する（トークンはプロセス内保持で返さない）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let lines = split_lines_strict(&body)?;
+  if lines.len() != 2 {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  let verdict = arg_at(&lines, 0);
+  let approver = arg_at(&lines, 1);
+  let mut approve = false;
+  if verdict == "allow" {
+    approve = true;
+  } else if verdict != "reject" {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  let summary = entry.decide(id, &approver, approve, now).map_err(|e| reply_rejected(http_status_of(&e), &reason_of(&e)))?;
+  save_state(&entry, &state_path)?;
+  let mut out = Bytes.new();
+  push_line(&mut out, &"ok");
+  push_summary_lines(&mut out, &summary);
+  return Ok(HttpReply { status: 200, body: out });
+}
+
+fn handle_audit(entry: &KuraEntry, body: &Bytes) -> Result<HttpReply, HttpReply>
+  intent "GET /v1/audit: 監査ログの完全性と件数だけを返す"
+  requires none
+  ensures none
+  effects none
+{
+  if body.byte_len() != 0 {
+    return Err(reply_rejected(400, &"bad_request"));
+  }
+  let s = entry.audit_summary();
+  let mut out = Bytes.new();
+  push_line(&mut out, &"ok");
+  push_num_line(&mut out, s.gate_len);
+  push_line(&mut out, &intact_word(s.gate_intact));
+  push_num_line(&mut out, s.approval_len);
+  push_line(&mut out, &intact_word(s.approval_intact));
+  let mut code = 200;
+  if !s.gate_intact || !s.approval_intact {
+    code = 500;
+  }
+  return Ok(HttpReply { status: code, body: out });
+}
+
+fn dispatch_request(entry: &mut KuraEntry, state_path: &Path, req: &IncomingReq, now: Int) -> Result<HttpReply, HttpReply>
+  intent "HTTP 要求を固定の 7 経路へ振り分ける（秘密を読み出す経路は存在しない）"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  if req.path == "/v1/secrets" {
+    if req.method == "POST" {
+      return handle_put_secret(&mut entry, &state_path, &req.body);
+    }
+    return Err(reply_rejected(405, &"method_not_allowed"));
+  }
+  if req.path == "/v1/ops" {
+    if req.method == "POST" {
+      return handle_register_op(&mut entry, &state_path, &req.body);
+    }
+    return Err(reply_rejected(405, &"method_not_allowed"));
+  }
+  if req.path == "/v1/call" {
+    if req.method == "POST" {
+      return handle_call(&mut entry, &state_path, &req.body, now);
+    }
+    return Err(reply_rejected(405, &"method_not_allowed"));
+  }
+  if req.path == "/v1/requests" {
+    if req.method == "GET" {
+      return handle_requests(&entry, &req.body);
+    }
+    return Err(reply_rejected(405, &"method_not_allowed"));
+  }
+  if req.path == "/v1/audit" {
+    if req.method == "GET" {
+      return handle_audit(&entry, &req.body);
+    }
+    return Err(reply_rejected(405, &"method_not_allowed"));
+  }
+  match parse_decide_id_path(&req.path) {
+    Some(id) => {
+      if req.method == "POST" {
+        return handle_decide(&mut entry, &state_path, id, &req.body, now);
+      }
+      return Err(reply_rejected(405, &"method_not_allowed"));
+    }
+    None => {}
+  }
+  match parse_request_id_path(&req.path) {
+    Some(id) => {
+      if req.method == "GET" {
+        return handle_request_status(&entry, id, &req.body);
+      }
+      return Err(reply_rejected(405, &"method_not_allowed"));
+    }
+    None => {}
+  }
+  return Err(reply_rejected(404, &"not_found"));
+}
+
+fn current_time(clock_override: &Atomic<Int>) -> Int
+  intent "現在時刻（秒）。clock_override が 0 以上ならその値、負なら実時刻を使う"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let ov = clock_override.load();
+  if ov >= 0 {
+    return ov;
+  }
+  return clock.unix_seconds().unwrap_or(0);
+}
+
+fn handle_connection(entry: &mut KuraEntry, spath: &Path, stream: &TcpStream, clock_override: &Atomic<Int>) -> HttpReply
+  intent "1 接続の HTTP 要求を読み取って処理し、応答を返す"
+  requires none
+  ensures none
+  effects clock, fs, net, random, task
+{
+  match read_http_request(&stream) {
+    Ok(req) => {
+      let now = current_time(&clock_override);
+      return match dispatch_request(&mut entry, &spath, &req, now) {
+        Ok(r) => r,
+        Err(r) => r,
+      };
+    }
+    Err(err_reply) => {
+      return err_reply;
+    }
+  }
+}
+
+impl LocalServer {
+  // 範囲: 127.0.0.1 限定・状態ファイル復元・排他ロック取得・待ち受け開始をまとめて行う。失敗時はロックを解放して閉じる。
+  pub fn open(cfg: &ServerConfig) -> Result<LocalServer, String>
+    intent "127.0.0.1 限定の常駐サーバーを準備する（不正ホスト・鍵欠損・破損像・ロック競合は拒否）"
+    requires none
+    ensures none
+    effects fs, net.server
+  {
+    if cfg.host != "127.0.0.1" {
+      return Err("host_not_loopback".clone());
+    }
+    if cfg.port < 0 || cfg.port > 65535 {
+      return Err("bad_port".clone());
+    }
+    let kek = load_kek(&cfg.key_path)?;
+    let lock = acquire_state_lock(&cfg.state_path)?;
+    let spath = Path.new(&cfg.state_path);
+    match KuraEntry.load_file(kek, &spath) {
+      Ok(entry) => {
+        match bind_local(&cfg.host, cfg.port) {
+          Ok(listener) => {
+            return Ok(LocalServer { entry: entry, lock: lock, listener: listener, state_path: spath });
+          }
+          Err(r) => {
+            release_state_lock(lock);
+            return Err(r);
+          }
+        }
+      }
+      Err(e) => {
+        release_state_lock(lock);
+        return Err(reason_of(&e));
+      }
+    }
+  }
+
+  // 範囲: 待ち受け中のローカルポート番号を返す（port = 0 指定時に割り当てられたポートを知るため）。
+  pub fn local_port(self: &LocalServer) -> Int
+    intent "待ち受け中のローカルポート番号を返す"
+    requires none
+    ensures none
+    effects net.server
+  {
+    return self.listener.local_port();
+  }
+
+  // 範囲: 127.0.0.1 の待ち受け上で HTTP/1.1 要求を直列に処理する。終了時は排他ロックを解放する。
+  pub fn serve(self: LocalServer, max_requests: Int, stop: &Atomic<Int>, clock_override: &Atomic<Int>) -> Result<Int, String>
+    intent "ローカル常駐サーバーの要求処理ループを回す（1 接続 1 要求の直列処理）"
+    requires none
+    ensures none
+    effects clock, fs, net, random, task
+  {
+    let mut entry = self.entry;
+    let lock = self.lock;
+    let listener = self.listener;
+    let spath = self.state_path;
+    let mut served = 0;
+    while stop.load() == 0 && (max_requests <= 0 || served < max_requests) {
+      match listener.accept() {
+        Ok(stream) => {
+          if stop.load() != 0 {
+            let _ = stream.shutdown();
+            release_state_lock(lock);
+            return Ok(served);
+          }
+          let reply = handle_connection(&mut entry, &spath, &stream, &clock_override);
+          let wire = encode_http_reply(&reply);
+          let _ = stream.write_all(&wire);
+          let _ = stream.shutdown();
+          served = served + 1;
+        }
+        Err(e) => {
+          release_state_lock(lock);
+          return Err("accept_failed".clone());
+        }
+      }
+    }
+    release_state_lock(lock);
+    return Ok(served);
+  }
+}
