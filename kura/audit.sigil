@@ -10,7 +10,7 @@ use kura.storage.write_atomic_0600;
 // - 記録に入れるのは「誰が・何を・どの仕様の版で・どの承認で」と引数の SHA-256 だけ。秘密の値も引数の値そのものも入れない。
 // - 失敗は閉じる。記録できない（名前が不正）・像が不正・連鎖が壊れている、のいずれも拒否する。
 // - 末尾の切り詰めは、連鎖だけでは検出できない（後ろの記録が消えても残りの連鎖は整合する）。
-//   呼び出し側が持つ先頭のハッシュ（`head`）と照合する `matches_head` で検出する。署名つきの確認点は K2 の範囲外（未決）。
+//   呼び出し側が持つ先頭のハッシュ（`head`）と照合する `matches_head` で検出する。署名つき確認点は ADR 0003 を参照。
 
 pub enum AuditError {
   BadField,
@@ -417,4 +417,97 @@ impl AuditLog {
     let img = read_bounded(&path).map_err(|e| AuditError.Io)?;
     return AuditLog.from_bytes(&img);
   }
+}
+
+// ADR 0003。種別と公開鍵は状態像の外で検証者が指定する。
+pub enum AuditSide {
+  Gate,
+  Approval,
+}
+
+pub enum CheckpointError {
+  Missing,
+  Invalid,
+  Signing,
+  Signature,
+  WrongSide,
+  Truncated,
+  BrokenChain,
+  DifferentHistory,
+}
+
+fn side_tag(side: AuditSide) -> Int
+  intent "監査ログの種別を固定の番号にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match side {
+    AuditSide.Gate => 1,
+    AuditSide.Approval => 2,
+  };
+}
+
+pub fn sign_checkpoint(log: &AuditLog, side: AuditSide, key: &EcdsaP256PrivateKey) -> Result<Bytes, CheckpointError>
+  intent "空でない健全な監査ログの現在位置を専用鍵で署名する"
+  requires none
+  ensures none
+  effects none
+{
+  if log.len() == 0 || log.len() > 4294967295 {
+    return Err(CheckpointError.Invalid);
+  }
+  if !log.is_intact() {
+    return Err(CheckpointError.BrokenChain);
+  }
+  let mut point = "KuraCP01".as_bytes();
+  point.push(side_tag(side));
+  point.push_u32_be(log.len());
+  point.extend(&log.head());
+  let sig = ecdsa_p256_sign(&key, &point).map_err(|e| CheckpointError.Signing)?;
+  point.extend(&sig.to_der());
+  return Ok(point);
+}
+
+pub fn verify_checkpoint(img: &Bytes, side: AuditSide, point: &Bytes, public: &EcdsaP256PublicKey) -> Result<Int, CheckpointError>
+  intent "署名と対象を照合し、追記分まで連鎖を検査して署名で保証された件数だけを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = point.byte_len();
+  if n == 0 {
+    return Err(CheckpointError.Missing);
+  }
+  // 本文 45 バイト、P-256 DER 署名は最大 72 バイト。
+  if n <= 45 || n > 117 {
+    return Err(CheckpointError.Invalid);
+  }
+  let body = point.slice(0, 45).map_err(|e| CheckpointError.Invalid)?;
+  let der = point.slice(45, n).map_err(|e| CheckpointError.Invalid)?;
+  let sig = EcdsaP256Signature.from_der(&der).map_err(|e| CheckpointError.Signature)?;
+  if !ecdsa_p256_verify(&public, &body, &sig) {
+    return Err(CheckpointError.Signature);
+  }
+  let magic = body.slice(0, 8).map_err(|e| CheckpointError.Invalid)?;
+  let count = body.read_u32_be(9).ok_or(CheckpointError.Invalid)?;
+  if magic != "KuraCP01".as_bytes() || count == 0 {
+    return Err(CheckpointError.Invalid);
+  }
+  if body.get(8).unwrap_or(0) != side_tag(side) {
+    return Err(CheckpointError.WrongSide);
+  }
+  let log = AuditLog.from_bytes(&img).map_err(|e| CheckpointError.BrokenChain)?;
+  if log.len() < count {
+    return Err(CheckpointError.Truncated);
+  }
+  let expected = body.slice(13, 45).map_err(|e| CheckpointError.Invalid)?;
+  let matches = match log.entries.get(count - 1) {
+    Some(entry) => entry.hash == expected,
+    None => false,
+  };
+  if !matches {
+    return Err(CheckpointError.DifferentHistory);
+  }
+  return Ok(count);
 }

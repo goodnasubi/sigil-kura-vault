@@ -1,0 +1,107 @@
+module tests.checkpoint_k10a
+  targets server
+  trust none
+
+use kura.audit.AuditLog;
+use kura.audit.AuditSide;
+use kura.audit.CheckpointError;
+use kura.audit.sign_checkpoint;
+use kura.audit.verify_checkpoint;
+
+fn rejected(r: Result<Int, CheckpointError>, reason: Int) -> Bool
+  intent "拒否された理由まで一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(n) => false,
+    Err(e) => match e {
+      CheckpointError.Missing => reason == 1,
+      CheckpointError.Signature => reason == 2,
+      CheckpointError.WrongSide => reason == 3,
+      CheckpointError.Truncated => reason == 4,
+      CheckpointError.BrokenChain => reason == 5,
+      CheckpointError.DifferentHistory => reason == 6,
+      CheckpointError.Invalid => reason == 7,
+      _ => false,
+    },
+  };
+}
+
+fn run() -> Result<Int, Int>
+  intent "一時鍵で正常な追記と改変・切り詰め・すり替えの拒否を確かめる"
+  requires none
+  ensures none
+  effects random
+{
+  let key = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(random.bytes(32).ok_or(1)?)).map_err(|e| 2)?;
+  let public = ecdsa_p256_public_key(&key);
+  let mut log = AuditLog.new();
+  let args = "dummy-request".as_bytes();
+  log.append(&"agent", &"read", 1, &"none", &args).map_err(|e| 3)?;
+  let short = log.to_bytes();
+  log.append(&"agent", &"write", 1, &"none", &args).map_err(|e| 4)?;
+  let point = sign_checkpoint(&log, AuditSide.Gate, &key).map_err(|e| 5)?;
+  let img = log.to_bytes();
+  if verify_checkpoint(&img, AuditSide.Gate, &point, &public).map_err(|e| 6)? != 2 {
+    return Err(7);
+  }
+  log.append(&"agent", &"read", 1, &"none", &args).map_err(|e| 8)?;
+  let mut longer = log.to_bytes();
+  if verify_checkpoint(&longer, AuditSide.Gate, &point, &public).map_err(|e| 9)? != 2 {
+    return Err(10);
+  }
+  let last = longer.byte_len() - 1;
+  let v = longer.get(last).ok_or(11)?;
+  longer.set(last, (v + 1) % 256);
+  if !rejected(verify_checkpoint(&longer, AuditSide.Gate, &point, &public), 5) {
+    return Err(12);
+  }
+  if !rejected(verify_checkpoint(&short, AuditSide.Gate, &point, &public), 4) {
+    return Err(13);
+  }
+  if !rejected(verify_checkpoint(&img, AuditSide.Approval, &point, &public), 3) {
+    return Err(14);
+  }
+  let mut other = AuditLog.from_bytes(&short).map_err(|e| 15)?;
+  other.append(&"agent", &"read", 1, &"none", &args).map_err(|e| 16)?;
+  if !rejected(verify_checkpoint(&other.to_bytes(), AuditSide.Gate, &point, &public), 6) {
+    return Err(17);
+  }
+  let mut changed = point.clone();
+  let end = changed.byte_len() - 1;
+  let b = changed.get(end).ok_or(18)?;
+  changed.set(end, (b + 1) % 256);
+  if !rejected(verify_checkpoint(&img, AuditSide.Gate, &changed, &public), 2) {
+    return Err(19);
+  }
+  if !rejected(verify_checkpoint(&img, AuditSide.Gate, &Bytes.new(), &public), 1) {
+    return Err(20);
+  }
+  if !rejected(verify_checkpoint(&img, AuditSide.Gate, &"bad".as_bytes(), &public), 7) {
+    return Err(21);
+  }
+  let mut relabeled = point.clone();
+  relabeled.set(8, 2);
+  if !rejected(verify_checkpoint(&img, AuditSide.Approval, &relabeled, &public), 2) {
+    return Err(22);
+  }
+  let other_key = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(random.bytes(32).ok_or(23)?)).map_err(|e| 24)?;
+  if !rejected(verify_checkpoint(&img, AuditSide.Gate, &point, &ecdsa_p256_public_key(&other_key)), 2) {
+    return Err(25);
+  }
+  return Ok(0);
+}
+
+pub fn main() -> Int
+  intent "確認点試験の終了番号のみを返す"
+  requires none
+  ensures none
+  effects random
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}

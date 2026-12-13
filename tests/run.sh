@@ -36,6 +36,7 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/vault_k1.sigil
 "$SIGIL" check --root . kura/audit.sigil
 "$SIGIL" check --root . tests/audit_k2.sigil
+"$SIGIL" check --root . tests/checkpoint_k10a.sigil
 "$SIGIL" check --root . kura/gate.sigil
 "$SIGIL" check --root . tests/gate_k3a.sigil
 "$SIGIL" check --root . tests/censor_k3b.sigil
@@ -94,6 +95,7 @@ echo "ok: 監査ログの公開メソッド = $amethods"
 
 echo "== 5. K2 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
 "$SIGIL" --root . tests/audit_k2.sigil
+"$SIGIL" --allow random --root . tests/checkpoint_k10a.sigil
 echo "K2 も全て通った"
 
 echo "== 6. K3a・K3b-2 操作ゲート: 公開 API の面（ADR 0001 決定 2・決定 3）"
