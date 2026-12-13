@@ -1458,8 +1458,52 @@ fn restore_reason(e: &EntryError) -> String
   };
 }
 
+fn export_image(entry: &KuraEntry, pending: Bool) -> Result<Bytes, CliResult>
+  intent "監査記録または要求要約のうち未決定の 6 欄だけを版付きで返す（ADR 0007・0008）"
+  requires none
+  ensures none
+  effects none
+{
+  if !pending {
+    return entry.audit_export().map_err(|e| rejected(&reason_of(&e)));
+  }
+  let all = entry.requests();
+  let mut rows = Bytes.new();
+  let mut count = 0;
+  let mut i = 0;
+  while i < all.len() {
+    match all.get(i) {
+      Some(r) => {
+        match r.status {
+          RequestStatus.Pending => {
+            rows.push_u32_be(r.id);
+            rows.push_u32_be(r.actor.byte_len());
+            rows.extend(&r.actor.as_bytes());
+            rows.push_u32_be(r.op.byte_len());
+            rows.extend(&r.op.as_bytes());
+            rows.push_u32_be(r.spec_version);
+            rows.extend(&"pending".as_bytes());
+            rows.push_u64_be(r.expires_at);
+            count = count + 1;
+          }
+          _ => {}
+        }
+      }
+      None => {
+        return Err(rejected(&"bad_state_file"));
+      }
+    }
+    i = i + 1;
+  }
+  let mut img = Bytes.new();
+  img.extend(&"KPEN1".as_bytes());
+  img.push_u32_be(count);
+  img.extend(&rows);
+  return Ok(img);
+}
+
 fn export_locked(img: &Bytes, out_path: &String) -> Result<CliResult, CliResult>
-  intent "出力先ロック保持下で検証済みの監査記録を 0600 で原子的に書き出す（既存ファイルは上書きしない。状態像は変えず、監査記録も追記しない）"
+  intent "出力先ロック保持下で書き出し用の像を 0600 で原子的に書き出す（既存ファイルは上書きしない。状態像は変えず、監査記録も追記しない）"
   requires none
   ensures none
   effects fs, random
@@ -1469,14 +1513,14 @@ fn export_locked(img: &Bytes, out_path: &String) -> Result<CliResult, CliResult>
   return Ok(word_result(0, &"ok"));
 }
 
-fn cmd_export_locked(state_path: &String, kek: Secret, out_path: &String) -> Result<CliResult, CliResult>
-  intent "状態ロック下で両連鎖を検証し、異なる状態から同じ出力先への並行書き出しも排除する"
+fn cmd_export_locked(state_path: &String, kek: Secret, out_path: &String, pending: Bool) -> Result<CliResult, CliResult>
+  intent "状態ロック下で像を作り、異なる状態から同じ出力先への並行書き出しも排除する"
   requires none
   ensures none
   effects fs, random
 {
   let entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
-  let img = entry.audit_export().map_err(|e| rejected(&reason_of(&e)))?;
+  let img = export_image(&entry, pending)?;
   let lock = acquire_state_lock(&out_path)?;
   let res = export_locked(&img, &out_path);
   release_state_lock(lock);
@@ -1496,8 +1540,8 @@ fn cmd_backup_locked(state_path: &String, kek: Secret, out_path: &String) -> Res
   return Ok(word_result(0, &"ok"));
 }
 
-fn cmd_snapshot(args: &List<String>, audit_only: Bool) -> Result<CliResult, CliResult>
-  intent "backup と audit-export の引数検査と状態ロックを共通化する"
+fn cmd_snapshot(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "backup・audit-export・pending-export の引数検査と状態ロックを共通化する"
   requires none
   ensures none
   effects fs, random
@@ -1516,8 +1560,9 @@ fn cmd_snapshot(args: &List<String>, audit_only: Bool) -> Result<CliResult, CliR
   }
   let kek = load_kek(&kek_path)?;
   let lock = acquire_state_lock(&state_path)?;
-  if audit_only {
-    let export_res = cmd_export_locked(&state_path, kek, &out_path);
+  let cmd = arg_at(&args, 0);
+  if cmd != "backup" {
+    let export_res = cmd_export_locked(&state_path, kek, &out_path, cmd == "pending-export");
     release_state_lock(lock);
     return export_res;
   }
@@ -1670,10 +1715,13 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
     return cmd_rotate_signing_key(&args);
   }
   if cmd == "backup" {
-    return cmd_snapshot(&args, false);
+    return cmd_snapshot(&args);
   }
   if cmd == "audit-export" {
-    return cmd_snapshot(&args, true);
+    return cmd_snapshot(&args);
+  }
+  if cmd == "pending-export" {
+    return cmd_snapshot(&args);
   }
   if cmd == "restore" {
     return cmd_restore(&args);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -219,9 +219,9 @@ if [ "$cfuncs" != "$cwant" ]; then
   echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
   exit 1
 fi
-# コマンド名の分岐は固定の 15 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+# コマンド名の分岐は固定の 16 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
 cmds="$(sed -n 's/^  if cmd == "\([a-z-]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
-ccmds="audit audit-export backup call checkpoint decide init put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
+ccmds="audit audit-export backup call checkpoint decide init pending-export put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
 if [ "$cmds" != "$ccmds" ]; then
   echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
   exit 1
@@ -952,9 +952,12 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 [ -n "$DPORT" ] || { echo "K12a サーバーの待ち受けポートが取得できない" >&2; exit 1; }
-if grep -qE 'audit_export|audit-export|record_restore|"backup"|"restore"|kura-cli (backup|restore)' kura/server.sigil kura/server_main.sigil kura/client.sigil kura/client_main.sigil; then
-  echo "サーバーまたはクライアントに監査書き出し・バックアップ・復元の経路が現れた" >&2; exit 1
+if grep -qE 'pending_export|pending-export|audit_export|audit-export|record_restore|"backup"|"restore"|kura-cli (backup|restore)' kura/server.sigil kura/server_main.sigil kura/client.sigil kura/client_main.sigil; then
+  echo "サーバーまたはクライアントに承認待ち・監査書き出し・バックアップ・復元の経路が現れた" >&2; exit 1
 fi
+if "$K" pending-export "$DST" "$DKEK" "$KD/pending_srv" >"$KD/pending_busy" 2>&1; then exit 1; fi
+grep -qx busy "$KD/pending_busy"
+[ ! -e "$KD/pending_srv" ]
 if "$K" audit-export "$DST" "$DKEK" "$KD/export_srv" >"$KD/export_busy" 2>&1; then exit 1; fi
 grep -qx busy "$KD/export_busy"
 [ ! -e "$KD/export_srv" ]
@@ -1003,3 +1006,6 @@ echo "K12a 実バイナリの一周も通った"
 
 echo "== 34. K13a 監査記録の書き出し"
 python3 tests/audit_export_k13a.py "$K" "$KD"
+
+echo "== 35. K14a 承認待ち要約の書き出し"
+python3 tests/pending_export_k14a.py "$K" "$KD"
