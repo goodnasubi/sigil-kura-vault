@@ -1,0 +1,553 @@
+module tests.approval_audit_k4c
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.approval_request.ApproveResult;
+use kura.approval_request.AuditedRequestError;
+use kura.approval_request.RejectResult;
+use kura.approval_request.RequestQueue;
+use kura.approval_request.RequestStatus;
+use kura.approval_request.SubmitResult;
+use kura.audit.AuditLog;
+use kura.gate.Gate;
+use kura.gate.GateError;
+use kura.gate.op_spec;
+use kura.gate.request;
+use kura.vault.Vault;
+
+// Kura K4c: 承認イベントの監査ログ直接追記（記録できなければ許可しない）の試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+
+fn kek() -> Secret
+  intent "試験用の KEK（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 1);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn err_code(e: &AuditedRequestError) -> Int
+  intent "監査つき要求エラーの種類（1 = BadField、2 = NotFound、3 = AlreadyDecided、4 = Expired、5 = SelfApproval、6 = IssueFailed、7 = AuditFailed）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    AuditedRequestError.BadField => 1,
+    AuditedRequestError.NotFound => 2,
+    AuditedRequestError.AlreadyDecided => 3,
+    AuditedRequestError.Expired => 4,
+    AuditedRequestError.SelfApproval => 5,
+    AuditedRequestError.IssueFailed => 6,
+    AuditedRequestError.AuditFailed => 7,
+  };
+}
+
+fn skind(r: &Result<SubmitResult, AuditedRequestError>) -> Int
+  intent "登録の結果の種類（0 = 成功、1..7 = AuditedRequestError）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => 0,
+    Err(e) => err_code(&e),
+  };
+}
+
+fn akind(r: &Result<ApproveResult, AuditedRequestError>) -> Int
+  intent "許可の結果の種類（0 = 成功、1..7 = AuditedRequestError）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => 0,
+    Err(e) => err_code(&e),
+  };
+}
+
+fn rkind(r: &Result<RejectResult, AuditedRequestError>) -> Int
+  intent "却下の結果の種類（0 = 成功、1..7 = AuditedRequestError）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => 0,
+    Err(e) => err_code(&e),
+  };
+}
+
+fn status_num(s: &RequestStatus) -> Int
+  intent "状態の番号（0 = Pending、1 = Approved、2 = Rejected）"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    RequestStatus.Pending => 0,
+    RequestStatus.Approved => 1,
+    RequestStatus.Rejected => 2,
+  };
+}
+
+fn gkind(r: &Result<Bytes, GateError>) -> Int
+  intent "ゲートの結果の種類（0 = 許可、4 = NeedsApproval、その他 = 99）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(b) => 0,
+    Err(e) => match e {
+      GateError.NeedsApproval => 4,
+      _ => 99,
+    },
+  };
+}
+
+struct ParsedField {
+  data: Bytes,
+  next: Int,
+}
+
+fn read_field(img: &Bytes, off: Int) -> Option<ParsedField>
+  intent "KAUD1 像から長さ付き 1 欄を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let n = img.read_u32_be(off)?;
+  let start = off + 4;
+  if n < 0 || n > img.byte_len() - start {
+    return None;
+  }
+  let d = img.slice(start, start + n).ok()?;
+  return Some(ParsedField { data: d, next: start + n });
+}
+
+fn check_entry_in_image(img: &Bytes, target_idx: Int, want_actor: &String, want_op: &String, want_ver: Int, want_approval: &String, want_digest: &Bytes) -> Bool
+  intent "KAUD1 像の target_idx 番目の記録が、行為者・操作名・版・承認欄・args_digest と一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut magic = Bytes.new();
+  match img.slice(0, 5) {
+    Ok(b) => {
+      magic = b;
+    }
+    Err(e) => {
+      return false;
+    }
+  }
+  if magic != "KAUD1".as_bytes() {
+    return false;
+  }
+  let mut count = 0;
+  match img.read_u32_be(5) {
+    Some(c) => {
+      count = c;
+    }
+    None => {
+      return false;
+    }
+  }
+  if target_idx < 0 || target_idx >= count {
+    return false;
+  }
+  let mut off = 9;
+  let mut k = 0;
+  while k <= target_idx {
+    let mut f_seq = ParsedField { data: Bytes.new(), next: 0 };
+    match read_field(&img, off) {
+      Some(f) => {
+        f_seq = f;
+      }
+      None => {
+        return false;
+      }
+    }
+    let mut f_actor = ParsedField { data: Bytes.new(), next: 0 };
+    match read_field(&img, f_seq.next) {
+      Some(f) => {
+        f_actor = f;
+      }
+      None => {
+        return false;
+      }
+    }
+    let mut f_op = ParsedField { data: Bytes.new(), next: 0 };
+    match read_field(&img, f_actor.next) {
+      Some(f) => {
+        f_op = f;
+      }
+      None => {
+        return false;
+      }
+    }
+    let mut f_ver = ParsedField { data: Bytes.new(), next: 0 };
+    match read_field(&img, f_op.next) {
+      Some(f) => {
+        f_ver = f;
+      }
+      None => {
+        return false;
+      }
+    }
+    let mut f_appr = ParsedField { data: Bytes.new(), next: 0 };
+    match read_field(&img, f_ver.next) {
+      Some(f) => {
+        f_appr = f;
+      }
+      None => {
+        return false;
+      }
+    }
+    let mut f_args = ParsedField { data: Bytes.new(), next: 0 };
+    match read_field(&img, f_appr.next) {
+      Some(f) => {
+        f_args = f;
+      }
+      None => {
+        return false;
+      }
+    }
+    let mut f_prev = ParsedField { data: Bytes.new(), next: 0 };
+    match read_field(&img, f_args.next) {
+      Some(f) => {
+        f_prev = f;
+      }
+      None => {
+        return false;
+      }
+    }
+    let mut f_hash = ParsedField { data: Bytes.new(), next: 0 };
+    match read_field(&img, f_prev.next) {
+      Some(f) => {
+        f_hash = f;
+      }
+      None => {
+        return false;
+      }
+    }
+    if k == target_idx {
+      let actor = f_actor.data.to_string_utf8().unwrap_or("");
+      let op = f_op.data.to_string_utf8().unwrap_or("");
+      let ver = f_ver.data.read_u32_be(0).unwrap_or(-1);
+      let appr = f_appr.data.to_string_utf8().unwrap_or("");
+      return actor == want_actor && op == want_op && ver == want_ver && appr == want_approval && f_args.data == want_digest;
+    }
+    off = f_hash.next;
+    k = k + 1;
+  }
+  return false;
+}
+
+fn check_gate_single_use(book: &mut ApprovalBook, tok1: &Bytes, args1: &Bytes, secret_val: &String) -> Result<Int, Int>
+  intent "承認トークンが操作ゲートで単回だけ使え、すり替え・再利用が拒否されることを確かめる"
+  requires none
+  ensures none
+  effects random
+{
+  let mut vault = Vault.new(kek()).map_err(|e| 21)?;
+  vault.put(&"mail/key", Secret.from_bytes(secret_val.as_bytes())).map_err(|e| 22)?;
+  let mut gate = Gate.new();
+  if !gate.add_op(op_spec(&"send_mail", 1, &"api.mail.example", &"POST", &"/send", &"mail/key", 5, true)) {
+    return Err(23);
+  }
+  let req_bad_args = request(&"agent-a", &"send_mail", &"api.mail.example", &"POST", &"/send", &"tampered".as_bytes());
+  if gkind(&gate.run_approved(&vault, &req_bad_args, &mut book, &tok1, 20)) != 4 {
+    return Err(24);
+  }
+  let req_ok = request(&"agent-a", &"send_mail", &"api.mail.example", &"POST", &"/send", &args1);
+  if gkind(&gate.run_approved(&vault, &req_ok, &mut book, &tok1, 20)) != 0 {
+    return Err(25);
+  }
+  if gkind(&gate.run_approved(&vault, &req_ok, &mut book, &tok1, 20)) != 4 {
+    return Err(26);
+  }
+  return Ok(0);
+}
+
+pub fn main() -> Int
+  intent "K4c 承認イベントの監査ログ直接追記（記録できなければ許可しない）の結合試験"
+  requires none
+  ensures none
+  effects random
+{
+  // 1. append_digest の 32 バイト検証と new_bounded(-1) の拒否
+  let mut log0 = AuditLog.new();
+  match log0.append_digest(&"agent", &"op", 1, &"req:1:requested", &"short".as_bytes()) {
+    Ok(n) => {
+      return 1;
+    }
+    Err(e) => {}
+  }
+  match AuditLog.new_bounded(-1) {
+    Ok(l) => {
+      return 2;
+    }
+    Err(e) => {}
+  }
+
+  // 2. 登録・許可・却下の各イベントが AuditLog へ直接追記され、args_digest が一致すること
+  let mut q = RequestQueue.new();
+  let mut book = ApprovalBook.new();
+  let mut log = AuditLog.new();
+
+  let args1 = "raw-secret-payload-alpha".as_bytes();
+  let digest1 = sha256(&args1);
+  let args2 = "raw-secret-payload-beta".as_bytes();
+  let digest2 = sha256(&args2);
+
+  let s1 = q.submit_audited(&mut log, &"agent-a", &"send_mail", 1, &args1, 100);
+  if skind(&s1) != 0 {
+    return 3;
+  }
+  let mut id1 = 0;
+  match s1 {
+    Ok(r) => {
+      id1 = r.request_id;
+    }
+    Err(e) => {
+      return 4;
+    }
+  }
+  if log.len() != 1 {
+    return 5;
+  }
+
+  let a1 = q.approve_audited(&mut book, &mut log, id1, &"alice", 10);
+  if akind(&a1) != 0 {
+    return 6;
+  }
+  let mut tok1 = Bytes.new();
+  match a1 {
+    Ok(r) => {
+      tok1 = r.token;
+    }
+    Err(e) => {
+      return 7;
+    }
+  }
+  if log.len() != 2 || book.len() != 1 {
+    return 8;
+  }
+
+  let s2 = q.submit_audited(&mut log, &"agent-b", &"charge", 2, &args2, 200);
+  if skind(&s2) != 0 {
+    return 9;
+  }
+  let mut id2 = 0;
+  match s2 {
+    Ok(r) => {
+      id2 = r.request_id;
+    }
+    Err(e) => {
+      return 10;
+    }
+  }
+  let r2 = q.reject_audited(&mut log, id2, &"bob");
+  if rkind(&r2) != 0 {
+    return 11;
+  }
+  if log.len() != 4 {
+    return 12;
+  }
+
+  // 3. 像（to_bytes）を読み取り、行為者・操作名・版・承認者・イベント種別・args_digest 一致（二重ハッシュでない）を確かめる
+  let img = log.to_bytes();
+  if !check_entry_in_image(&img, 0, &"agent-a", &"send_mail", 1, &"req:1:requested", &digest1) {
+    return 13;
+  }
+  if !check_entry_in_image(&img, 1, &"agent-a", &"send_mail", 1, &"req:1:approved:alice", &digest1) {
+    return 14;
+  }
+  if !check_entry_in_image(&img, 2, &"agent-b", &"charge", 2, &"req:2:requested", &digest2) {
+    return 15;
+  }
+  if !check_entry_in_image(&img, 3, &"agent-b", &"charge", 2, &"req:2:rejected:bob", &digest2) {
+    return 16;
+  }
+
+  // 4. 監査像に秘密・生の引数・承認トークンそのものが含まれない
+  let secret_val = "sk-secret-k4c-000000000000000000";
+  if contains_sub(&img, &secret_val.as_bytes()) || contains_sub(&img, &args1) || contains_sub(&img, &args2) || contains_sub(&img, &tok1) {
+    return 17;
+  }
+
+  // 5. ハッシュ連鎖（is_intact）と像の往復（to_bytes / from_bytes）後も記録が保たれる
+  if !log.is_intact() {
+    return 18;
+  }
+  let head_before = log.head();
+  let mut restored = AuditLog.new();
+  match AuditLog.from_bytes(&img) {
+    Ok(l) => {
+      restored = l;
+    }
+    Err(e) => {
+      return 19;
+    }
+  }
+  if !restored.is_intact() || restored.len() != 4 || restored.to_bytes() != img || !restored.matches_head(&head_before) {
+    return 20;
+  }
+
+  // 6. 発行された承認は操作ゲートで単回だけ使え、すり替え・再利用は通らない
+  match check_gate_single_use(&mut book, &tok1, &args1, &secret_val) {
+    Ok(n) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+
+  // 7. 記録できなければ進めない（登録失敗時に要求簿・監査ログのいずれも変わらない）
+  let mut q_fail = RequestQueue.new();
+  let mut book_fail = ApprovalBook.new();
+  let mut log_zero = AuditLog.new();
+  match AuditLog.new_bounded(0) {
+    Ok(l) => {
+      log_zero = l;
+    }
+    Err(e) => {
+      return 27;
+    }
+  }
+  let q_img0 = q_fail.image();
+  let l_img0 = log_zero.to_bytes();
+  let sub_fail = q_fail.submit_audited(&mut log_zero, &"agent-x", &"send_mail", 1, &args1, 100);
+  if skind(&sub_fail) != 7 {
+    return 28;
+  }
+  if q_fail.len() != 0 || q_fail.image() != q_img0 || log_zero.len() != 0 || log_zero.to_bytes() != l_img0 {
+    return 29;
+  }
+
+  // 8. 記録できなければ許可・却下も進めない（待ちのまま・承認簿にトークンを残さない・監査ログを変えない）
+  let mut log_one = AuditLog.new();
+  match AuditLog.new_bounded(1) {
+    Ok(l) => {
+      log_one = l;
+    }
+    Err(e) => {
+      return 30;
+    }
+  }
+  let sub_ok = q_fail.submit_audited(&mut log_one, &"agent-x", &"send_mail", 1, &args1, 100);
+  if skind(&sub_ok) != 0 {
+    return 31;
+  }
+  let q_img1 = q_fail.image();
+  let b_img1 = book_fail.image();
+  let l_img1 = log_one.to_bytes();
+
+  let app_fail = q_fail.approve_audited(&mut book_fail, &mut log_one, 1, &"alice", 10);
+  if akind(&app_fail) != 7 {
+    return 32;
+  }
+  let st_after_app_fail = match q_fail.get(1) {
+    Some(r) => status_num(&r.status),
+    None => -1,
+  };
+  if st_after_app_fail != 0 || q_fail.image() != q_img1 || book_fail.len() != 0 || book_fail.image() != b_img1 || log_one.len() != 1 || log_one.to_bytes() != l_img1 || !log_one.is_intact() {
+    return 33;
+  }
+
+  let rej_fail = q_fail.reject_audited(&mut log_one, 1, &"alice");
+  if rkind(&rej_fail) != 7 {
+    return 34;
+  }
+  let st_after_rej_fail = match q_fail.get(1) {
+    Some(r) => status_num(&r.status),
+    None => -1,
+  };
+  if st_after_rej_fail != 0 || q_fail.image() != q_img1 || log_one.len() != 1 || log_one.to_bytes() != l_img1 || !log_one.is_intact() {
+    return 35;
+  }
+
+  // 9. 承認欄の長さ超過で監査追記が弾かれる場合も状態を変えない
+  let mut log_unbounded = AuditLog.new();
+  let mut q_tag = RequestQueue.new();
+  let mut book_tag = ApprovalBook.new();
+  if skind(&q_tag.submit_audited(&mut log_unbounded, &"agent-t", &"send_mail", 1, &args1, 100)) != 0 {
+    return 36;
+  }
+  let q_t_img = q_tag.image();
+  let b_t_img = book_tag.image();
+  let l_t_img = log_unbounded.to_bytes();
+  let long_approver = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  if akind(&q_tag.approve_audited(&mut book_tag, &mut log_unbounded, 1, &long_approver, 10)) != 7 {
+    return 37;
+  }
+  if q_tag.image() != q_t_img || book_tag.len() != 0 || book_tag.image() != b_t_img || log_unbounded.len() != 1 || log_unbounded.to_bytes() != l_t_img {
+    return 38;
+  }
+
+  // 10. 既存の保証（自己承認禁止・期限切れ許可禁止・決定済み再決定禁止）が監査接続後も保たれる
+  if akind(&q_tag.approve_audited(&mut book_tag, &mut log_unbounded, 1, &"agent-t", 10)) != 5 {
+    return 39;
+  }
+  if rkind(&q_tag.reject_audited(&mut log_unbounded, 1, &"agent-t")) != 5 {
+    return 40;
+  }
+  if akind(&q_tag.approve_audited(&mut book_tag, &mut log_unbounded, 1, &"alice", 100)) != 4 {
+    return 41;
+  }
+  if q_tag.image() != q_t_img || book_tag.len() != 0 || log_unbounded.len() != 1 {
+    return 42;
+  }
+
+  // 決定済みへの再決定禁止（許可済み → 再許可・却下、却下済み → 許可・再却下）
+  if akind(&q.approve_audited(&mut book, &mut log, id1, &"alice", 10)) != 3 {
+    return 43;
+  }
+  if rkind(&q.reject_audited(&mut log, id1, &"alice")) != 3 {
+    return 44;
+  }
+  if akind(&q.approve_audited(&mut book, &mut log, id2, &"bob", 10)) != 3 {
+    return 45;
+  }
+  if rkind(&q.reject_audited(&mut log, id2, &"bob")) != 3 {
+    return 46;
+  }
+  if log.len() != 4 {
+    return 47;
+  }
+
+  return 0;
+}
