@@ -1098,13 +1098,13 @@ fn handle_request_status(entry: &KuraEntry, id: Int, body: &Bytes) -> Result<Htt
   }
 }
 
-fn handle_decide(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &Path, id: Int, body: &Bytes, now: Int) -> Result<HttpReply, HandlerFail>
-  intent "POST /v1/requests/<id>/decide: 承認者が許可・却下する（トークンはプロセス内保持で返さない）"
+fn authenticated_body(body: &Bytes, approval_hash: &Bytes) -> Result<Bytes, HandlerFail>
+  intent "登録・承認の共通資格を検証し、資格と区切りを除いた本文だけを返す"
   requires none
   ensures none
-  effects fs, random
+  effects none
 {
-  // 資格は固定長の生バイト列。改行を含んでも決定欄・監査欄に混ざらない。
+  // 資格は固定長の生バイト列。改行を含んでも登録欄・決定欄・監査欄に混ざらない。
   if body.byte_len() < 33 || body.get(32).unwrap_or(0) != 10 {
     return Err(fail_reply(403, &"approval_required"));
   }
@@ -1112,7 +1112,16 @@ fn handle_decide(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &Path
   if !ct_eq(&sha256(&presented), &approval_hash) {
     return Err(fail_reply(403, &"approval_required"));
   }
-  let decision = body.slice(33, body.byte_len()).map_err(|e| fail_reply(400, &"bad_request"))?;
+  return body.slice(33, body.byte_len()).map_err(|e| fail_reply(400, &"bad_request"));
+}
+
+fn handle_decide(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &Path, id: Int, body: &Bytes, now: Int) -> Result<HttpReply, HandlerFail>
+  intent "POST /v1/requests/<id>/decide: 承認者が許可・却下する（トークンはプロセス内保持で返さない）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let decision = authenticated_body(&body, &approval_hash)?;
   let lines = split_lines_strict(&decision).map_err(|r| HandlerFail.Reply(r))?;
   if lines.len() != 2 {
     return Err(fail_reply(400, &"bad_request"));
@@ -1164,13 +1173,15 @@ fn dispatch_request(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &P
 {
   if req.path == "/v1/secrets" {
     if req.method == "POST" {
-      return handle_put_secret(&mut entry, &state_path, &req.body);
+      let registration = authenticated_body(&req.body, &approval_hash)?;
+      return handle_put_secret(&mut entry, &state_path, &registration);
     }
     return Err(fail_reply(405, &"method_not_allowed"));
   }
   if req.path == "/v1/ops" {
     if req.method == "POST" {
-      return handle_register_op(&mut entry, &state_path, &req.body);
+      let registration = authenticated_body(&req.body, &approval_hash)?;
+      return handle_register_op(&mut entry, &state_path, &registration);
     }
     return Err(fail_reply(405, &"method_not_allowed"));
   }
