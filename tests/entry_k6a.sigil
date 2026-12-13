@@ -3,6 +3,7 @@ module tests.entry_k6a
   trust none
 
 use kura.approval_request.RequestStatus;
+use kura.audit.AuditLog;
 use kura.entry.CallOutcome;
 use kura.entry.EntryError;
 use kura.entry.KuraEntry;
@@ -165,7 +166,7 @@ fn http_200(body: &Bytes) -> Bytes
 }
 
 fn ecode(e: &EntryError) -> Int
-  intent "入口のエラーの番号（1 = BadRequest … 27 = BadAudit。本体の宣言順）"
+  intent "入口のエラーの番号（1 = BadRequest … 28 = Inconsistent。本体の宣言順）"
   requires none
   ensures none
   effects none
@@ -198,11 +199,12 @@ fn ecode(e: &EntryError) -> Int
     EntryError.BadApprovals => 25,
     EntryError.BadRequests => 26,
     EntryError.BadAudit => 27,
+    EntryError.Inconsistent => 28,
   };
 }
 
 fn ccode(r: &Result<CallOutcome, EntryError>) -> Int
-  intent "call の結果（0 = 実行して応答、100 = 承認要求として登録、1..27 = エラー）"
+  intent "call の結果（0 = 実行して応答、100 = 承認要求として登録、1..28 = エラー）"
   requires none
   ensures none
   effects none
@@ -262,7 +264,7 @@ fn done_body(r: &Result<CallOutcome, EntryError>) -> Bytes
 }
 
 fn dcode(r: &Result<RequestSummary, EntryError>) -> Int
-  intent "decide の結果（0 = 成功、1..27 = エラー）"
+  intent "decide の結果（0 = 成功、1..28 = エラー）"
   requires none
   ensures none
   effects none
@@ -274,7 +276,7 @@ fn dcode(r: &Result<RequestSummary, EntryError>) -> Int
 }
 
 fn bcode(r: &Result<Bool, EntryError>) -> Int
-  intent "put_secret / register_op の結果（0 = 成功、1..27 = エラー）"
+  intent "put_secret / register_op の結果（0 = 成功、1..28 = エラー）"
   requires none
   ensures none
   effects none
@@ -286,7 +288,7 @@ fn bcode(r: &Result<Bool, EntryError>) -> Int
 }
 
 fn lcode(r: &Result<KuraEntry, EntryError>) -> Int
-  intent "復元の結果（0 = 成功、1..27 = エラー）"
+  intent "復元の結果（0 = 成功、1..28 = エラー）"
   requires none
   ensures none
   effects none
@@ -837,6 +839,14 @@ fn test_persist(e: &KuraEntry, target: &String, base: &Path) -> Result<Bool, Int
   if ccode(&again) != 100 || pending_id(&again) == id {
     return Err(318);
   }
+  // 期限切れの待ち要求は再利用されない: 十分に後に同じ内容で呼ぶと新しい要求になり、許可して実行に進める
+  let late = r2.call(&q, 5000, 2000);
+  if ccode(&late) != 100 || pending_id(&late) <= pending_id(&again) {
+    return Err(338);
+  }
+  if status_of(&r2.decide(pending_id(&late), &"alice", true, 5001)) != 1 {
+    return Err(339);
+  }
   // 新しい要求番号は既存と衝突しない
   if pending_id(&again) <= id {
     return Err(319);
@@ -889,6 +899,20 @@ fn test_persist(e: &KuraEntry, target: &String, base: &Path) -> Result<Bool, Int
   }
   if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 5, &bad))) != 27 {
     return Err(331);
+  }
+  // 拒否: 部品どうしの食い違い（それぞれは正常でも、通常の操作では作れない組み合わせ）
+  // 要求簿に要求があるのに承認の監査ログが空
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 5, &AuditLog.new().to_bytes()))) != 28 {
+    return Err(336);
+  }
+  // ゲートの使用回数があるのにゲートの監査ログが空（実行回数だけ残して履歴を消した像）
+  let gimg = part(&img, 2);
+  let gback = Gate.from_bytes(&gimg).map_err(|x| 340)?;
+  let glog_len = 4 + gback.audit_bytes().byte_len();
+  let mut g_cut = gimg.slice(0, gimg.byte_len() - glog_len).unwrap_or(Bytes.new());
+  pf(&mut g_cut, &AuditLog.new().to_bytes());
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 2, &g_cut))) != 24 {
+    return Err(337);
   }
   // 拒否: 無効な ttl
   let mut zero_ttl = Bytes.new();

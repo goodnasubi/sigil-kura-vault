@@ -36,6 +36,7 @@ pub enum GateImageError {
   BadField,
   Duplicate,
   Broken,
+  Inconsistent,
 }
 
 pub struct OpSpec {
@@ -652,6 +653,32 @@ impl Gate {
       return Err(GateImageError.TrailingData);
     }
     g.log = AuditLog.from_bytes(&f_log.data).map_err(|e| GateImageError.Broken)?;
+    // 実行回数は監査ログと食い違ってはならない（実行ごとに少なくとも 1 件、その操作名の記録が残る）。回数だけ減らした像は拒否する。
+    let mut j = 0;
+    while j < g.specs.len() {
+      let mut c = 0;
+      let mut n = 0;
+      while n < g.log.len() {
+        match g.log.op_at(n) {
+          Some(o) => {
+            match g.specs.get(j) {
+              Some(sp) => {
+                if o == sp.name {
+                  c = c + 1;
+                }
+              }
+              None => {}
+            }
+          }
+          None => {}
+        }
+        n = n + 1;
+      }
+      if c < used_at(&g.used, j) {
+        return Err(GateImageError.Inconsistent);
+      }
+      j = j + 1;
+    }
     return Ok(g);
   }
 }

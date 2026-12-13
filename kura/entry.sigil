@@ -58,6 +58,7 @@ pub enum EntryError {
   BadApprovals,
   BadRequests,
   BadAudit,
+  Inconsistent,
 }
 
 pub enum CallOutcome {
@@ -150,8 +151,8 @@ fn is_status(s: &RequestStatus, want: Int) -> Bool
   };
 }
 
-fn find_request(queue: &RequestQueue, actor: &String, op: &String, version: Int, digest: &Bytes, want: Int) -> Option<Int>
-  intent "行為者・操作・仕様の版・引数の SHA-256 が一致し、状態が want の要求の番号を探す"
+fn find_request(queue: &RequestQueue, actor: &String, op: &String, version: Int, digest: &Bytes, want: Int, now: Int) -> Option<Int>
+  intent "行為者・操作・仕様の版・引数の SHA-256 が一致し、状態が want の要求の番号を探す（待ちの要求は期限内のものだけ）"
   requires none
   ensures none
   effects none
@@ -161,7 +162,7 @@ fn find_request(queue: &RequestQueue, actor: &String, op: &String, version: Int,
   while i < all.len() {
     match all.get(i) {
       Some(r) => {
-        if r.actor == actor && r.op == op && r.spec_version == version && r.args_digest == digest && is_status(&r.status, want) {
+        if r.actor == actor && r.op == op && r.spec_version == version && r.args_digest == digest && is_status(&r.status, want) && (want != 0 || now < r.requested_expires_at) {
           return Some(r.id);
         }
       }
@@ -443,7 +444,7 @@ impl KuraEntry {
         }
       }
     }
-    match find_request(&self.queue, &req.actor, &req.op, version, &digest, 0) {
+    match find_request(&self.queue, &req.actor, &req.op, version, &digest, 0, now) {
       Some(id) => {
         return Ok(CallOutcome.Pending(id));
       }
@@ -591,6 +592,24 @@ impl KuraEntry {
     let book = ApprovalBook.from_bytes(&f_book.data).map_err(|e| EntryError.BadApprovals)?;
     let queue = RequestQueue.from_bytes(&f_queue.data).map_err(|e| EntryError.BadRequests)?;
     let log = AuditLog.from_bytes(&f_log.data).map_err(|e| EntryError.BadAudit)?;
+    // 要求簿と承認の監査ログの対応: 登録は 1 件、決定（許可・却下）は 1 件ずつ必ず記録される。件数が合わない組み合わせは拒否する。
+    let all = queue.all();
+    let mut want_n = all.len();
+    let mut k = 0;
+    while k < all.len() {
+      match all.get(k) {
+        Some(r) => {
+          if !is_status(&r.status, 0) {
+            want_n = want_n + 1;
+          }
+        }
+        None => {}
+      }
+      k = k + 1;
+    }
+    if log.len() != want_n {
+      return Err(EntryError.Inconsistent);
+    }
     return Ok(KuraEntry { vault: vault, gate: gate, book: book, queue: queue, log: log, held: List.new(), ttl: ttl });
   }
 
