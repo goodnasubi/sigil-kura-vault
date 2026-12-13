@@ -1,0 +1,1031 @@
+module tests.entry_k6a
+  targets server
+  trust none
+
+use kura.approval_request.RequestStatus;
+use kura.audit.AuditLog;
+use kura.entry.CallOutcome;
+use kura.entry.EntryError;
+use kura.entry.KuraEntry;
+use kura.entry.RequestSummary;
+use kura.gate.Gate;
+use kura.gate.GateImageError;
+use kura.gate.op_spec;
+use kura.gate.request;
+
+// Kura K6a: 入口の核（ローカル完結の最小ファサード）の試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+// 本物の秘密は使わず、ダミーの値とローカル（127.0.0.1）の受け口だけで一周する。
+
+fn kek_secret() -> Secret
+  intent "試験用の KEK（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 21);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn wrong_kek() -> Secret
+  intent "試験用の誤った KEK"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 99);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn secret_main() -> Bytes
+  intent "試験用のダミー API キー。応答・エラー・監査・像に現れてはならない"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-throwaway-key-K6A-1234567890".as_bytes();
+}
+
+fn secret_other() -> Bytes
+  intent "保管庫内の別ダミー秘密。応答に反射されても検閲で伏せられること"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-other-secret-K6A-ABCDE".as_bytes();
+}
+
+fn args_a() -> Bytes
+  intent "試験用のダミー引数 A（像・要約・監査に平文で現れてはならない）"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K6A-ARG-AAAA-0001".as_bytes();
+}
+
+fn args_b() -> Bytes
+  intent "試験用のダミー引数 B"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K6A-ARG-BBBB-0002".as_bytes();
+}
+
+fn args_c() -> Bytes
+  intent "試験用のダミー引数 C"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K6A-ARG-CCCC-0003".as_bytes();
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn decimal_bytes(n: Int) -> Bytes
+  intent "非負整数を 10 進 ASCII バイト列にする"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  if n == 0 {
+    out.push(48);
+    return out;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out;
+}
+
+fn host_port(port: Int) -> String
+  intent "127.0.0.1:<port> の宛先文字列を作る"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects none
+{
+  let mut b = "127.0.0.1:".as_bytes();
+  b.extend(&decimal_bytes(port));
+  return b.to_string_utf8().unwrap_or("127.0.0.1:1");
+}
+
+fn http_200(body: &Bytes) -> Bytes
+  intent "HTTP/1.1 200 OK の応答バイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "HTTP/1.1 200 OK\r\nContent-Length: ".as_bytes();
+  out.extend(&decimal_bytes(body.byte_len()));
+  out.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  out.extend(&body);
+  return out;
+}
+
+fn ecode(e: &EntryError) -> Int
+  intent "入口のエラーの番号（1 = BadRequest … 28 = Inconsistent。本体の宣言順）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EntryError.BadRequest => 1,
+    EntryError.BadSpec => 2,
+    EntryError.UnknownOp => 3,
+    EntryError.Destination => 4,
+    EntryError.OverLimit => 5,
+    EntryError.NoSecret => 6,
+    EntryError.AuditFailed => 7,
+    EntryError.ExecFailed => 8,
+    EntryError.ConnectFailed => 9,
+    EntryError.Timeout => 10,
+    EntryError.BadResponse => 11,
+    EntryError.NotFound => 12,
+    EntryError.AlreadyDecided => 13,
+    EntryError.Expired => 14,
+    EntryError.SelfApproval => 15,
+    EntryError.IssueFailed => 16,
+    EntryError.QueueFailed => 17,
+    EntryError.VaultFailed => 18,
+    EntryError.Io => 19,
+    EntryError.BadImage => 20,
+    EntryError.Truncated => 21,
+    EntryError.TrailingData => 22,
+    EntryError.BadVault => 23,
+    EntryError.BadGate => 24,
+    EntryError.BadApprovals => 25,
+    EntryError.BadRequests => 26,
+    EntryError.BadAudit => 27,
+    EntryError.Inconsistent => 28,
+  };
+}
+
+fn ccode(r: &Result<CallOutcome, EntryError>) -> Int
+  intent "call の結果（0 = 実行して応答、100 = 承認要求として登録、1..28 = エラー）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(o) => match o {
+      CallOutcome.Done(rep) => 0,
+      CallOutcome.Pending(id) => 100,
+    },
+    Err(e) => ecode(&e),
+  };
+}
+
+fn pending_id(r: &Result<CallOutcome, EntryError>) -> Int
+  intent "call の結果が承認要求の登録ならその番号、そうでなければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(o) => match o {
+      CallOutcome.Done(rep) => -1,
+      CallOutcome.Pending(id) => id,
+    },
+    Err(e) => -1,
+  };
+}
+
+fn done_status(r: &Result<CallOutcome, EntryError>) -> Int
+  intent "call の結果が応答ならそのステータス、そうでなければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(o) => match o {
+      CallOutcome.Done(rep) => rep.status(),
+      CallOutcome.Pending(id) => -1,
+    },
+    Err(e) => -1,
+  };
+}
+
+fn done_body(r: &Result<CallOutcome, EntryError>) -> Bytes
+  intent "call の結果が応答ならその本文（検閲済み）、そうでなければ空"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(o) => match o {
+      CallOutcome.Done(rep) => rep.body(),
+      CallOutcome.Pending(id) => Bytes.new(),
+    },
+    Err(e) => Bytes.new(),
+  };
+}
+
+fn dcode(r: &Result<RequestSummary, EntryError>) -> Int
+  intent "decide の結果（0 = 成功、1..28 = エラー）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(s) => 0,
+    Err(e) => ecode(&e),
+  };
+}
+
+fn bcode(r: &Result<Bool, EntryError>) -> Int
+  intent "put_secret / register_op の結果（0 = 成功、1..28 = エラー）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(b) => 0,
+    Err(e) => ecode(&e),
+  };
+}
+
+fn lcode(r: &Result<KuraEntry, EntryError>) -> Int
+  intent "復元の結果（0 = 成功、1..28 = エラー）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(x) => 0,
+    Err(e) => ecode(&e),
+  };
+}
+
+fn status_num(s: &RequestStatus) -> Int
+  intent "状態の番号（0 = 待ち、1 = 許可、2 = 却下）"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    RequestStatus.Pending => 0,
+    RequestStatus.Approved => 1,
+    RequestStatus.Rejected => 2,
+  };
+}
+
+fn status_of(r: &Result<RequestSummary, EntryError>) -> Int
+  intent "decide の結果の要約の状態（失敗なら -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(s) => status_num(&s.status),
+    Err(e) => -1,
+  };
+}
+
+fn pf(out: &mut Bytes, b: &Bytes)
+  intent "長さ（4 バイト）付きで 1 欄を書く（試験用の像の組み立て）"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u32_be(b.byte_len());
+  out.extend(&b);
+}
+
+fn part(img: &Bytes, k: Int) -> Bytes
+  intent "入口の像の k 番目の部品（0 = ttl、1 = 保管庫、2 = ゲート、3 = 承認簿、4 = 要求簿、5 = 承認の監査ログ）を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut off = 5;
+  let mut i = 0;
+  while i <= k {
+    let n = img.read_u32_be(off).unwrap_or(0);
+    let d = img.slice(off + 4, off + 4 + n).unwrap_or(Bytes.new());
+    if i == k {
+      return d;
+    }
+    off = off + 4 + n;
+    i = i + 1;
+  }
+  return Bytes.new();
+}
+
+fn replace_part(img: &Bytes, k: Int, data: &Bytes) -> Bytes
+  intent "入口の像の k 番目の部品を差し替えた像を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "KENT1".as_bytes();
+  let mut i = 0;
+  while i < 6 {
+    if i == k {
+      pf(&mut out, &data);
+    } else {
+      pf(&mut out, &part(&img, i));
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn all_prefixes_rejected(img: &Bytes) -> Bool
+  intent "入口の像を 1 バイトずつ短くしたものがすべて拒否される"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  while n < img.byte_len() {
+    match img.slice(0, n) {
+      Ok(s) => {
+        if lcode(&KuraEntry.from_bytes(kek_secret(), &s)) == 0 {
+          return false;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    n = n + 1;
+  }
+  return true;
+}
+
+fn file_mode_of(p: &Path) -> Result<Int, Int>
+  intent "ファイルの権限ビットを取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(true).write(false).follow_symlinks(false);
+  let f = opts.open(&p).map_err(|e| 900)?;
+  match f.mode() {
+    Ok(v) => {
+      let u = f.close().map_err(|e| 902)?;
+      return Ok(v);
+    }
+    Err(e) => {
+      let u = f.close();
+      return Err(901);
+    }
+  }
+}
+
+fn write_bytes(p: &Path, data: &Bytes) -> Result<Bool, Int>
+  intent "試験用に生のバイト列をファイルへ書く"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(false).write(true).create_new(true).follow_symlinks(false);
+  let mut f = opts.open(&p).map_err(|e| 920)?;
+  f.write_all(&data).map_err(|e| 921)?;
+  f.close().map_err(|e| 922)?;
+  return Ok(true);
+}
+
+fn serve_local(port_out: &Atomic<Int>, hits: &Atomic<Int>, stop: &Atomic<Int>) -> Int
+  intent "試験用のローカル HTTP 受け口。応答に秘密を反射する（検閲の確認用）。/v1/pay には固定の応答を返す"
+  requires none
+  ensures none
+  effects net.server, task.share, task.suspend
+{
+  match net.listen(&"127.0.0.1", 0, 16) {
+    Ok(listener) => {
+      port_out.store(listener.local_port());
+      let echo_body = "ok:key=dummy-throwaway-key-K6A-1234567890;other=dummy-other-secret-K6A-ABCDE".as_bytes();
+      let mut served = 0;
+      while served < 32 {
+        match listener.accept() {
+          Ok(stream) => {
+            if stop.load() != 0 {
+              let _ = stream.shutdown();
+              return served;
+            }
+            hits.store(hits.load() + 1);
+            served = served + 1;
+            match stream.read(4096) {
+              Ok(req) => {
+                if contains_sub(&req, &"POST /v1/pay ".as_bytes()) {
+                  let _ = stream.write_all(&http_200(&"pay-done".as_bytes()));
+                  let _ = stream.shutdown();
+                } else {
+                  let _ = stream.write_all(&http_200(&echo_body));
+                  let _ = stream.shutdown();
+                }
+              }
+              Err(e) => {
+                let _ = stream.shutdown();
+              }
+            }
+          }
+          Err(e) => {
+            return served;
+          }
+        }
+      }
+      return served;
+    }
+    Err(e) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn wake_stop(port: Int, stop: &Atomic<Int>)
+  intent "ローカル受け口の停止フラグを立てて 1 回接続し、accept から抜けさせる"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects net.client, task.share, task.suspend
+{
+  stop.store(1);
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c) => {}
+    Err(e) => {}
+  }
+}
+
+fn build_entry(target: &String) -> Result<KuraEntry, Int>
+  intent "ダミー秘密と操作の仕様を登録した入口を作る"
+  requires none
+  ensures none
+  effects random
+{
+  let mut e = KuraEntry.create(kek_secret(), 600).map_err(|x| 1)?;
+  e.put_secret(&"api/demo", Secret.from_bytes(secret_main())).map_err(|x| 2)?;
+  e.put_secret(&"api/other", Secret.from_bytes(secret_other())).map_err(|x| 3)?;
+  e.register_op(op_spec(&"echo", 1, &target, &"POST", &"/v1/echo", &"api/demo", 6, false)).map_err(|x| 4)?;
+  e.register_op(op_spec(&"pay", 3, &target, &"POST", &"/v1/pay", &"api/demo", 3, true)).map_err(|x| 5)?;
+  e.register_op(op_spec(&"nokey", 1, &target, &"POST", &"/v1/echo", &"api/missing", 3, false)).map_err(|x| 6)?;
+  e.register_op(op_spec(&"onecall", 1, &target, &"POST", &"/v1/echo", &"api/demo", 1, false)).map_err(|x| 7)?;
+  return Ok(e);
+}
+
+fn test_basic(target: &String, hits: &Atomic<Int>) -> Result<KuraEntry, Int>
+  intent "仕様登録・代行実行・検閲・拒否（ネットワークへ出ない）・承認要求の登録と決定・単回使用を確かめ、最終状態の入口を返す"
+  requires none
+  ensures none
+  effects clock, net.client, random, task
+{
+  let mut e = build_entry(&target)?;
+  // 仕様の登録: 同名は上書きできない・欄が不正な仕様は拒否される
+  if bcode(&e.register_op(op_spec(&"echo", 9, &"evil.example:1", &"POST", &"/x", &"api/demo", 99, false))) != 2 {
+    return Err(100);
+  }
+  if bcode(&e.register_op(op_spec(&"", 1, &target, &"POST", &"/v1/echo", &"api/demo", 1, false))) != 2 {
+    return Err(101);
+  }
+  // 承認不要の操作は代行実行され、応答は検閲されて返る（秘密の値が現れない）
+  let r1 = e.call(&request(&"agent-1", &"echo", &target, &"POST", &"/v1/echo", &args_a()), 10, 2000);
+  if ccode(&r1) != 0 || done_status(&r1) != 200 || hits.load() != 1 {
+    return Err(102);
+  }
+  let body1 = done_body(&r1);
+  if contains_sub(&body1, &secret_main()) || contains_sub(&body1, &secret_other()) || !contains_sub(&body1, &"[REDACTED]".as_bytes()) {
+    return Err(103);
+  }
+  // 拒否はネットワークへ一切出ず、保管庫・承認簿・要求簿の像は変わらない（ゲートの監査ログだけが 1 件ずつ増える）
+  let before = e.to_bytes();
+  let s0 = e.audit_summary();
+  let rb = request(&"agent-1", &"nope", &target, &"POST", &"/v1/echo", &args_a());
+  if ccode(&e.call(&rb, 10, 2000)) != 3 {
+    return Err(104);
+  }
+  if ccode(&e.call(&request(&"agent-1", &"echo", &"evil.example:80", &"POST", &"/v1/echo", &args_a()), 10, 2000)) != 4 {
+    return Err(105);
+  }
+  if ccode(&e.call(&request(&"agent-1", &"echo", &target, &"GET", &"/v1/echo", &args_a()), 10, 2000)) != 4 {
+    return Err(106);
+  }
+  if ccode(&e.call(&request(&"", &"echo", &target, &"POST", &"/v1/echo", &args_a()), 10, 2000)) != 1 {
+    return Err(107);
+  }
+  if ccode(&e.call(&request(&"agent-1", &"nokey", &target, &"POST", &"/v1/echo", &args_a()), 10, 2000)) != 6 {
+    return Err(108);
+  }
+  if ccode(&e.call(&request(&"agent-1", &"echo", &target, &"POST", &"/v1/echo", &args_a()), -1, 2000)) != 1 {
+    return Err(109);
+  }
+  if hits.load() != 1 {
+    return Err(110);
+  }
+  let after = e.to_bytes();
+  if part(&after, 1) != part(&before, 1) || part(&after, 3) != part(&before, 3) || part(&after, 4) != part(&before, 4) || part(&after, 5) != part(&before, 5) {
+    return Err(111);
+  }
+  let s1 = e.audit_summary();
+  if s1.gate_len != s0.gate_len + 4 || s1.approval_len != s0.approval_len {
+    return Err(112);
+  }
+  // 呼び出し回数の上限: 1 回目は通り、2 回目は OverLimit（ネットワークへ出ない）
+  if ccode(&e.call(&request(&"agent-1", &"onecall", &target, &"POST", &"/v1/echo", &args_a()), 10, 2000)) != 0 {
+    return Err(113);
+  }
+  if ccode(&e.call(&request(&"agent-1", &"onecall", &target, &"POST", &"/v1/echo", &args_a()), 10, 2000)) != 5 {
+    return Err(114);
+  }
+  if hits.load() != 2 {
+    return Err(115);
+  }
+  // 承認が要る操作は実行せず、承認要求として登録される（ネットワークへ出ない）。同じ内容の待ちは再登録しない
+  let preq = request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_a());
+  let p1 = e.call(&preq, 10, 2000);
+  if pending_id(&p1) != 1 || hits.load() != 2 {
+    return Err(116);
+  }
+  if pending_id(&e.call(&preq, 11, 2000)) != 1 || e.requests().len() != 1 {
+    return Err(117);
+  }
+  if pending_id(&e.call(&request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_b()), 10, 2000)) != 2 {
+    return Err(118);
+  }
+  // 要約: 秘密・生の引数を含まない。状態は待ち
+  let reqs = e.requests();
+  if reqs.len() != 2 {
+    return Err(119);
+  }
+  match e.request_status(1) {
+    Some(s) => {
+      if s.id != 1 || s.actor != "agent-1" || s.op != "pay" || s.spec_version != 3 || status_num(&s.status) != 0 || s.decided_by != "" || s.expires_at != 610 {
+        return Err(120);
+      }
+    }
+    None => {
+      return Err(121);
+    }
+  }
+  match e.request_status(99) {
+    Some(s) => {
+      return Err(122);
+    }
+    None => {}
+  }
+  let img_pending = e.to_bytes();
+  if contains_sub(&img_pending, &args_a()) || contains_sub(&img_pending, &args_b()) || contains_sub(&img_pending, &secret_main()) || contains_sub(&img_pending, &secret_other()) {
+    return Err(123);
+  }
+  // 承認前は、承認要求が登録済みでも実行されない
+  if ccode(&e.call(&preq, 12, 2000)) != 100 || hits.load() != 2 {
+    return Err(124);
+  }
+  // 行為者本人は決定できない（状態は変わらない）
+  let before_self = e.to_bytes();
+  if dcode(&e.decide(1, &"agent-1", true, 20)) != 15 || dcode(&e.decide(1, &"agent-1", false, 20)) != 15 {
+    return Err(125);
+  }
+  if e.to_bytes() != before_self {
+    return Err(126);
+  }
+  // 存在しない要求・不正な承認者名
+  if dcode(&e.decide(99, &"alice", true, 20)) != 12 || dcode(&e.decide(1, &"", true, 20)) != 1 {
+    return Err(127);
+  }
+  // 承認者が許可する。決定は承認の監査ログへ追記される
+  let a_before = e.audit_summary().approval_len;
+  if status_of(&e.decide(1, &"alice", true, 20)) != 1 {
+    return Err(128);
+  }
+  if e.audit_summary().approval_len != a_before + 1 {
+    return Err(129);
+  }
+  // 決定済みは再決定できない
+  if dcode(&e.decide(1, &"alice", true, 20)) != 13 || dcode(&e.decide(1, &"bob", false, 20)) != 13 {
+    return Err(130);
+  }
+  // 内容が違う依頼（引数 C・別の行為者）は承認済みの要求を使えず、実行されずに新しい承認要求になる
+  if pending_id(&e.call(&request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_c()), 21, 2000)) != 3 || hits.load() != 2 {
+    return Err(131);
+  }
+  if pending_id(&e.call(&request(&"agent-2", &"pay", &target, &"POST", &"/v1/pay", &args_a()), 21, 2000)) != 4 || hits.load() != 2 {
+    return Err(132);
+  }
+  // 承認済みの内容で呼び直すと、単回だけ実行される
+  let ok = e.call(&preq, 22, 2000);
+  if ccode(&ok) != 0 || done_status(&ok) != 200 || hits.load() != 3 {
+    return Err(133);
+  }
+  if !contains_sub(&done_body(&ok), &"pay-done".as_bytes()) {
+    return Err(134);
+  }
+  // 使用済み: もう一度呼ぶと実行されず、新しい承認要求になる
+  if pending_id(&e.call(&preq, 23, 2000)) != 5 || hits.load() != 3 {
+    return Err(135);
+  }
+  // 却下された要求は実行に使えない。却下済みは再決定できない
+  if status_of(&e.decide(2, &"bob", false, 24)) != 2 {
+    return Err(136);
+  }
+  if dcode(&e.decide(2, &"alice", true, 24)) != 13 {
+    return Err(137);
+  }
+  if pending_id(&e.call(&request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_b()), 25, 2000)) != 6 || hits.load() != 3 {
+    return Err(138);
+  }
+  // 期限切れ: 許可済みでも期限（登録 + 600 秒）を過ぎると実行されず、新しい承認要求になる
+  if status_of(&e.decide(3, &"alice", true, 30)) != 1 {
+    return Err(139);
+  }
+  let creq = request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_c());
+  if pending_id(&e.call(&creq, 700, 2000)) != 7 || hits.load() != 3 {
+    return Err(140);
+  }
+  // 期限切れの要求は許可できない
+  if dcode(&e.decide(4, &"alice", true, 700)) != 14 {
+    return Err(141);
+  }
+  // 承認のたびに pay の回数上限（3）が減る。上限に達した後は承認済みでも OverLimit
+  if status_of(&e.decide(5, &"alice", true, 26)) != 1 || status_of(&e.decide(6, &"alice", true, 26)) != 1 {
+    return Err(142);
+  }
+  if ccode(&e.call(&request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_a()), 27, 2000)) != 0 {
+    return Err(143);
+  }
+  if ccode(&e.call(&request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_b()), 27, 2000)) != 0 {
+    return Err(144);
+  }
+  if hits.load() != 5 {
+    return Err(145);
+  }
+  if ccode(&e.call(&request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_c()), 27, 2000)) != 5 || hits.load() != 5 {
+    return Err(146);
+  }
+  // 監査の完全性
+  let s = e.audit_summary();
+  if !s.gate_intact || !s.approval_intact || s.gate_len < 1 || s.approval_len < 1 || s.gate_head.byte_len() != 32 || s.approval_head.byte_len() != 32 {
+    return Err(147);
+  }
+  // 像・監査に秘密・引数が平文で現れない
+  let img = e.to_bytes();
+  if contains_sub(&img, &args_a()) || contains_sub(&img, &args_b()) || contains_sub(&img, &args_c()) || contains_sub(&img, &secret_main()) || contains_sub(&img, &secret_other()) {
+    return Err(148);
+  }
+  return Ok(e);
+}
+
+fn test_gate_image() -> Result<Bool, Int>
+  intent "ゲートの状態の像: 往復・拒否"
+  requires none
+  ensures none
+  effects none
+{
+  let mut g = Gate.new();
+  if !g.add_op(op_spec(&"a", 1, &"h:1", &"GET", &"/p", &"s", 2, false)) || !g.add_op(op_spec(&"b", 2, &"h:2", &"POST", &"/q", &"t", 0, true)) {
+    return Err(200);
+  }
+  let img = g.to_bytes();
+  let back = Gate.from_bytes(&img).map_err(|e| 201)?;
+  if back.to_bytes() != img || back.audit_len() != 0 {
+    return Err(202);
+  }
+  match back.spec_of(&"b") {
+    Some(sp) => {
+      if sp.version != 2 || sp.max_calls != 0 || !sp.approval_required || sp.host != "h:2" {
+        return Err(203);
+      }
+    }
+    None => {
+      return Err(204);
+    }
+  }
+  match Gate.from_bytes(&"nope-nope-nope".as_bytes()) {
+    Ok(x) => {
+      return Err(205);
+    }
+    Err(e) => {
+      match e {
+        GateImageError.BadImage => {}
+        _ => {
+          return Err(206);
+        }
+      }
+    }
+  }
+  let mut n = 0;
+  while n < img.byte_len() {
+    match Gate.from_bytes(&img.slice(0, n).unwrap_or(Bytes.new())) {
+      Ok(x) => {
+        return Err(207);
+      }
+      Err(e) => {}
+    }
+    n = n + 1;
+  }
+  let mut trail = img.clone();
+  trail.push(0);
+  match Gate.from_bytes(&trail) {
+    Ok(x) => {
+      return Err(208);
+    }
+    Err(e) => {
+      match e {
+        GateImageError.TrailingData => {}
+        _ => {
+          return Err(209);
+        }
+      }
+    }
+  }
+  return Ok(true);
+}
+
+fn test_persist(e: &KuraEntry, target: &String, base: &Path) -> Result<Bool, Int>
+  intent "保存・復元: 0600・往復・復元後の保証・拒否（失敗は閉じる）"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let path = base.join(&"entry.kent");
+  let img = e.to_bytes();
+  e.save_file(&path).map_err(|x| 300)?;
+  if file_mode_of(&path)? != 384 {
+    return Err(301);
+  }
+  let disk = fs.read_bytes(&path, 67108864).map_err(|x| 302)?;
+  if disk != img {
+    return Err(303);
+  }
+  if contains_sub(&disk, &args_a()) || contains_sub(&disk, &secret_main()) || contains_sub(&disk, &secret_other()) {
+    return Err(304);
+  }
+  // 復元: 像が一致し、要約も一致する
+  let mut r = KuraEntry.load_file(kek_secret(), &path).map_err(|x| 305)?;
+  if r.to_bytes() != img {
+    return Err(306);
+  }
+  let s_before = e.audit_summary();
+  let s_after = r.audit_summary();
+  if s_after.gate_len != s_before.gate_len || s_after.approval_len != s_before.approval_len || s_after.gate_head != s_before.gate_head || s_after.approval_head != s_before.approval_head || !s_after.gate_intact || !s_after.approval_intact {
+    return Err(307);
+  }
+  if r.requests().len() != e.requests().len() {
+    return Err(308);
+  }
+  // 復元後: 決定済みは再決定できない・自己承認は弾かれる
+  if dcode(&r.decide(1, &"alice", true, 30)) != 13 || dcode(&r.decide(2, &"alice", true, 30)) != 13 {
+    return Err(309);
+  }
+  if dcode(&r.decide(4, &"agent-2", true, 30)) != 15 {
+    return Err(310);
+  }
+  // 復元後: 呼び出し回数の上限が保たれる（onecall は使用済み、pay は上限まで使用済み）
+  if ccode(&r.call(&request(&"agent-1", &"onecall", &target, &"POST", &"/v1/echo", &args_a()), 31, 2000)) != 5 {
+    return Err(311);
+  }
+  if ccode(&r.call(&request(&"agent-1", &"pay", &target, &"POST", &"/v1/pay", &args_a()), 31, 2000)) != 5 {
+    return Err(312);
+  }
+  // 復元後: 承認トークンは像に含めないので、許可済みで未使用の要求は実行されず、新しい承認要求になる（失敗は閉じる）
+  // （pay は上限に達しているため、ここでは別の操作を足して確かめる）
+  r.register_op(op_spec(&"pay2", 1, &target, &"POST", &"/v1/pay", &"api/demo", 3, true)).map_err(|x| 313)?;
+  let q = request(&"agent-1", &"pay2", &target, &"POST", &"/v1/pay", &args_a());
+  let id = pending_id(&r.call(&q, 40, 2000));
+  if id < 1 {
+    return Err(314);
+  }
+  if status_of(&r.decide(id, &"alice", true, 41)) != 1 {
+    return Err(315);
+  }
+  // 保存して復元し直すと、許可済みでもトークンが失われているので実行されない
+  let path2 = base.join(&"entry2.kent");
+  r.save_file(&path2).map_err(|x| 316)?;
+  let mut r2 = KuraEntry.load_file(kek_secret(), &path2).map_err(|x| 317)?;
+  let again = r2.call(&q, 42, 2000);
+  if ccode(&again) != 100 || pending_id(&again) == id {
+    return Err(318);
+  }
+  // 期限切れの待ち要求は再利用されない: 十分に後に同じ内容で呼ぶと新しい要求になり、許可して実行に進める
+  let late = r2.call(&q, 5000, 2000);
+  if ccode(&late) != 100 || pending_id(&late) <= pending_id(&again) {
+    return Err(338);
+  }
+  if status_of(&r2.decide(pending_id(&late), &"alice", true, 5001)) != 1 {
+    return Err(339);
+  }
+  // 新しい要求番号は既存と衝突しない
+  if pending_id(&again) <= id {
+    return Err(319);
+  }
+  // 復元後の監査の連鎖が保たれる
+  let s2 = r2.audit_summary();
+  if !s2.gate_intact || !s2.approval_intact {
+    return Err(320);
+  }
+  // 拒否: 誤った KEK・存在しないファイル・ディレクトリ・壊れたファイル
+  if lcode(&KuraEntry.load_file(wrong_kek(), &path)) != 23 {
+    return Err(321);
+  }
+  let missing = base.join(&"no-such-file");
+  if lcode(&KuraEntry.load_file(kek_secret(), &missing)) != 19 || lcode(&KuraEntry.load_file(kek_secret(), &base)) != 19 {
+    return Err(322);
+  }
+  let gpath = base.join(&"garbage.bin");
+  write_bytes(&gpath, &"not-a-kura-image".as_bytes())?;
+  if lcode(&KuraEntry.load_file(kek_secret(), &gpath)) != 20 {
+    return Err(323);
+  }
+  // 拒否: 切り詰め・余分な末尾・未知の版
+  if !all_prefixes_rejected(&img) {
+    return Err(324);
+  }
+  let mut trail = img.clone();
+  trail.push(0);
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &trail)) != 22 {
+    return Err(325);
+  }
+  let mut ver2 = img.clone();
+  ver2.set(4, 50);
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &ver2)) != 20 {
+    return Err(326);
+  }
+  // 拒否: 部品ごとの不正（理由が部品ごとに分かれる）
+  let bad = "XXXXX-broken".as_bytes();
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 1, &bad))) != 23 {
+    return Err(327);
+  }
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 2, &bad))) != 24 {
+    return Err(328);
+  }
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 3, &bad))) != 25 {
+    return Err(329);
+  }
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 4, &bad))) != 26 {
+    return Err(330);
+  }
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 5, &bad))) != 27 {
+    return Err(331);
+  }
+  // 拒否: 部品どうしの食い違い（それぞれは正常でも、通常の操作では作れない組み合わせ）
+  // 要求簿に要求があるのに承認の監査ログが空
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 5, &AuditLog.new().to_bytes()))) != 28 {
+    return Err(336);
+  }
+  // ゲートの使用回数があるのにゲートの監査ログが空（実行回数だけ残して履歴を消した像）
+  let gimg = part(&img, 2);
+  let gback = Gate.from_bytes(&gimg).map_err(|x| 340)?;
+  let glog_len = 4 + gback.audit_bytes().byte_len();
+  let mut g_cut = gimg.slice(0, gimg.byte_len() - glog_len).unwrap_or(Bytes.new());
+  pf(&mut g_cut, &AuditLog.new().to_bytes());
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 2, &g_cut))) != 24 {
+    return Err(337);
+  }
+  // 拒否: 無効な ttl
+  let mut zero_ttl = Bytes.new();
+  zero_ttl.push_u64_be(0);
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 0, &zero_ttl))) != 20 {
+    return Err(332);
+  }
+  // 差し替えのない像は受理される（組み立て関数の確認）
+  if lcode(&KuraEntry.from_bytes(kek_secret(), &replace_part(&img, 1, &part(&img, 1)))) != 0 {
+    return Err(333);
+  }
+  // 読めないパスへの保存は理由付きで失敗する
+  let badsave = base.join(&"no-such-dir").join(&"entry.kent");
+  match e.save_file(&badsave) {
+    Ok(u) => {
+      return Err(334);
+    }
+    Err(x) => {
+      if ecode(&x) != 19 {
+        return Err(335);
+      }
+    }
+  }
+  return Ok(true);
+}
+
+fn test_create_rules() -> Result<Bool, Int>
+  intent "新規作成の入口の規則: ttl の範囲。保管庫への書き込みだけがあり読み出しは無い"
+  requires none
+  ensures none
+  effects random
+{
+  match KuraEntry.create(kek_secret(), 0) {
+    Ok(x) => {
+      return Err(400);
+    }
+    Err(e) => {
+      if ecode(&e) != 1 {
+        return Err(401);
+      }
+    }
+  }
+  match KuraEntry.create(kek_secret(), 31536001) {
+    Ok(x) => {
+      return Err(402);
+    }
+    Err(e) => {
+      if ecode(&e) != 1 {
+        return Err(403);
+      }
+    }
+  }
+  let mut e = KuraEntry.create(kek_secret(), 1).map_err(|x| 404)?;
+  e.put_secret(&"k", Secret.from_bytes(secret_main())).map_err(|x| 405)?;
+  if bcode(&e.put_secret(&"k", Secret.from_bytes(secret_other()))) == 0 && e.to_bytes().byte_len() == 0 {
+    return Err(406);
+  }
+  return Ok(true);
+}
+
+fn run_client(target: &String, hits: &Atomic<Int>, base: &Path) -> Result<Int, Int>
+  intent "ローカル受け口に対する K6a の全検査を実行する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  test_create_rules()?;
+  test_gate_image()?;
+  let e = test_basic(&target, &hits)?;
+  test_persist(&e, &target, &base)?;
+  return Ok(0);
+}
+
+fn run() -> Result<Int, Int>
+  intent "検査を順に実行し、最初に失敗した検査の番号を Err で返す"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  let dir_str = env.get(&"KURA_TEST_DIR").ok_or(10)?;
+  let base = Path.new(&dir_str);
+  return task.scope(|s| {
+    let port_atom = Atomic.new(0);
+    let hits = Atomic.new(0);
+    let stop = Atomic.new(0);
+    let s_port = port_atom.clone();
+    let s_hits = hits.clone();
+    let s_stop = stop.clone();
+    let server = s.spawn(move || serve_local(&s_port, &s_hits, &s_stop));
+    while port_atom.load() == 0 {
+      task.yield();
+    }
+    let port = port_atom.load();
+    if port < 1 || port > 65535 {
+      let _ = server.join();
+      return Err(2);
+    }
+    let target = host_port(port);
+    let res = run_client(&target, &hits, &base);
+    wake_stop(port, &stop);
+    let _ = server.join();
+    return res;
+  });
+}
+
+pub fn main() -> Int
+  intent "Kura K6a 入口の核の試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
