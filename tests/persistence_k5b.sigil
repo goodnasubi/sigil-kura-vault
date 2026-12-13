@@ -1,0 +1,1184 @@
+module tests.persistence_k5b
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.approval.ApprovalError;
+use kura.approval.ApprovalImageError;
+use kura.approval_request.ApproveResult;
+use kura.approval_request.AuditedRequestError;
+use kura.approval_request.RejectResult;
+use kura.approval_request.RequestImageError;
+use kura.approval_request.RequestQueue;
+use kura.approval_request.SubmitResult;
+use kura.audit.AuditLog;
+
+// Kura K5b: 承認簿・要求簿の像の保存・復元と、監査タグの承認者名上限の整合の試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+
+fn rep(ch: Int, n: Int) -> String
+  intent "文字コード ch（ASCII）を n 個並べた文字列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(ch);
+    i = i + 1;
+  }
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn pf(out: &mut Bytes, b: &Bytes)
+  intent "長さ（4 バイト）付きで 1 欄を書く（試験用の像の組み立て）"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u32_be(b.byte_len());
+  out.extend(&b);
+}
+
+fn u32b(n: Int) -> Bytes
+  intent "4 バイトの欄の中身"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push_u32_be(n);
+  return b;
+}
+
+fn u64b(n: Int) -> Bytes
+  intent "8 バイトの欄の中身"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push_u64_be(n);
+  return b;
+}
+
+fn one(n: Int) -> Bytes
+  intent "1 バイトの欄の中身"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push(n);
+  return b;
+}
+
+fn digest_of(n: Int) -> Bytes
+  intent "試験用の 32 バイトの値（SHA-256）を n から作る"
+  requires none
+  ensures none
+  effects none
+{
+  return sha256(&one(n));
+}
+
+fn aitem(hash: &Bytes, approver: &String, actor: &String, op: &String, ver: &Bytes, digest: &Bytes, exp: &Bytes, used: Int) -> Bytes
+  intent "承認簿の像の 1 件分を組み立てる（不正な欄も作れる）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  pf(&mut out, &hash);
+  pf(&mut out, &approver.as_bytes());
+  pf(&mut out, &actor.as_bytes());
+  pf(&mut out, &op.as_bytes());
+  pf(&mut out, &ver);
+  pf(&mut out, &digest);
+  pf(&mut out, &exp);
+  pf(&mut out, &one(used));
+  return out;
+}
+
+fn aimg(count: Int, body: &Bytes) -> Bytes
+  intent "承認簿の像を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "KAPB1".as_bytes();
+  out.push_u32_be(count);
+  out.extend(&body);
+  return out;
+}
+
+fn good_aitem(n: Int) -> Bytes
+  intent "正しい承認簿の 1 件分（n で token_hash を変える）"
+  requires none
+  ensures none
+  effects none
+{
+  return aitem(&digest_of(n), &"alice", &"agent-1", &"send_mail", &u32b(1), &digest_of(100), &u64b(1000), 0);
+}
+
+fn qitem(id: Int, actor: &String, op: &String, ver: &Bytes, digest: &Bytes, exp: &Bytes, status: Int, decided_by: &String) -> Bytes
+  intent "要求簿の像の 1 件分を組み立てる（不正な欄も作れる）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  pf(&mut out, &u32b(id));
+  pf(&mut out, &actor.as_bytes());
+  pf(&mut out, &op.as_bytes());
+  pf(&mut out, &ver);
+  pf(&mut out, &digest);
+  pf(&mut out, &exp);
+  pf(&mut out, &one(status));
+  pf(&mut out, &decided_by.as_bytes());
+  return out;
+}
+
+fn qimg(next_id: Int, count: Int, body: &Bytes) -> Bytes
+  intent "要求簿の像を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "KREQ1".as_bytes();
+  out.push_u64_be(next_id);
+  out.push_u32_be(count);
+  out.extend(&body);
+  return out;
+}
+
+fn good_qitem(id: Int) -> Bytes
+  intent "正しい要求簿の 1 件分（待ち）"
+  requires none
+  ensures none
+  effects none
+{
+  return qitem(id, &"agent-1", &"send_mail", &u32b(1), &digest_of(100), &u64b(1000), 0, &"");
+}
+
+fn acode(r: &Result<ApprovalBook, ApprovalImageError>) -> Int
+  intent "承認簿の復元結果（0 = 成功、1 = BadImage、2 = Truncated、3 = TrailingData、4 = BadField、5 = Duplicate、6 = Inconsistent、7 = Io）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(b) => 0,
+    Err(e) => match e {
+      ApprovalImageError.BadImage => 1,
+      ApprovalImageError.Truncated => 2,
+      ApprovalImageError.TrailingData => 3,
+      ApprovalImageError.BadField => 4,
+      ApprovalImageError.Duplicate => 5,
+      ApprovalImageError.Inconsistent => 6,
+      ApprovalImageError.Io => 7,
+    },
+  };
+}
+
+fn qcode(r: &Result<RequestQueue, RequestImageError>) -> Int
+  intent "要求簿の復元結果（0 = 成功、1 = BadImage、2 = Truncated、3 = TrailingData、4 = BadField、5 = Duplicate、6 = Inconsistent、7 = Io、8 = BadNextId）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(q) => 0,
+    Err(e) => match e {
+      RequestImageError.BadImage => 1,
+      RequestImageError.Truncated => 2,
+      RequestImageError.TrailingData => 3,
+      RequestImageError.BadField => 4,
+      RequestImageError.Duplicate => 5,
+      RequestImageError.Inconsistent => 6,
+      RequestImageError.Io => 7,
+      RequestImageError.BadNextId => 8,
+    },
+  };
+}
+
+fn rcode(r: &Result<String, ApprovalError>) -> Int
+  intent "承認の使用結果（0 = 成功、1 = Unknown、2 = Used、3 = Expired、4 = Mismatch、9 = その他）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(s) => 0,
+    Err(e) => match e {
+      ApprovalError.Unknown => 1,
+      ApprovalError.Used => 2,
+      ApprovalError.Expired => 3,
+      ApprovalError.Mismatch => 4,
+      _ => 9,
+    },
+  };
+}
+
+fn acall(r: &Result<ApproveResult, AuditedRequestError>) -> Int
+  intent "監査つき許可の結果（0 = 成功、1 = BadField、2 = NotFound、3 = AlreadyDecided、4 = Expired、5 = SelfApproval、6 = IssueFailed、7 = AuditFailed）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => 0,
+    Err(e) => match e {
+      AuditedRequestError.BadField => 1,
+      AuditedRequestError.NotFound => 2,
+      AuditedRequestError.AlreadyDecided => 3,
+      AuditedRequestError.Expired => 4,
+      AuditedRequestError.SelfApproval => 5,
+      AuditedRequestError.IssueFailed => 6,
+      AuditedRequestError.AuditFailed => 7,
+    },
+  };
+}
+
+fn rjcall(r: &Result<RejectResult, AuditedRequestError>) -> Int
+  intent "監査つき却下の結果（acall と同じ番号）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => 0,
+    Err(e) => match e {
+      AuditedRequestError.BadField => 1,
+      AuditedRequestError.NotFound => 2,
+      AuditedRequestError.AlreadyDecided => 3,
+      AuditedRequestError.Expired => 4,
+      AuditedRequestError.SelfApproval => 5,
+      AuditedRequestError.IssueFailed => 6,
+      AuditedRequestError.AuditFailed => 7,
+    },
+  };
+}
+
+fn scall(r: &Result<SubmitResult, AuditedRequestError>) -> Int
+  intent "監査つき登録の結果（0 = 成功、1 = BadField、7 = AuditFailed、その他 = 9）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => 0,
+    Err(e) => match e {
+      AuditedRequestError.BadField => 1,
+      AuditedRequestError.AuditFailed => 7,
+      _ => 9,
+    },
+  };
+}
+
+fn token_of(r: Result<ApproveResult, AuditedRequestError>) -> Bytes
+  intent "許可の結果からトークンを取り出す（失敗なら空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => v.token,
+    Err(e) => Bytes.new(),
+  };
+}
+
+fn id_of(r: Result<SubmitResult, AuditedRequestError>) -> Int
+  intent "登録の結果から要求番号を取り出す（失敗なら -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => v.request_id,
+    Err(e) => -1,
+  };
+}
+
+fn aload(img: &Bytes) -> Result<ApprovalBook, ApprovalImageError>
+  intent "像から承認簿を復元する"
+  requires none
+  ensures none
+  effects none
+{
+  return ApprovalBook.from_bytes(&img);
+}
+
+fn qload(img: &Bytes) -> Result<RequestQueue, RequestImageError>
+  intent "像から要求簿を復元する"
+  requires none
+  ensures none
+  effects none
+{
+  return RequestQueue.from_bytes(&img);
+}
+
+fn book_of(img: &Bytes) -> ApprovalBook
+  intent "像から承認簿を復元する（失敗なら空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match ApprovalBook.from_bytes(&img) {
+    Ok(b) => b,
+    Err(e) => ApprovalBook.new(),
+  };
+}
+
+fn queue_of(img: &Bytes) -> RequestQueue
+  intent "像から要求簿を復元する（失敗なら空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match RequestQueue.from_bytes(&img) {
+    Ok(q) => q,
+    Err(e) => RequestQueue.new(),
+  };
+}
+
+fn truncations_all_rejected_a(img: &Bytes) -> Bool
+  intent "承認簿の像を 1 バイトずつ短くしたものがすべて拒否される"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  while n < img.byte_len() {
+    match img.slice(0, n) {
+      Ok(s) => {
+        if acode(&aload(&s)) == 0 {
+          return false;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    n = n + 1;
+  }
+  return true;
+}
+
+fn truncations_all_rejected_q(img: &Bytes) -> Bool
+  intent "要求簿の像を 1 バイトずつ短くしたものがすべて拒否される"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  while n < img.byte_len() {
+    match img.slice(0, n) {
+      Ok(s) => {
+        if qcode(&qload(&s)) == 0 {
+          return false;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    n = n + 1;
+  }
+  return true;
+}
+
+fn file_mode_of(p: &Path) -> Result<Int, Int>
+  intent "ファイルの権限ビットを取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(true).write(false).follow_symlinks(false);
+  let f = opts.open(&p).map_err(|e| 900)?;
+  match f.mode() {
+    Ok(v) => {
+      let u = f.close().map_err(|e| 902)?;
+      return Ok(v);
+    }
+    Err(e) => {
+      let u = f.close();
+      return Err(901);
+    }
+  }
+}
+
+fn tmp_name(name: &String) -> Bool
+  intent "ファイル名が .tmp. で始まるか"
+  requires none
+  ensures none
+  effects none
+{
+  let b = name.as_bytes();
+  if b.byte_len() < 5 {
+    return false;
+  }
+  return match b.slice(0, 5) {
+    Ok(s) => s == ".tmp.".as_bytes(),
+    Err(e) => false,
+  };
+}
+
+fn has_tmp_files(dir_path: &Path) -> Result<Bool, Int>
+  intent "ディレクトリ内に .tmp. で始まるエントリが残っているか"
+  requires none
+  ensures none
+  effects fs
+{
+  let d = Dir.open(&dir_path).map_err(|e| 910)?;
+  match d.read_entries(1024) {
+    Ok(entries) => {
+      let u = d.close().map_err(|e| 912)?;
+      let mut i = 0;
+      while i < entries.len() {
+        match entries.get(i) {
+          Some(ent) => {
+            if tmp_name(&ent.name()) {
+              return Ok(true);
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+      return Ok(false);
+    }
+    Err(e) => {
+      let u = d.close();
+      return Err(911);
+    }
+  }
+}
+
+fn test_approval_image() -> Result<Bool, Int>
+  intent "承認簿の像: 往復・非露出・復元後の保証・拒否"
+  requires none
+  ensures none
+  effects random
+{
+  let args = "dummy-K5B-ARG-PLAINTEXT-777".as_bytes();
+  let other = "dummy-K5B-ARG-OTHER".as_bytes();
+  let mut book = ApprovalBook.new();
+  let t1 = book.issue(&"alice", &"agent-1", &"send_mail", 1, &args, 1000).map_err(|e| 100)?;
+  let t2 = book.issue(&"alice", &"agent-1", &"send_mail", 1, &args, 1000).map_err(|e| 101)?;
+  let t3 = book.issue(&"bob", &"agent-2", &"refund", 3, &other, 50).map_err(|e| 102)?;
+  if rcode(&book.redeem(&t2, &"agent-1", &"send_mail", 1, &args, 10)) != 0 {
+    return Err(103);
+  }
+  let img = book.to_bytes();
+  // 像: トークン・生の引数を含まない。token_hash（SHA-256）は含む
+  if contains_sub(&img, &t1) || contains_sub(&img, &t2) || contains_sub(&img, &t3) {
+    return Err(104);
+  }
+  if contains_sub(&img, &args) || contains_sub(&img, &other) {
+    return Err(105);
+  }
+  if !contains_sub(&img, &sha256(&t1)) || !contains_sub(&img, &sha256(&t3)) {
+    return Err(106);
+  }
+  // 往復: 像が一致し、決定的
+  let mut back = ApprovalBook.from_bytes(&img).map_err(|e| 107)?;
+  if back.to_bytes() != img || back.len() != 3 || book.to_bytes() != img {
+    return Err(108);
+  }
+  // 復元後: 使用済みは使えない、未使用は 1 回だけ使える
+  if rcode(&back.redeem(&t2, &"agent-1", &"send_mail", 1, &args, 10)) != 2 {
+    return Err(109);
+  }
+  // 内容のすり替え・期限切れ・不明なトークンは弾かれ、消費しない
+  if rcode(&back.redeem(&t1, &"agent-9", &"send_mail", 1, &args, 10)) != 4 {
+    return Err(110);
+  }
+  if rcode(&back.redeem(&t1, &"agent-1", &"delete", 1, &args, 10)) != 4 {
+    return Err(111);
+  }
+  if rcode(&back.redeem(&t1, &"agent-1", &"send_mail", 2, &args, 10)) != 4 {
+    return Err(112);
+  }
+  if rcode(&back.redeem(&t1, &"agent-1", &"send_mail", 1, &other, 10)) != 4 {
+    return Err(113);
+  }
+  if rcode(&back.redeem(&t1, &"agent-1", &"send_mail", 1, &args, 1000)) != 3 {
+    return Err(114);
+  }
+  if rcode(&back.redeem(&t3, &"agent-2", &"refund", 3, &other, 50)) != 3 {
+    return Err(115);
+  }
+  if rcode(&back.redeem(&digest_of(1), &"agent-1", &"send_mail", 1, &args, 10)) != 1 {
+    return Err(116);
+  }
+  if rcode(&back.redeem(&t1, &"agent-1", &"send_mail", 1, &args, 10)) != 0 {
+    return Err(117);
+  }
+  if rcode(&back.redeem(&t1, &"agent-1", &"send_mail", 1, &args, 10)) != 2 {
+    return Err(118);
+  }
+  // 使用済みの状態も像に保たれる（再起動後に再使用できない）
+  let back2 = book_of(&back.to_bytes());
+  let mut back2m = back2;
+  if rcode(&back2m.redeem(&t1, &"agent-1", &"send_mail", 1, &args, 10)) != 2 {
+    return Err(119);
+  }
+  // 空の簿も往復できる
+  let empty = ApprovalBook.new().to_bytes();
+  if acode(&aload(&empty)) != 0 || book_of(&empty).len() != 0 {
+    return Err(120);
+  }
+  // 拒否: 切り詰め・未知の版・余分な末尾
+  if !truncations_all_rejected_a(&img) {
+    return Err(121);
+  }
+  let mut ver2 = img.clone();
+  ver2.set(4, 50);
+  if acode(&aload(&ver2)) != 1 {
+    return Err(122);
+  }
+  let mut bad_magic = img.clone();
+  bad_magic.set(0, 88);
+  if acode(&aload(&bad_magic)) != 1 {
+    return Err(123);
+  }
+  let mut trail = img.clone();
+  trail.push(0);
+  if acode(&aload(&trail)) != 3 {
+    return Err(124);
+  }
+  return Ok(true);
+}
+
+fn test_approval_fields() -> Result<Bool, Int>
+  intent "承認簿の像: 欄の不正・重複・不整合の拒否"
+  requires none
+  ensures none
+  effects none
+{
+  let base = good_aitem(1);
+  if acode(&aload(&aimg(1, &base))) != 0 {
+    return Err(200);
+  }
+  let mut two = good_aitem(1);
+  two.extend(&good_aitem(2));
+  if acode(&aload(&aimg(2, &two))) != 0 {
+    return Err(201);
+  }
+  // 同じ token_hash の承認の重複
+  let mut dup = good_aitem(1);
+  dup.extend(&good_aitem(1));
+  if acode(&aload(&aimg(2, &dup))) != 5 {
+    return Err(202);
+  }
+  // 件数が実際より多い・少ない
+  if acode(&aload(&aimg(2, &base))) != 2 {
+    return Err(203);
+  }
+  if acode(&aload(&aimg(0, &base))) != 3 {
+    return Err(204);
+  }
+  let d = digest_of(100);
+  let h = digest_of(1);
+  let short31 = sha256(&one(9)).slice(0, 31).unwrap_or(Bytes.new());
+  // 32 バイトでない token_hash / args_digest
+  if acode(&aload(&aimg(1, &aitem(&short31, &"alice", &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 0)))) != 4 {
+    return Err(205);
+  }
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"agent-1", &"send_mail", &u32b(1), &short31, &u64b(1000), 0)))) != 4 {
+    return Err(206);
+  }
+  // 空・上限超過（257 バイト）の文字列
+  if acode(&aload(&aimg(1, &aitem(&h, &"", &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 0)))) != 4 {
+    return Err(207);
+  }
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"", &"send_mail", &u32b(1), &d, &u64b(1000), 0)))) != 4 {
+    return Err(208);
+  }
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"agent-1", &rep(111, 257), &u32b(1), &d, &u64b(1000), 0)))) != 4 {
+    return Err(209);
+  }
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"agent-1", &rep(111, 256), &u32b(1), &d, &u64b(1000), 0)))) != 0 {
+    return Err(210);
+  }
+  // 不正な UTF-8
+  let mut badutf = Bytes.new();
+  badutf.push(255);
+  badutf.push(254);
+  let mut item_bad = Bytes.new();
+  pf(&mut item_bad, &h);
+  pf(&mut item_bad, &badutf);
+  pf(&mut item_bad, &"agent-1".as_bytes());
+  pf(&mut item_bad, &"send_mail".as_bytes());
+  pf(&mut item_bad, &u32b(1));
+  pf(&mut item_bad, &d);
+  pf(&mut item_bad, &u64b(1000));
+  pf(&mut item_bad, &one(0));
+  if acode(&aload(&aimg(1, &item_bad))) != 4 {
+    return Err(211);
+  }
+  // 負の期限・欄の長さの誤り・使用済み欄の不正
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"agent-1", &"send_mail", &u32b(1), &d, &u64b(-1), 0)))) != 4 {
+    return Err(212);
+  }
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"agent-1", &"send_mail", &one(1), &d, &u64b(1000), 0)))) != 4 {
+    return Err(213);
+  }
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"agent-1", &"send_mail", &u32b(1), &d, &one(5), 0)))) != 4 {
+    return Err(214);
+  }
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 2)))) != 4 {
+    return Err(215);
+  }
+  // 使用済み = 1 は正しい
+  if acode(&aload(&aimg(1, &aitem(&h, &"alice", &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 1)))) != 0 {
+    return Err(216);
+  }
+  // 承認者 = 行為者
+  if acode(&aload(&aimg(1, &aitem(&h, &"agent-1", &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 0)))) != 6 {
+    return Err(217);
+  }
+  // 単純な切り詰めの全探索
+  if !truncations_all_rejected_a(&aimg(2, &two)) {
+    return Err(218);
+  }
+  return Ok(true);
+}
+
+fn test_request_image() -> Result<Bool, Int>
+  intent "要求簿の像: 往復・非露出・復元後の保証・監査接続"
+  requires none
+  ensures none
+  effects random
+{
+  let args = "dummy-K5B-ARG-PLAINTEXT-777".as_bytes();
+  let mut q = RequestQueue.new();
+  let mut book = ApprovalBook.new();
+  let mut log = AuditLog.new();
+  let id1 = id_of(q.submit_audited(&mut log, &"agent-1", &"send_mail", 1, &args, 1000));
+  let id2 = id_of(q.submit_audited(&mut log, &"agent-1", &"refund", 2, &args, 1000));
+  let id3 = id_of(q.submit_audited(&mut log, &"agent-1", &"delete", 3, &args, 1000));
+  let id4 = id_of(q.submit_audited(&mut log, &"agent-2", &"export", 1, &args, 1000));
+  if id1 != 1 || id2 != 2 || id3 != 3 || id4 != 4 {
+    return Err(300);
+  }
+  let tok1 = token_of(q.approve_audited(&mut book, &mut log, id1, &"alice", 10));
+  if tok1.byte_len() != 32 {
+    return Err(301);
+  }
+  if rjcall(&q.reject_audited(&mut log, id2, &"bob")) != 0 {
+    return Err(302);
+  }
+  let img = q.to_bytes();
+  if contains_sub(&img, &args) || contains_sub(&img, &tok1) {
+    return Err(303);
+  }
+  let mut back = RequestQueue.from_bytes(&img).map_err(|e| 304)?;
+  if back.to_bytes() != img || back.len() != 4 || back.pending().len() != 2 {
+    return Err(305);
+  }
+  // 復元後: 決定済みは再決定できない
+  if acall(&back.approve_audited(&mut book, &mut log, id1, &"alice", 10)) != 3 {
+    return Err(306);
+  }
+  if rjcall(&back.reject_audited(&mut log, id1, &"alice")) != 3 {
+    return Err(307);
+  }
+  if acall(&back.approve_audited(&mut book, &mut log, id2, &"alice", 10)) != 3 {
+    return Err(308);
+  }
+  if rjcall(&back.reject_audited(&mut log, id2, &"alice")) != 3 {
+    return Err(309);
+  }
+  // 自己承認は弾かれ、状態は変わらない
+  let before_img = back.to_bytes();
+  let before_log = log.to_bytes();
+  let before_book = book.to_bytes();
+  if acall(&back.approve_audited(&mut book, &mut log, id3, &"agent-1", 10)) != 5 {
+    return Err(310);
+  }
+  if rjcall(&back.reject_audited(&mut log, id3, &"agent-1")) != 5 {
+    return Err(311);
+  }
+  if back.to_bytes() != before_img || log.to_bytes() != before_log || book.to_bytes() != before_book {
+    return Err(312);
+  }
+  // 待ちの要求は許可・却下できる（監査つき）
+  if acall(&back.approve_audited(&mut book, &mut log, id3, &"alice", 10)) != 0 {
+    return Err(313);
+  }
+  if rjcall(&back.reject_audited(&mut log, id4, &"alice")) != 0 {
+    return Err(314);
+  }
+  if back.pending().len() != 0 {
+    return Err(315);
+  }
+  // 復元後の新しい要求 id は既存と衝突しない
+  let id5 = id_of(back.submit_audited(&mut log, &"agent-1", &"send_mail", 1, &args, 1000));
+  if id5 != 5 {
+    return Err(316);
+  }
+  // 空の要求簿も往復でき、次の id は 1
+  let empty = RequestQueue.new().to_bytes();
+  let mut eq = queue_of(&empty);
+  if qcode(&qload(&empty)) != 0 || eq.len() != 0 || id_of(eq.submit_audited(&mut log, &"agent-1", &"x", 1, &args, 10)) != 1 {
+    return Err(317);
+  }
+  // 拒否: 切り詰め・未知の版・余分な末尾
+  if !truncations_all_rejected_q(&img) {
+    return Err(318);
+  }
+  let mut ver2 = img.clone();
+  ver2.set(4, 50);
+  if qcode(&qload(&ver2)) != 1 {
+    return Err(319);
+  }
+  let mut trail = img.clone();
+  trail.push(7);
+  if qcode(&qload(&trail)) != 3 {
+    return Err(320);
+  }
+  return Ok(true);
+}
+
+fn test_request_fields() -> Result<Bool, Int>
+  intent "要求簿の像: 欄の不正・重複・不整合・next_id の拒否"
+  requires none
+  ensures none
+  effects none
+{
+  let d = digest_of(100);
+  let ok1 = good_qitem(1);
+  if qcode(&qload(&qimg(2, 1, &ok1))) != 0 {
+    return Err(400);
+  }
+  let mut two = good_qitem(1);
+  two.extend(&good_qitem(2));
+  if qcode(&qload(&qimg(3, 2, &two))) != 0 {
+    return Err(401);
+  }
+  // 同じ id の要求の重複
+  let mut dup = good_qitem(1);
+  dup.extend(&good_qitem(1));
+  if qcode(&qload(&qimg(3, 2, &dup))) != 5 {
+    return Err(402);
+  }
+  // next_id が既存 id 以下
+  if qcode(&qload(&qimg(1, 1, &ok1))) != 8 {
+    return Err(403);
+  }
+  if qcode(&qload(&qimg(2, 2, &two))) != 8 {
+    return Err(404);
+  }
+  if qcode(&qload(&qimg(0, 0, &Bytes.new()))) != 8 {
+    return Err(405);
+  }
+  if qcode(&qload(&qimg(4294967297, 0, &Bytes.new()))) != 8 {
+    return Err(406);
+  }
+  if qcode(&qload(&qimg(4294967296, 0, &Bytes.new()))) != 0 {
+    return Err(407);
+  }
+  // 待ちなのに決定者がある／決定済みなのに決定者が空／決定者 = 行為者
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 0, &"alice")))) != 6 {
+    return Err(408);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 1, &"")))) != 6 {
+    return Err(409);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 2, &"")))) != 6 {
+    return Err(410);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 1, &"agent-1")))) != 6 {
+    return Err(411);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 1, &"alice")))) != 0 {
+    return Err(412);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 2, &"alice")))) != 0 {
+    return Err(413);
+  }
+  // 未知の状態・id 0・32 バイトでない digest・負の期限・欄の長さの誤り
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 3, &"alice")))) != 4 {
+    return Err(414);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(0, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 0, &"")))) != 4 {
+    return Err(415);
+  }
+  let short31 = sha256(&one(9)).slice(0, 31).unwrap_or(Bytes.new());
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &short31, &u64b(1000), 0, &"")))) != 4 {
+    return Err(416);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(-1), 0, &"")))) != 4 {
+    return Err(417);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &one(1), &d, &u64b(1000), 0, &"")))) != 4 {
+    return Err(418);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"", &"send_mail", &u32b(1), &d, &u64b(1000), 0, &"")))) != 4 {
+    return Err(419);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &rep(111, 257), &u32b(1), &d, &u64b(1000), 0, &"")))) != 4 {
+    return Err(420);
+  }
+  if qcode(&qload(&qimg(2, 1, &qitem(1, &"agent-1", &"send_mail", &u32b(1), &d, &u64b(1000), 1, &rep(97, 257))))) != 4 {
+    return Err(421);
+  }
+  if !truncations_all_rejected_q(&qimg(3, 2, &two)) {
+    return Err(422);
+  }
+  return Ok(true);
+}
+
+fn test_tag_limits() -> Result<Bool, Int>
+  intent "監査タグの承認者名上限: 232 バイトちょうどは成立し、233 バイトは状態を変えずに拒否する"
+  requires none
+  ensures none
+  effects random
+{
+  let args = "dummy-K5B-ARG".as_bytes();
+  let a232 = rep(98, 232);
+  let a233 = rep(98, 233);
+  let a256 = rep(98, 256);
+  let mut q = RequestQueue.new();
+  let mut book = ApprovalBook.new();
+  let mut log = AuditLog.new();
+  let id1 = id_of(q.submit_audited(&mut log, &"agent-1", &"send_mail", 1, &args, 1000));
+  let id2 = id_of(q.submit_audited(&mut log, &"agent-1", &"send_mail", 1, &args, 1000));
+  if id1 != 1 || id2 != 2 {
+    return Err(500);
+  }
+  // 233・256 バイト: BadField。要求簿・承認簿・監査ログが変わらない
+  let qi = q.to_bytes();
+  let bi = book.to_bytes();
+  let li = log.to_bytes();
+  if acall(&q.approve_audited(&mut book, &mut log, id1, &a233, 10)) != 1 {
+    return Err(501);
+  }
+  if acall(&q.approve_audited(&mut book, &mut log, id1, &a256, 10)) != 1 {
+    return Err(502);
+  }
+  if rjcall(&q.reject_audited(&mut log, id1, &a233)) != 1 {
+    return Err(503);
+  }
+  if rjcall(&q.reject_audited(&mut log, id1, &a256)) != 1 {
+    return Err(504);
+  }
+  if q.to_bytes() != qi || book.to_bytes() != bi || log.to_bytes() != li {
+    return Err(505);
+  }
+  // 232 バイト: 許可・却下とも成立し、タグが記録される
+  if acall(&q.approve_audited(&mut book, &mut log, id1, &a232, 10)) != 0 {
+    return Err(506);
+  }
+  if rjcall(&q.reject_audited(&mut log, id2, &a232)) != 0 {
+    return Err(507);
+  }
+  let mut want1 = "req:1:approved:".as_bytes();
+  want1.extend(&a232.as_bytes());
+  let mut want2 = "req:2:rejected:".as_bytes();
+  want2.extend(&a232.as_bytes());
+  let limg = log.to_bytes();
+  if !contains_sub(&limg, &want1) || !contains_sub(&limg, &want2) || log.len() != 4 || !log.is_intact() {
+    return Err(508);
+  }
+  // 承認者名に ':' を含んでもタグ形式は一意に読める（最初の 3 つの ':' で区切る）
+  let mut q2 = RequestQueue.new();
+  let mut book2 = ApprovalBook.new();
+  let mut log2 = AuditLog.new();
+  let i1 = id_of(q2.submit_audited(&mut log2, &"agent-1", &"send_mail", 1, &args, 1000));
+  if acall(&q2.approve_audited(&mut book2, &mut log2, i1, &"ops:team:lead", 10)) != 0 {
+    return Err(509);
+  }
+  if !contains_sub(&log2.to_bytes(), &"req:1:approved:ops:team:lead".as_bytes()) {
+    return Err(510);
+  }
+  // 非監査経路の承認者名の上限は従来どおり 256 バイト（K4b の挙動を変えない）
+  let mut q3 = RequestQueue.new();
+  let mut book3 = ApprovalBook.new();
+  let r3 = q3.submit(&"agent-1", &"send_mail", 1, &args, 1000).map_err(|e| 511)?;
+  match q3.approve(&mut book3, r3.request_id, &a256, 10) {
+    Ok(v) => {}
+    Err(e) => {
+      return Err(512);
+    }
+  }
+  return Ok(true);
+}
+
+fn test_large_ids() -> Result<Bool, Int>
+  intent "要求番号が 10 桁でも、232 バイトの承認者名でタグが 256 バイトに収まる。番号が尽きたら登録を拒否する"
+  requires none
+  ensures none
+  effects random
+{
+  let args = "dummy-K5B-ARG".as_bytes();
+  let a232 = rep(99, 232);
+  let a233 = rep(99, 233);
+  // next_id = 4294967290（10 桁）の空の要求簿を復元
+  let mut q = queue_of(&qimg(4294967290, 0, &Bytes.new()));
+  let mut book = ApprovalBook.new();
+  let mut log = AuditLog.new();
+  let id1 = id_of(q.submit_audited(&mut log, &"agent-1", &"send_mail", 1, &args, 1000));
+  if id1 != 4294967290 {
+    return Err(600);
+  }
+  let qi = q.to_bytes();
+  let bi = book.to_bytes();
+  let li = log.to_bytes();
+  if acall(&q.approve_audited(&mut book, &mut log, id1, &a233, 10)) != 1 || q.to_bytes() != qi || book.to_bytes() != bi || log.to_bytes() != li {
+    return Err(601);
+  }
+  if acall(&q.approve_audited(&mut book, &mut log, id1, &a232, 10)) != 0 {
+    return Err(602);
+  }
+  let mut want = "req:4294967290:approved:".as_bytes();
+  want.extend(&a232.as_bytes());
+  if want.byte_len() != 256 || !contains_sub(&log.to_bytes(), &want) {
+    return Err(603);
+  }
+  // 最後の番号 4294967295: 登録でき、許可・却下もできる。その後は登録できず、何も変えない
+  let mut q2 = queue_of(&qimg(4294967295, 0, &Bytes.new()));
+  let mut book2 = ApprovalBook.new();
+  let mut log2 = AuditLog.new();
+  let last = id_of(q2.submit_audited(&mut log2, &"agent-1", &"send_mail", 1, &args, 1000));
+  if last != 4294967295 {
+    return Err(604);
+  }
+  if rjcall(&q2.reject_audited(&mut log2, last, &a232)) != 0 {
+    return Err(605);
+  }
+  let q2i = q2.to_bytes();
+  let l2i = log2.to_bytes();
+  if scall(&q2.submit_audited(&mut log2, &"agent-1", &"send_mail", 1, &args, 1000)) != 1 {
+    return Err(606);
+  }
+  if q2.to_bytes() != q2i || log2.to_bytes() != l2i {
+    return Err(607);
+  }
+  match q2.submit(&"agent-1", &"send_mail", 1, &args, 1000) {
+    Ok(v) => {
+      return Err(608);
+    }
+    Err(e) => {}
+  }
+  if q2.to_bytes() != q2i {
+    return Err(609);
+  }
+  // 番号が尽きた後の像も往復できる（next_id = 4294967296）
+  if qcode(&qload(&q2i)) != 0 || queue_of(&q2i).to_bytes() != q2i {
+    return Err(610);
+  }
+  return Ok(true);
+}
+
+fn test_files(base: &Path) -> Result<Bool, Int>
+  intent "ファイル保存: 0600・原子的置換・再起動後の保証（単回使用・再決定禁止・監査接続）・読めないパスの拒否"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let args = "dummy-K5B-FILE-ARG-123".as_bytes();
+  let bpath = base.join(&"book.kapb");
+  let qpath = base.join(&"queue.kreq");
+  let lpath = base.join(&"audit.kaud");
+  let mut q = RequestQueue.new();
+  let mut book = ApprovalBook.new();
+  let mut log = AuditLog.new();
+  let id1 = id_of(q.submit_audited(&mut log, &"agent-1", &"send_mail", 1, &args, 1000));
+  let id2 = id_of(q.submit_audited(&mut log, &"agent-1", &"refund", 2, &args, 1000));
+  let tok = token_of(q.approve_audited(&mut book, &mut log, id1, &"alice", 10));
+  if tok.byte_len() != 32 {
+    return Err(700);
+  }
+  book.save_file(&bpath).map_err(|e| 701)?;
+  q.save_file(&qpath).map_err(|e| 702)?;
+  log.save_file(&lpath).map_err(|e| 703)?;
+  if file_mode_of(&bpath)? != 384 || file_mode_of(&qpath)? != 384 {
+    return Err(704);
+  }
+  if has_tmp_files(&base)? {
+    return Err(705);
+  }
+  // ファイルにトークン・生の引数が含まれない
+  let braw = fs.read_bytes(&bpath, 1048576).map_err(|e| 706)?;
+  let qraw = fs.read_bytes(&qpath, 1048576).map_err(|e| 707)?;
+  if braw != book.to_bytes() || qraw != q.to_bytes() {
+    return Err(708);
+  }
+  if contains_sub(&braw, &tok) || contains_sub(&braw, &args) || contains_sub(&qraw, &args) || contains_sub(&qraw, &tok) {
+    return Err(709);
+  }
+  // 「再起動」: ファイルから復元して続きを行う
+  let mut book2 = ApprovalBook.load_file(&bpath).map_err(|e| 710)?;
+  let mut q2 = RequestQueue.load_file(&qpath).map_err(|e| 711)?;
+  let mut log2 = AuditLog.load_file(&lpath).map_err(|e| 712)?;
+  if book2.to_bytes() != book.to_bytes() || q2.to_bytes() != q.to_bytes() || log2.head() != log.head() {
+    return Err(713);
+  }
+  // 決定済みは再決定できず、待ちは決定できる
+  if acall(&q2.approve_audited(&mut book2, &mut log2, id1, &"alice", 10)) != 3 {
+    return Err(714);
+  }
+  if acall(&q2.approve_audited(&mut book2, &mut log2, id2, &"agent-1", 10)) != 5 {
+    return Err(715);
+  }
+  // 承認は復元後も 1 回だけ使え、内容のすり替えと期限切れは弾かれる
+  if rcode(&book2.redeem(&tok, &"agent-1", &"send_mail", 1, &"other".as_bytes(), 10)) != 4 {
+    return Err(716);
+  }
+  if rcode(&book2.redeem(&tok, &"agent-1", &"send_mail", 1, &args, 1000)) != 3 {
+    return Err(717);
+  }
+  if rcode(&book2.redeem(&tok, &"agent-1", &"send_mail", 1, &args, 10)) != 0 {
+    return Err(718);
+  }
+  // 使用済みの状態を保存し直して再度復元しても、再使用できない
+  book2.save_file(&bpath).map_err(|e| 719)?;
+  let mut book3 = ApprovalBook.load_file(&bpath).map_err(|e| 720)?;
+  if rcode(&book3.redeem(&tok, &"agent-1", &"send_mail", 1, &args, 10)) != 2 {
+    return Err(721);
+  }
+  // 復元した要求簿・承認簿・監査ログで許可・却下ができ、保存し直せる
+  if rjcall(&q2.reject_audited(&mut log2, id2, &"alice")) != 0 {
+    return Err(722);
+  }
+  q2.save_file(&qpath).map_err(|e| 723)?;
+  log2.save_file(&lpath).map_err(|e| 724)?;
+  let q3 = RequestQueue.load_file(&qpath).map_err(|e| 725)?;
+  if q3.pending().len() != 0 || q3.len() != 2 {
+    return Err(726);
+  }
+  if has_tmp_files(&base)? {
+    return Err(727);
+  }
+  // 存在しないファイル・ディレクトリ・壊れたファイルは理由付きで拒否する（空の簿にはしない）
+  let missing = base.join(&"no-such-file");
+  if acode(&ApprovalBook.load_file(&missing)) != 7 || qcode(&RequestQueue.load_file(&missing)) != 7 {
+    return Err(728);
+  }
+  if acode(&ApprovalBook.load_file(&base)) != 7 || qcode(&RequestQueue.load_file(&base)) != 7 {
+    return Err(729);
+  }
+  let gpath = base.join(&"garbage.bin");
+  write_garbage(&gpath)?;
+  if acode(&ApprovalBook.load_file(&gpath)) != 1 || qcode(&RequestQueue.load_file(&gpath)) != 1 {
+    return Err(730);
+  }
+  // 改変した像のファイルは、保存済みの正しいファイルを壊さず、読み込みで拒否される
+  let mut cut = braw.clone();
+  cut.push(0);
+  let cpath = base.join(&"trailing.kapb");
+  write_bytes(&cpath, &cut)?;
+  if acode(&ApprovalBook.load_file(&cpath)) != 3 {
+    return Err(731);
+  }
+  // 読めないパスへの保存は理由付きで失敗し、既存ファイルを壊さない
+  let badsave = base.join(&"no-such-dir").join(&"book.kapb");
+  match book.save_file(&badsave) {
+    Ok(u) => {
+      return Err(732);
+    }
+    Err(e) => {
+      match e {
+        ApprovalImageError.Io => {}
+        _ => {
+          return Err(733);
+        }
+      }
+    }
+  }
+  match q.save_file(&badsave) {
+    Ok(u) => {
+      return Err(734);
+    }
+    Err(e) => {
+      match e {
+        RequestImageError.Io => {}
+        _ => {
+          return Err(735);
+        }
+      }
+    }
+  }
+  return Ok(true);
+}
+
+fn write_garbage(p: &Path) -> Result<Bool, Int>
+  intent "壊れたファイル（像でないバイト列）を書く"
+  requires none
+  ensures none
+  effects fs
+{
+  write_bytes(&p, &"not-a-kura-image".as_bytes())?;
+  return Ok(true);
+}
+
+fn write_bytes(p: &Path, data: &Bytes) -> Result<Bool, Int>
+  intent "試験用に生のバイト列をファイルへ書く"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(false).write(true).create_new(true).follow_symlinks(false);
+  let mut f = opts.open(&p).map_err(|e| 920)?;
+  f.write_all(&data).map_err(|e| 921)?;
+  f.close().map_err(|e| 922)?;
+  return Ok(true);
+}
+
+fn run() -> Result<Int, Int>
+  intent "K5b の全検査を順に実行し、失敗した検査番号を Err で返す"
+  requires none
+  ensures none
+  effects env, fs, random
+{
+  let dir_str = env.get(&"KURA_TEST_DIR").ok_or(10)?;
+  let base = Path.new(&dir_str);
+  test_approval_image()?;
+  test_approval_fields()?;
+  test_request_image()?;
+  test_request_fields()?;
+  test_tag_limits()?;
+  test_large_ids()?;
+  test_files(&base)?;
+  return Ok(0);
+}
+
+pub fn main() -> Int
+  intent "Kura K5b 承認簿・要求簿の永続の試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects env, fs, random
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}

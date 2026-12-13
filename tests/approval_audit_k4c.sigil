@@ -500,7 +500,7 @@ pub fn main() -> Int
     return 35;
   }
 
-  // 9. 承認欄の長さ超過で監査追記が弾かれる場合も状態を変えない
+  // 9. 承認者名が監査タグの上限（K5b: 承認者名 232 バイト）を超える場合は、状態を変える前に BadField で弾かれ、何も変わらない（K5b 前は AuditFailed だった）
   let mut log_unbounded = AuditLog.new();
   let mut q_tag = RequestQueue.new();
   let mut book_tag = ApprovalBook.new();
@@ -511,7 +511,7 @@ pub fn main() -> Int
   let b_t_img = book_tag.image();
   let l_t_img = log_unbounded.to_bytes();
   let long_approver = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-  if akind(&q_tag.approve_audited(&mut book_tag, &mut log_unbounded, 1, &long_approver, 10)) != 7 {
+  if akind(&q_tag.approve_audited(&mut book_tag, &mut log_unbounded, 1, &long_approver, 10)) != 1 {
     return 37;
   }
   if q_tag.image() != q_t_img || book_tag.len() != 0 || book_tag.image() != b_t_img || log_unbounded.len() != 1 || log_unbounded.to_bytes() != l_t_img {
