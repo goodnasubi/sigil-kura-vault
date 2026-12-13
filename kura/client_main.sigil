@@ -1,0 +1,78 @@
+module kura.client_main
+  targets server
+  trust none
+
+use kura.client.needs_input;
+use kura.client.run_client;
+
+// Kura K8a: エージェント向けクライアントの実行ファイル入口。
+// 使い方: kura-client [127.0.0.1] <ポート> call <行為者> <操作> <宛先> <メソッド> <パス>   # 標準入力の行が依頼の引数
+//         kura-client [127.0.0.1] <ポート> requests | status <要求番号> | audit
+// 資格ファイル・状態ファイル・鍵ファイルは扱わない（ファイルを開かない）。登録・決定・秘密読み出しのコマンドは存在しない。
+// 応答本体はそのまま標準出力へ出し、終了コードで成功（0）・拒否または失敗（1）・使い方の誤り（2）を区別する。
+
+fn read_input() -> List<String>
+  intent "標準入力を行ごとにすべて読む（依頼の引数をコマンド引数に残さないため）"
+  requires none
+  ensures none
+  effects console
+{
+  let mut lines = List.new();
+  let mut more = true;
+  while more {
+    match console.read_line() {
+      Option.Some(line) => {
+        lines.push(line);
+      }
+      Option.None => {
+        more = false;
+      }
+    }
+  }
+  return lines;
+}
+
+fn print_body(b: &Bytes)
+  intent "応答本体をそのまま出す（末尾の LF 1 つは console.log が補う）。UTF-8 でなければ語 non_utf8 と長さ"
+  requires none
+  ensures none
+  effects console
+{
+  let mut n = b.byte_len();
+  if n > 0 && b.get(n - 1).unwrap_or(0) == 10 {
+    n = n - 1;
+  }
+  match b.slice(0, n) {
+    Ok(trimmed) => {
+      match trimmed.to_string_utf8() {
+        Ok(t) => {
+          console.log(&t);
+        }
+        Err(e) => {
+          console.log(&"non_utf8");
+          console.log(&b.byte_len());
+        }
+      }
+    }
+    Err(e) => {
+      console.log(&"non_utf8");
+    }
+  }
+}
+
+pub fn main() -> Int
+  intent "エージェント向けクライアント（コマンドを 1 つ実行し、応答を出力して終了コードで合否を返す）"
+  requires none
+  ensures none
+  effects clock, console, env, net.client, process, task.spawn, task.suspend
+{
+  let args = env.args();
+  let mut input = List.new();
+  if needs_input(&args) {
+    input = read_input();
+  }
+  let r = run_client(&args, &input);
+  print_body(&r.body);
+  process.exit(r.code);
+  return r.code;
+}
