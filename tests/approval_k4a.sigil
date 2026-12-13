@@ -1,0 +1,293 @@
+module tests.approval_k4a
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.approval.ApprovalError;
+use kura.gate.Gate;
+use kura.gate.GateError;
+use kura.gate.op_spec;
+use kura.gate.request;
+use kura.vault.Vault;
+
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+
+fn kek() -> Secret
+  intent "試験用の KEK（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 1);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn akind(r: &Result<String, ApprovalError>) -> Int
+  intent "承認の結果の種類（0 = 成功、1 = BadField、2 = SelfApproval、3 = Random、4 = Unknown、5 = Used、6 = Expired、7 = Mismatch）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(s) => 0,
+    Err(e) => match e {
+      ApprovalError.BadField => 1,
+      ApprovalError.SelfApproval => 2,
+      ApprovalError.Random => 3,
+      ApprovalError.Unknown => 4,
+      ApprovalError.Used => 5,
+      ApprovalError.Expired => 6,
+      ApprovalError.Mismatch => 7,
+    },
+  };
+}
+
+fn issue_kind(r: &Result<Bytes, ApprovalError>) -> Int
+  intent "発行の結果の種類（0 = 成功、1 = BadField、2 = SelfApproval、9 = その他）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(b) => 0,
+    Err(e) => match e {
+      ApprovalError.BadField => 1,
+      ApprovalError.SelfApproval => 2,
+      _ => 9,
+    },
+  };
+}
+
+fn gkind(r: &Result<Bytes, GateError>) -> Int
+  intent "ゲートの結果の種類（0 = 許可、4 = NeedsApproval、5 = OverLimit、6 = NoSecret、その他 = 99）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(b) => 0,
+    Err(e) => match e {
+      GateError.NeedsApproval => 4,
+      GateError.OverLimit => 5,
+      GateError.NoSecret => 6,
+      _ => 99,
+    },
+  };
+}
+
+fn token_of(r: Result<Bytes, ApprovalError>) -> Bytes
+  intent "発行の結果からトークンを取り出す（失敗なら空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(b) => b,
+    Err(e) => Bytes.new(),
+  };
+}
+
+pub fn main() -> Int
+  intent "Kura K4a の承認の核と操作ゲートへの接続の試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects random
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
+
+fn run() -> Result<Int, Int>
+  intent "検査を順に実行し、最初に失敗した検査の番号を Err で返す"
+  requires none
+  ensures none
+  effects random
+{
+  let args = "dummy-ARG-0123".as_bytes();
+  let other = "dummy-ARG-9999".as_bytes();
+
+  // 発行: 欄の不正・自己承認は発行しない
+  let mut b = ApprovalBook.new();
+  if issue_kind(&b.issue(&"alice", &"agent-1", &"refund", 1, &args, 1000)) != 0 {
+    return Err(1);
+  }
+  if issue_kind(&b.issue(&"agent-1", &"agent-1", &"refund", 1, &args, 1000)) != 2 {
+    return Err(2);
+  }
+  if issue_kind(&b.issue(&"", &"agent-1", &"refund", 1, &args, 1000)) != 1 {
+    return Err(3);
+  }
+  if issue_kind(&b.issue(&"alice", &"agent-1", &"refund", 1, &args, -1)) != 1 {
+    return Err(4);
+  }
+  if issue_kind(&b.issue(&"alice", &"agent-1", &"refund", 4294967296, &args, 1000)) != 1 {
+    return Err(5);
+  }
+  if b.len() != 1 {
+    return Err(6);
+  }
+
+  // 使用: 内容が合えば承認者の名前が返り、2 回目は使えない
+  let t = token_of(b.issue(&"alice", &"agent-1", &"refund", 1, &args, 1000));
+  if t.byte_len() != 32 {
+    return Err(7);
+  }
+  // 内容の不一致は使えず、消費もしない
+  if akind(&b.redeem(&t, &"agent-2", &"refund", 1, &args, 10)) != 7 {
+    return Err(8);
+  }
+  if akind(&b.redeem(&t, &"agent-1", &"other", 1, &args, 10)) != 7 {
+    return Err(9);
+  }
+  if akind(&b.redeem(&t, &"agent-1", &"refund", 2, &args, 10)) != 7 {
+    return Err(10);
+  }
+  if akind(&b.redeem(&t, &"agent-1", &"refund", 1, &other, 10)) != 7 {
+    return Err(11);
+  }
+  // 期限切れ（now が期限以上）
+  if akind(&b.redeem(&t, &"agent-1", &"refund", 1, &args, 1000)) != 6 {
+    return Err(12);
+  }
+  match b.redeem(&t, &"agent-1", &"refund", 1, &args, 999) {
+    Ok(who) => {
+      if who != "alice" {
+        return Err(13);
+      }
+    }
+    Err(e) => {
+      return Err(14);
+    }
+  }
+  if akind(&b.redeem(&t, &"agent-1", &"refund", 1, &args, 10)) != 5 {
+    return Err(15);
+  }
+  // 不明なトークンと空のトークン
+  if akind(&b.redeem(&"0123456789abcdef0123456789abcdef".as_bytes(), &"agent-1", &"refund", 1, &args, 10)) != 4 {
+    return Err(16);
+  }
+  if akind(&b.redeem(&Bytes.new(), &"agent-1", &"refund", 1, &args, 10)) != 4 {
+    return Err(17);
+  }
+  // 簿の像にトークン自体は現れない
+  if contains_sub(&b.image(), &t) {
+    return Err(18);
+  }
+
+  // 操作ゲートへの接続
+  let mut v = Vault.new(kek()).map_err(|e| 20)?;
+  v.put(&"api/pay", Secret.from_bytes("dummy-secret-PLAINTEXT-0123456789".as_bytes())).map_err(|e| 21)?;
+  let mut g = Gate.new();
+  if !g.add_op(op_spec(&"refund", 1, &"api.example.test", &"POST", &"/v1/refund", &"api/pay", 2, true)) {
+    return Err(22);
+  }
+  if !g.add_op(op_spec(&"sign", 1, &"api.example.test", &"POST", &"/v1/charge", &"api/pay", 5, false)) {
+    return Err(23);
+  }
+  if !g.add_op(op_spec(&"lost", 1, &"api.example.test", &"POST", &"/v1/x", &"api/missing", 5, true)) {
+    return Err(24);
+  }
+  let r_refund = request(&"agent-1", &"refund", &"api.example.test", &"POST", &"/v1/refund", &args);
+  let mut book = ApprovalBook.new();
+
+  // 承認なし・不明なトークンは拒否
+  if gkind(&g.run(&v, &r_refund)) != 4 {
+    return Err(25);
+  }
+  if gkind(&g.run_approved(&v, &r_refund, &mut book, &"0123456789abcdef0123456789abcdef".as_bytes(), 10)) != 4 {
+    return Err(26);
+  }
+  if g.audit_len() != 2 {
+    return Err(27);
+  }
+
+  // 別の引数・別の操作・期限切れの承認は拒否し、本物の承認は消費されない
+  let t1 = token_of(book.issue(&"alice", &"agent-1", &"refund", 1, &args, 1000));
+  let r_other = request(&"agent-1", &"refund", &"api.example.test", &"POST", &"/v1/refund", &other);
+  if gkind(&g.run_approved(&v, &r_other, &mut book, &t1, 10)) != 4 {
+    return Err(28);
+  }
+  if gkind(&g.run_approved(&v, &r_refund, &mut book, &t1, 1000)) != 4 {
+    return Err(29);
+  }
+  let r_sign = request(&"agent-1", &"sign", &"api.example.test", &"POST", &"/v1/charge", &args);
+  if gkind(&g.run_approved(&v, &r_sign, &mut book, &t1, 10)) != 0 {
+    return Err(30);
+  }
+  // 承認が要らない操作は、承認を使わない（t1 は残る）
+
+  // 有効な承認で実行でき、承認者が監査に残り、2 回目（同じトークン）は拒否される
+  if gkind(&g.run_approved(&v, &r_refund, &mut book, &t1, 10)) != 0 {
+    return Err(31);
+  }
+  if !contains_sub(&g.audit_bytes(), &"alice".as_bytes()) {
+    return Err(32);
+  }
+  match g.calls(&"refund") {
+    Some(n) => {
+      if n != 1 {
+        return Err(33);
+      }
+    }
+    None => {
+      return Err(34);
+    }
+  }
+  if gkind(&g.run_approved(&v, &r_refund, &mut book, &t1, 10)) != 4 {
+    return Err(35);
+  }
+
+  // 上限（2 回）に達するまで承認で実行でき、達したあとは、承認を使う前に拒否する（承認は消費されない）
+  let t2 = token_of(book.issue(&"alice", &"agent-1", &"refund", 1, &args, 1000));
+  if gkind(&g.run_approved(&v, &r_refund, &mut book, &t2, 10)) != 0 {
+    return Err(36);
+  }
+  let t4 = token_of(book.issue(&"alice", &"agent-1", &"refund", 1, &args, 1000));
+  if gkind(&g.run_approved(&v, &r_refund, &mut book, &t4, 10)) != 5 {
+    return Err(37);
+  }
+  if akind(&book.redeem(&t4, &"agent-1", &"refund", 1, &args, 10)) != 0 {
+    return Err(40);
+  }
+  // 秘密が無いときも、承認を使う前に拒否する
+  let r_lost = request(&"agent-1", &"lost", &"api.example.test", &"POST", &"/v1/x", &args);
+  let t3 = token_of(book.issue(&"alice", &"agent-1", &"lost", 1, &args, 1000));
+  if gkind(&g.run_approved(&v, &r_lost, &mut book, &t3, 10)) != 6 {
+    return Err(38);
+  }
+  if akind(&book.redeem(&t3, &"agent-1", &"lost", 1, &args, 10)) != 0 {
+    return Err(39);
+  }
+  return Err(0);
+}
