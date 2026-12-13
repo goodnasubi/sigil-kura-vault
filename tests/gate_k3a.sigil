@@ -1,0 +1,258 @@
+module tests.gate_k3a
+  targets server
+  trust none
+
+use kura.gate.Gate;
+use kura.gate.GateError;
+use kura.gate.op_spec;
+use kura.gate.request;
+use kura.vault.Vault;
+
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+
+fn kek() -> Secret
+  intent "試験用の KEK（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 1);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn plain() -> Bytes
+  intent "試験用のダミー秘密（本物ではない）。監査ログの像に現れてはならない"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-secret-PLAINTEXT-0123456789".as_bytes();
+}
+
+fn arg_plain() -> Bytes
+  intent "試験用のダミー引数（本物ではない）。監査ログの像に現れてはならない"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-ARG-PLAINTEXT-0123456789".as_bytes();
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn kind(r: &Result<Bytes, GateError>) -> Int
+  intent "結果の種類（0 = 許可、1 = BadRequest、2 = UnknownOp、3 = Destination、4 = NeedsApproval、5 = OverLimit、6 = NoSecret、7 = AuditFailed、8 = ExecFailed）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(b) => 0,
+    Err(e) => match e {
+      GateError.BadRequest => 1,
+      GateError.UnknownOp => 2,
+      GateError.Destination => 3,
+      GateError.NeedsApproval => 4,
+      GateError.OverLimit => 5,
+      GateError.NoSecret => 6,
+      GateError.AuditFailed => 7,
+      GateError.ExecFailed => 8,
+    },
+  };
+}
+
+pub fn main() -> Int
+  intent "Kura K3a の操作ゲートの試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects random
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
+
+fn run() -> Result<Int, Int>
+  intent "検査を順に実行し、最初に失敗した検査の番号を Err で返す"
+  requires none
+  ensures none
+  effects random
+{
+  let mut v = Vault.new(kek()).map_err(|e| 1)?;
+  v.put(&"api/pay", Secret.from_bytes(plain())).map_err(|e| 2)?;
+  let args = arg_plain();
+  let expect = hmac_sha256(&Secret.from_bytes(plain()), &args).expose();
+
+  let mut g = Gate.new();
+  // 仕様の登録: 正しいものは入り、同名・欄不足・負の上限は入らない
+  if !g.add_op(op_spec(&"sign", 1, &"api.example.test", &"POST", &"/v1/charge", &"api/pay", 2, false)) {
+    return Err(3);
+  }
+  if g.add_op(op_spec(&"sign", 1, &"api.example.test", &"POST", &"/v1/charge", &"api/pay", 2, false)) {
+    return Err(4);
+  }
+  if g.add_op(op_spec(&"", 1, &"api.example.test", &"POST", &"/v1/charge", &"api/pay", 2, false)) {
+    return Err(5);
+  }
+  if g.add_op(op_spec(&"neg", 1, &"api.example.test", &"POST", &"/v1/charge", &"api/pay", -1, false)) {
+    return Err(6);
+  }
+  if !g.add_op(op_spec(&"refund", 1, &"api.example.test", &"POST", &"/v1/refund", &"api/pay", 5, true)) {
+    return Err(7);
+  }
+  if !g.add_op(op_spec(&"lost", 1, &"api.example.test", &"POST", &"/v1/x", &"api/missing", 5, false)) {
+    return Err(8);
+  }
+  if !g.add_op(op_spec(&"hugever", 4294967296, &"api.example.test", &"POST", &"/v1/y", &"api/pay", 5, false)) {
+    return Err(9);
+  }
+
+  // 許可: 実行の結果は、保管庫の秘密で独立に計算した認証子と一致する。実行前に 1 件記録される
+  let ok = g.run(&v, &request(&"agent-1", &"sign", &"api.example.test", &"POST", &"/v1/charge", &args));
+  if kind(&ok) != 0 {
+    return Err(10);
+  }
+  match ok {
+    Ok(m) => {
+      if m != expect {
+        return Err(11);
+      }
+    }
+    Err(e) => {
+      return Err(12);
+    }
+  }
+  if g.audit_len() != 1 {
+    return Err(13);
+  }
+
+  // 拒否: それぞれの理由で実行されず、拒否も記録される
+  let unknown = g.run(&v, &request(&"agent-1", &"nope", &"api.example.test", &"POST", &"/v1/charge", &args));
+  if kind(&unknown) != 2 {
+    return Err(14);
+  }
+  let host = g.run(&v, &request(&"agent-1", &"sign", &"evil.example.test", &"POST", &"/v1/charge", &args));
+  if kind(&host) != 3 {
+    return Err(15);
+  }
+  let method = g.run(&v, &request(&"agent-1", &"sign", &"api.example.test", &"GET", &"/v1/charge", &args));
+  if kind(&method) != 3 {
+    return Err(16);
+  }
+  let path = g.run(&v, &request(&"agent-1", &"sign", &"api.example.test", &"POST", &"/v1/other", &args));
+  if kind(&path) != 3 {
+    return Err(17);
+  }
+  let approval = g.run(&v, &request(&"agent-1", &"refund", &"api.example.test", &"POST", &"/v1/refund", &args));
+  if kind(&approval) != 4 {
+    return Err(18);
+  }
+  let nosecret = g.run(&v, &request(&"agent-1", &"lost", &"api.example.test", &"POST", &"/v1/x", &args));
+  if kind(&nosecret) != 6 {
+    return Err(19);
+  }
+  // 1 + 6 件（unknown・host・method・path・approval・nosecret）
+  if g.audit_len() != 7 {
+    return Err(20);
+  }
+  match g.calls(&"refund") {
+    Some(n) => {
+      if n != 0 {
+        return Err(21);
+      }
+    }
+    None => {
+      return Err(22);
+    }
+  }
+
+  // 上限: max_calls = 2 なので、2 回目までが通り、3 回目は拒否される
+  let second = g.run(&v, &request(&"agent-1", &"sign", &"api.example.test", &"POST", &"/v1/charge", &args));
+  if kind(&second) != 0 {
+    return Err(23);
+  }
+  let third = g.run(&v, &request(&"agent-1", &"sign", &"api.example.test", &"POST", &"/v1/charge", &args));
+  if kind(&third) != 5 {
+    return Err(24);
+  }
+  match g.calls(&"sign") {
+    Some(n) => {
+      if n != 2 {
+        return Err(25);
+      }
+    }
+    None => {
+      return Err(26);
+    }
+  }
+
+  // 記録できないときは実行しない: 版が 4 バイトを超える仕様は、監査へ追記できず AuditFailed になり、回数も増えない
+  let before = g.audit_len();
+  let huge = g.run(&v, &request(&"agent-1", &"hugever", &"api.example.test", &"POST", &"/v1/y", &args));
+  if kind(&huge) != 7 {
+    return Err(27);
+  }
+  match g.calls(&"hugever") {
+    Some(n) => {
+      if n != 0 {
+        return Err(28);
+      }
+    }
+    None => {
+      return Err(29);
+    }
+  }
+  if g.audit_len() != before {
+    return Err(30);
+  }
+
+  // 不正な依頼（行為者が空）は記録も実行もしない
+  let bad = g.run(&v, &request(&"", &"sign", &"api.example.test", &"POST", &"/v1/charge", &args));
+  if kind(&bad) != 1 {
+    return Err(31);
+  }
+  if g.audit_len() != before {
+    return Err(32);
+  }
+
+  // 監査の像に、秘密の値も引数の値そのものも現れない。操作名は現れる
+  let img = g.audit_bytes();
+  if contains_sub(&img, &plain()) {
+    return Err(33);
+  }
+  if contains_sub(&img, &args) {
+    return Err(34);
+  }
+  if !contains_sub(&img, &"sign".as_bytes()) {
+    return Err(35);
+  }
+  return Err(0);
+}

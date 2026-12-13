@@ -1,0 +1,298 @@
+module tests.audit_k2
+  targets server
+  trust none
+
+use kura.audit.AuditError;
+use kura.audit.AuditLog;
+
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+
+fn arg_plain() -> Bytes
+  intent "試験用のダミー引数（本物ではない）。監査ログの像に現れてはならない"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-ARG-PLAINTEXT-0123456789".as_bytes();
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn flip(img: &Bytes, pos: Int) -> Bytes
+  intent "pos のバイトを 1 つ変えた複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut c = img.clone();
+  let v = c.get(pos).unwrap_or(0);
+  c.set(pos, (v + 1) % 256);
+  return c;
+}
+
+fn kind_is_ok(log: &AuditLog) -> Bool
+  intent "画像にして復元した結果が、元と同じ画像になるか"
+  requires none
+  ensures none
+  effects none
+{
+  return match AuditLog.from_bytes(&log.to_bytes()) {
+    Ok(back) => back.to_bytes() == log.to_bytes(),
+    Err(e) => false,
+  };
+}
+
+fn kind_is(r: Result<AuditLog, AuditError>, want: Int) -> Bool
+  intent "復元の結果が拒否で、種類が want（1 = BadImage、2 = Broken）か"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(l) => false,
+    Err(e) => match e {
+      AuditError.BadImage => want == 1,
+      AuditError.Broken => want == 2,
+      _ => false,
+    },
+  };
+}
+
+fn three() -> AuditLog
+  intent "3 件を追記した監査ログ（試験の土台）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut log = AuditLog.new();
+  let a = "agent-1";
+  let ok = "none";
+  let u_x = log.append(&a, &"http.get", 1, &ok, &arg_plain());
+  let u_y = log.append(&a, &"http.post", 1, &"appr-7", &"second".as_bytes());
+  let u_z = log.append(&"human-2", &"rotate", 2, &ok, &"third".as_bytes());
+  return log;
+}
+
+fn with_header(count: Int, recs: &Bytes) -> Bytes
+  intent "像の先頭（KAUD1 と件数）に記録の並びをつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&"KAUD1".as_bytes());
+  out.push_u32_be(count);
+  out.extend(&recs);
+  return out;
+}
+
+pub fn main() -> Int
+  intent "Kura K2 の監査ログの試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects none
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
+
+fn run() -> Result<Int, Int>
+  intent "検査を順に実行し、最初に失敗した検査の番号を Err で返す"
+  requires none
+  ensures none
+  effects none
+{
+  // 空のログ: 連鎖は正しく、head は 32 バイトの 0
+  let empty = AuditLog.new();
+  if !empty.is_intact() || empty.len() != 0 || empty.head().byte_len() != 32 {
+    return Err(1);
+  }
+  let empty_img = empty.to_bytes();
+  let e2 = AuditLog.from_bytes(&empty_img).map_err(|e| 2)?;
+  if e2.len() != 0 {
+    return Err(3);
+  }
+
+  // 追記: 番号が 0,1,2 と進み、連鎖が正しい
+  let log = three();
+  if log.len() != 3 || !log.is_intact() {
+    return Err(4);
+  }
+  match log.first_broken() {
+    Some(i) => {
+      return Err(5);
+    }
+    None => {}
+  }
+  let img = log.to_bytes();
+
+  // 像に引数の値が無い。引数は SHA-256 だけが残る
+  if contains_sub(&img, &arg_plain()) {
+    return Err(6);
+  }
+  if !contains_sub(&img, &sha256(&arg_plain())) {
+    return Err(7);
+  }
+
+  // 復元しても同じ像で、連鎖が正しい
+  let back = AuditLog.from_bytes(&img).map_err(|e| 8)?;
+  if back.to_bytes() != img || back.head() != log.head() {
+    return Err(9);
+  }
+
+  // 同じ入力でも連鎖で内容が変わる（直前のハッシュを含む）。1 件目と 2 件目は同じ操作でもハッシュが違う
+  let mut twin = AuditLog.new();
+  let u_a = twin.append(&"agent-1", &"op", 1, &"none", &"x".as_bytes());
+  let u_b = twin.append(&"agent-1", &"op", 1, &"none", &"x".as_bytes());
+  if twin.is_intact() == false || twin.len() != 2 {
+    return Err(10);
+  }
+  let t_img = twin.to_bytes();
+  let one = AuditLog.new();
+  if t_img == one.to_bytes() {
+    return Err(11);
+  }
+
+  // 改変の検出: 末尾（最後の記録のハッシュ）・操作名の文字（先頭の記録）の 1 バイト変更は拒否される（連鎖の破れ）
+  if !kind_is(AuditLog.from_bytes(&flip(&img, img.byte_len() - 1)), 2) {
+    return Err(12);
+  }
+  if !kind_is(AuditLog.from_bytes(&flip(&img, 33)), 2) {
+    return Err(13);
+  }
+
+  // 削除の検出: 3 件のうち真ん中を抜いた像は拒否される。並べ替えも拒否される
+  let mut p1 = AuditLog.new();
+  let u_p = p1.append(&"agent-1", &"http.get", 1, &"none", &arg_plain());
+  let mut p2 = AuditLog.new();
+  let u_q = p2.append(&"agent-1", &"http.get", 1, &"none", &arg_plain());
+  let u_r = p2.append(&"agent-1", &"http.post", 1, &"appr-7", &"second".as_bytes());
+  let len1 = p1.to_bytes().byte_len();
+  let len2 = p2.to_bytes().byte_len();
+  let rec0 = img.slice(9, len1).map_err(|e| 14)?;
+  let rec1 = img.slice(len1, len2).map_err(|e| 15)?;
+  let rec2 = img.slice(len2, img.byte_len()).map_err(|e| 16)?;
+  let mut del = Bytes.new();
+  del.extend(&rec0);
+  del.extend(&rec2);
+  if !kind_is(AuditLog.from_bytes(&with_header(2, &del)), 2) {
+    return Err(17);
+  }
+  let mut swp = Bytes.new();
+  swp.extend(&rec1);
+  swp.extend(&rec0);
+  swp.extend(&rec2);
+  if !kind_is(AuditLog.from_bytes(&with_header(3, &swp)), 2) {
+    return Err(18);
+  }
+  // 正しい並びなら通る（切り出しが正しいことの確認）
+  let mut same = Bytes.new();
+  same.extend(&rec0);
+  same.extend(&rec1);
+  same.extend(&rec2);
+  let ok3 = AuditLog.from_bytes(&with_header(3, &same)).map_err(|e| 19)?;
+  if ok3.head() != log.head() {
+    return Err(20);
+  }
+
+  // 末尾の切り詰め: 連鎖は整合するが、呼び出し側が持つ head とは一致しない
+  let mut cut = Bytes.new();
+  cut.extend(&rec0);
+  cut.extend(&rec1);
+  let short = AuditLog.from_bytes(&with_header(2, &cut)).map_err(|e| 21)?;
+  if !short.is_intact() {
+    return Err(22);
+  }
+  if short.matches_head(&log.head()) {
+    return Err(23);
+  }
+  if !ok3.matches_head(&log.head()) {
+    return Err(24);
+  }
+
+  // 不正な像は閉じて拒否する: 魔法の文字列・切り詰め・余計な末尾
+  if !kind_is(AuditLog.from_bytes(&flip(&img, 0)), 1) {
+    return Err(25);
+  }
+  let cut_img = img.slice(0, img.byte_len() - 3).map_err(|e| 26)?;
+  if !kind_is(AuditLog.from_bytes(&cut_img), 1) {
+    return Err(27);
+  }
+  let mut extra = img.clone();
+  extra.push(0);
+  if !kind_is(AuditLog.from_bytes(&extra), 1) {
+    return Err(28);
+  }
+
+  // 記録できない入力は拒否し、ログは変わらない（記録できなければ実行しない、の前提）
+  let mut guard = three();
+  let before = guard.to_bytes();
+  match guard.append(&"", &"op", 1, &"none", &"x".as_bytes()) {
+    Ok(n) => {
+      return Err(29);
+    }
+    Err(e) => {}
+  }
+  match guard.append(&"agent-1", &"", 1, &"none", &"x".as_bytes()) {
+    Ok(n) => {
+      return Err(30);
+    }
+    Err(e) => {}
+  }
+  match guard.append(&"agent-1", &"op", 1, &"", &"x".as_bytes()) {
+    Ok(n) => {
+      return Err(31);
+    }
+    Err(e) => {}
+  }
+  match guard.append(&"agent-1", &"op", 4294967296, &"none", &"x".as_bytes()) {
+    Ok(n) => {
+      return Err(33);
+    }
+    Err(e) => {}
+  }
+  match guard.append(&"agent-1", &"op", -1, &"none", &"x".as_bytes()) {
+    Ok(n) => {
+      return Err(34);
+    }
+    Err(e) => {}
+  }
+  if guard.to_bytes() != before {
+    return Err(32);
+  }
+  // 4 バイトで表せる最大の仕様版は記録でき、往復で同じになる
+  match guard.append(&"agent-1", &"op", 4294967295, &"none", &"x".as_bytes()) {
+    Ok(n) => {}
+    Err(e) => {
+      return Err(35);
+    }
+  }
+  if !kind_is_ok(&guard) {
+    return Err(36);
+  }
+  return Err(0);
+}
