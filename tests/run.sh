@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -23,6 +23,8 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/demo_k3b2.sigil
 "$SIGIL" check --root . tests/persistence_k5a.sigil
 "$SIGIL" check --root . tests/persistence_k5b.sigil
+"$SIGIL" check --root . kura/entry.sigil
+"$SIGIL" check --root . tests/entry_k6a.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
@@ -61,7 +63,7 @@ echo "K2 も全て通った"
 echo "== 6. K3a・K3b-2 操作ゲート: 公開 API の面（ADR 0001 決定 2・決定 3）"
 gspec="$("$SIGIL" spec --root . kura/gate.sigil)"
 gmethods="$(printf '%s\n' "$gspec" | sed -n 's/^メソッド \(Gate\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-gwant="Gate.add_op Gate.audit_bytes Gate.audit_len Gate.audit_op_at Gate.call_http Gate.call_http_approved Gate.calls Gate.new Gate.run Gate.run_approved "
+gwant="Gate.add_op Gate.audit_bytes Gate.audit_len Gate.audit_op_at Gate.call_http Gate.call_http_approved Gate.calls Gate.from_bytes Gate.new Gate.run Gate.run_approved Gate.spec_of Gate.to_bytes "
 if [ "$gmethods" != "$gwant" ]; then
   echo "操作ゲートの公開メソッドの集合が想定と違う: [$gmethods] (想定 [$gwant])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さず、監査に記録できない場合に実行しないことを確認して想定を更新すること" >&2
@@ -147,3 +149,23 @@ KURA_TMP_B="$(mktemp -d)"
 trap 'rm -rf "$KURA_TMP" "$KURA_TMP_B"' EXIT
 KURA_TEST_DIR="$KURA_TMP_B" "$SIGIL" --root . --allow random --allow env.get=KURA_TEST_DIR --allow fs.read="$KURA_TMP_B" --allow fs.write="$KURA_TMP_B" tests/persistence_k5b.sigil
 echo "K5b も全て通った"
+
+echo "== 16. K6a 入口の核: 公開 API の面（秘密を読み出す入口が無い。ADR 0001 決定 2）"
+espec="$("$SIGIL" spec --root . kura/entry.sigil)"
+emethods="$(printf '%s\n' "$espec" | sed -n 's/^メソッド \(KuraEntry\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.from_bytes KuraEntry.load_file KuraEntry.put_secret KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.save_file KuraEntry.to_bytes "
+if [ "$emethods" != "$ewant" ]; then
+  echo "入口の公開メソッドの集合が想定と違う: [$emethods] (想定 [$ewant])" >&2
+  echo "新しい公開メソッドを足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
+  exit 1
+fi
+if printf '%s\n' "$espec" | awk '/^(メソッド|関数) .*（公開）/{p=1;next} /^(メソッド|関数|構造体|列挙型) /{p=0} p&&/戻り値:.*(Secret|Held)/{bad=1} END{exit bad?0:1}'; then
+  echo "kura/entry.sigil の公開の戻り値に Secret・承認トークンがある" >&2; exit 1
+fi
+echo "ok: 入口の公開メソッド = $emethods"
+
+echo "== 17. K6a 入口の核: 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+KURA_TMP_C="$(mktemp -d)"
+trap 'rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C"' EXIT
+KURA_TEST_DIR="$KURA_TMP_C" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* --allow fs.read="$KURA_TMP_C" --allow fs.write="$KURA_TMP_C" tests/entry_k6a.sigil
+echo "K6a も全て通った"

@@ -12,6 +12,7 @@ use kura.vault.Vault;
 // - 操作は人間が書く仕様（OpSpec）で定義する。エージェントは仕様にある操作を引数つきで依頼するだけ。
 // - 判定は失敗を閉じる。仕様に無い操作・宛先の不一致・承認が要る操作・上限超過・秘密が無い・監査に記録できない、のいずれも実行しない（ネットワークへも一切出ない）。
 // - 実行の前に監査ログへ追記する（記録できなければ実行しない）。拒否も記録する。実 API 呼び出しでは実行後の結果も監査に残す。引数は SHA-256 だけが残る。
+// - K6a: ゲートの状態（操作の仕様・許可済みの実行回数・監査ログ）の像の保存・復元（to_bytes / from_bytes）。仕様は人間が書く設定で、秘密の値は含まない。
 // - K3a の `run` / `run_approved` は保管庫の `hmac` による最小実行。K3b-2 の `call_http` / `call_http_approved` は保管庫経由で実 HTTP 呼び出しを行い、応答を K3b-1 で検閲して返す。
 
 pub enum GateError {
@@ -26,6 +27,15 @@ pub enum GateError {
   ConnectFailed,
   Timeout,
   BadResponse,
+}
+
+pub enum GateImageError {
+  BadImage,
+  Truncated,
+  TrailingData,
+  BadField,
+  Duplicate,
+  Broken,
 }
 
 pub struct OpSpec {
@@ -229,6 +239,74 @@ fn map_http_err(e: CallError) -> GateError
   };
 }
 
+fn put_field(out: &mut Bytes, b: &Bytes)
+  intent "長さ（4 バイト）付きで 1 欄を書く"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u32_be(b.byte_len());
+  out.extend(&b);
+}
+
+fn u64_field(n: Int) -> Bytes
+  intent "8 バイトの欄の中身を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  b.push_u64_be(n);
+  return b;
+}
+
+struct ImgField {
+  data: Bytes,
+  next: Int,
+}
+
+fn get_field(img: &Bytes, off: Int) -> Result<ImgField, GateImageError>
+  intent "長さ付きの 1 欄を読む（範囲外は切り詰められた像として拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = img.read_u32_be(off).ok_or(GateImageError.Truncated)?;
+  let start = off + 4;
+  if n < 0 || n > img.byte_len() - start {
+    return Err(GateImageError.Truncated);
+  }
+  let d = img.slice(start, start + n).map_err(|e| GateImageError.Truncated)?;
+  return Ok(ImgField { data: d, next: start + n });
+}
+
+fn u64_of(b: &Bytes) -> Result<Int, GateImageError>
+  intent "8 バイトの欄を非負の整数に戻す（負になる値は拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  if b.byte_len() != 8 {
+    return Err(GateImageError.BadField);
+  }
+  let hi = b.read_u32_be(0).ok_or(GateImageError.BadField)?;
+  let lo = b.read_u32_be(4).ok_or(GateImageError.BadField)?;
+  let v = hi << 32 | lo;
+  if v < 0 {
+    return Err(GateImageError.BadField);
+  }
+  return Ok(v);
+}
+
+fn str_of(b: &Bytes) -> Result<String, GateImageError>
+  intent "欄を UTF-8 の文字列に戻す（不正な UTF-8 は拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  return b.to_string_utf8().map_err(|e| GateImageError.BadField);
+}
+
 impl Gate {
   // 範囲: 空のゲート（操作なし）。何も登録しなければ、すべての依頼が UnknownOp で拒否される。
   pub fn new() -> Gate
@@ -421,6 +499,19 @@ impl Gate {
     }
   }
 
+  // 範囲: 名前の操作の仕様の写し（人間が書いた設定。秘密は名前だけで、値は含まない）。無ければ None。
+  pub fn spec_of(self: &Gate, name: &String) -> Option<OpSpec>
+    intent "名前の操作の仕様の写しを返す（秘密の値は含まれない）"
+    requires none
+    ensures none
+    effects none
+  {
+    return match find_op(&self.specs, &name) {
+      Some(i) => Some(spec_at(&self.specs, i)),
+      None => None,
+    };
+  }
+
   // 範囲: 監査ログの記録の数。
   pub fn audit_len(self: &Gate) -> Int
     intent "監査ログの記録の数"
@@ -462,5 +553,105 @@ impl Gate {
       Some(i) => Some(used_at(&self.used, i)),
       None => None,
     };
+  }
+
+  // 範囲: ゲートの状態の像（版つき）を返す。操作の仕様（秘密は名前だけ）・許可済みの実行回数・監査ログの像を持ち、秘密の値・生の引数は含まない。
+  pub fn to_bytes(self: &Gate) -> Bytes
+    intent "ゲートの状態（仕様・実行回数・監査ログ）の像を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = Bytes.new();
+    out.extend(&"KGAT1".as_bytes());
+    out.push_u32_be(self.specs.len());
+    let mut i = 0;
+    while i < self.specs.len() {
+      let sp = spec_at(&self.specs, i);
+      put_field(&mut out, &sp.name.as_bytes());
+      put_field(&mut out, &u64_field(sp.version));
+      put_field(&mut out, &sp.host.as_bytes());
+      put_field(&mut out, &sp.method.as_bytes());
+      put_field(&mut out, &sp.path.as_bytes());
+      put_field(&mut out, &sp.secret.as_bytes());
+      put_field(&mut out, &u64_field(sp.max_calls));
+      let mut ar = Bytes.new();
+      if sp.approval_required {
+        ar.push(1);
+      } else {
+        ar.push(0);
+      }
+      put_field(&mut out, &ar);
+      put_field(&mut out, &u64_field(used_at(&self.used, i)));
+      i = i + 1;
+    }
+    put_field(&mut out, &self.log.to_bytes());
+    return out;
+  }
+
+  // 範囲: 像から復元する。未知の版・切り詰め・余分な末尾・不正な仕様・同名の仕様・実行回数が上限を超える像・壊れた監査ログは拒否する（失敗は閉じる）。
+  pub fn from_bytes(img: &Bytes) -> Result<Gate, GateImageError>
+    intent "像からゲートの状態を復元する（不正な像は理由付きで拒否する）"
+    requires none
+    ensures none
+    effects none
+  {
+    let magic = img.slice(0, 5).map_err(|e| GateImageError.Truncated)?;
+    if magic != "KGAT1".as_bytes() {
+      return Err(GateImageError.BadImage);
+    }
+    let count = img.read_u32_be(5).ok_or(GateImageError.Truncated)?;
+    let mut g = Gate { specs: List.new(), used: List.new(), log: AuditLog.new() };
+    let mut off = 9;
+    let mut k = 0;
+    while k < count {
+      let f_name = get_field(&img, off)?;
+      let f_ver = get_field(&img, f_name.next)?;
+      let f_host = get_field(&img, f_ver.next)?;
+      let f_method = get_field(&img, f_host.next)?;
+      let f_path = get_field(&img, f_method.next)?;
+      let f_secret = get_field(&img, f_path.next)?;
+      let f_max = get_field(&img, f_secret.next)?;
+      let f_ar = get_field(&img, f_max.next)?;
+      let f_used = get_field(&img, f_ar.next)?;
+      let name = str_of(&f_name.data)?;
+      let host = str_of(&f_host.data)?;
+      let method = str_of(&f_method.data)?;
+      let path = str_of(&f_path.data)?;
+      let secret = str_of(&f_secret.data)?;
+      let ver = u64_of(&f_ver.data)?;
+      let max_calls = u64_of(&f_max.data)?;
+      let used = u64_of(&f_used.data)?;
+      if f_ar.data.byte_len() != 1 {
+        return Err(GateImageError.BadField);
+      }
+      let arb = f_ar.data.get(0).unwrap_or(2);
+      let mut approval = false;
+      if arb == 1 {
+        approval = true;
+      } else if arb != 0 {
+        return Err(GateImageError.BadField);
+      }
+      let spec = OpSpec { name: name, version: ver, host: host, method: method, path: path, secret: secret, max_calls: max_calls, approval_required: approval };
+      if !spec_ok(&spec) || used > spec.max_calls {
+        return Err(GateImageError.BadField);
+      }
+      match find_op(&g.specs, &spec.name) {
+        Some(j) => {
+          return Err(GateImageError.Duplicate);
+        }
+        None => {}
+      }
+      g.specs.push(spec);
+      g.used.push(used);
+      off = f_used.next;
+      k = k + 1;
+    }
+    let f_log = get_field(&img, off)?;
+    if f_log.next != img.byte_len() {
+      return Err(GateImageError.TrailingData);
+    }
+    g.log = AuditLog.from_bytes(&f_log.data).map_err(|e| GateImageError.Broken)?;
+    return Ok(g);
   }
 }

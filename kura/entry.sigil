@@ -1,0 +1,630 @@
+module kura.entry
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.approval_request.ApprovalRequest;
+use kura.approval_request.AuditedRequestError;
+use kura.approval_request.RequestQueue;
+use kura.approval_request.RequestStatus;
+use kura.audit.AuditLog;
+use kura.gate.Gate;
+use kura.gate.GateError;
+use kura.gate.OpSpec;
+use kura.gate.Request;
+use kura.http.ApiReply;
+use kura.storage.read_bounded;
+use kura.storage.write_atomic_0600;
+use kura.vault.Vault;
+
+// Kura K6a: 入口の核（ローカル完結の最小ファサード。ADR 0001 決定 2・決定 3・決定 5）。
+// 保管庫（K1）・監査ログ（K2）・操作ゲート（K3）・承認簿（K4a）・要求簿（K4b/K4c）・永続（K5a/K5b）を 1 つの入口 `KuraEntry` に束ねる。
+// - 秘密は書き込みのみ（`put_secret`）。値を読み出す入口は作らない。承認トークンは入口の内部に保持し、呼び出し側へは返さない（像にも含めない）。
+// - 操作の仕様（`register_op`）は人間側の入口。エージェント側の入口（`call`・`requests`・`request_status`）は仕様を作る・変える経路を持たない。同名の仕様は上書きできない。
+// - `call`: 仕様にある操作だけを扱う。承認が不要な操作は代行実行して検閲済みの応答を返し、承認が要る操作は実行せず承認要求として登録して要求番号を返す（同じ内容の待ちがあれば再登録しない）。
+//   承認済みの要求と同じ内容（行為者・操作・仕様の版・引数）で `call` を呼び直すと、保持しているトークンで単回だけ実行する。
+// - `decide`: 承認者が許可・却下する。行為者本人は決定できない。決定は監査ログへ直接追記し、記録できなければ成立させない（K4c）。
+// - 監査は 2 本: 操作の実行と拒否はゲートの監査ログ、承認要求の登録・許可・却下は承認の監査ログ。`audit_summary` は両方の完全性と件数・先頭ハッシュだけを返す。
+// - 永続: 全状態を 1 つの像（`KENT1`）にまとめ、1 回の原子的書き込みで保存する（複数ファイル間の食い違いを作らない）。
+//   復元は全部品を検証し（保管庫は全項目の認証タグまで）、存在しないファイル・読めないパス・壊れた像は理由付きで拒否する（空の状態として黙って成立させない。新規作成は `create` だけ）。
+//   承認トークンは像に含めない。再起動で未使用の承認トークンは失われ、再度の承認要求が要る（失敗は閉じる）。
+// - 範囲外: 常駐サーバーの公開、実サービスへの本番接続、承認の通知・画面、承認者の本人確認（rune-auth）、KEK の運用。
+
+pub enum EntryError {
+  BadRequest,
+  BadSpec,
+  UnknownOp,
+  Destination,
+  OverLimit,
+  NoSecret,
+  AuditFailed,
+  ExecFailed,
+  ConnectFailed,
+  Timeout,
+  BadResponse,
+  NotFound,
+  AlreadyDecided,
+  Expired,
+  SelfApproval,
+  IssueFailed,
+  QueueFailed,
+  VaultFailed,
+  Io,
+  BadImage,
+  Truncated,
+  TrailingData,
+  BadVault,
+  BadGate,
+  BadApprovals,
+  BadRequests,
+  BadAudit,
+}
+
+pub enum CallOutcome {
+  Done(ApiReply),
+  Pending(Int),
+}
+
+pub struct RequestSummary {
+  id: Int,
+  actor: String,
+  op: String,
+  spec_version: Int,
+  status: RequestStatus,
+  decided_by: String,
+  expires_at: Int,
+}
+
+pub struct AuditSummary {
+  gate_len: Int,
+  gate_intact: Bool,
+  gate_head: Bytes,
+  approval_len: Int,
+  approval_intact: Bool,
+  approval_head: Bytes,
+}
+
+pub struct Held {
+  request_id: Int,
+  token: Bytes,
+}
+
+pub struct KuraEntry {
+  vault: Vault,
+  gate: Gate,
+  book: ApprovalBook,
+  queue: RequestQueue,
+  log: AuditLog,
+  held: List<Held>,
+  ttl: Int,
+}
+
+fn map_gate_error(e: GateError) -> EntryError
+  intent "ゲートの拒否・失敗を、秘密・生の引数・内部経路を含まない入口のエラーへ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    GateError.BadRequest => EntryError.BadRequest,
+    GateError.UnknownOp => EntryError.UnknownOp,
+    GateError.Destination => EntryError.Destination,
+    GateError.NeedsApproval => EntryError.QueueFailed,
+    GateError.OverLimit => EntryError.OverLimit,
+    GateError.NoSecret => EntryError.NoSecret,
+    GateError.AuditFailed => EntryError.AuditFailed,
+    GateError.ExecFailed => EntryError.ExecFailed,
+    GateError.ConnectFailed => EntryError.ConnectFailed,
+    GateError.Timeout => EntryError.Timeout,
+    GateError.BadResponse => EntryError.BadResponse,
+  };
+}
+
+fn map_audited_error(e: AuditedRequestError) -> EntryError
+  intent "承認要求の経路の拒否を入口のエラーへ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    AuditedRequestError.BadField => EntryError.BadRequest,
+    AuditedRequestError.NotFound => EntryError.NotFound,
+    AuditedRequestError.AlreadyDecided => EntryError.AlreadyDecided,
+    AuditedRequestError.Expired => EntryError.Expired,
+    AuditedRequestError.SelfApproval => EntryError.SelfApproval,
+    AuditedRequestError.IssueFailed => EntryError.IssueFailed,
+    AuditedRequestError.AuditFailed => EntryError.AuditFailed,
+  };
+}
+
+fn is_status(s: &RequestStatus, want: Int) -> Bool
+  intent "状態が want（0 = 待ち、1 = 許可、2 = 却下）か"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    RequestStatus.Pending => want == 0,
+    RequestStatus.Approved => want == 1,
+    RequestStatus.Rejected => want == 2,
+  };
+}
+
+fn find_request(queue: &RequestQueue, actor: &String, op: &String, version: Int, digest: &Bytes, want: Int) -> Option<Int>
+  intent "行為者・操作・仕様の版・引数の SHA-256 が一致し、状態が want の要求の番号を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let all = queue.all();
+  let mut i = 0;
+  while i < all.len() {
+    match all.get(i) {
+      Some(r) => {
+        if r.actor == actor && r.op == op && r.spec_version == version && r.args_digest == digest && is_status(&r.status, want) {
+          return Some(r.id);
+        }
+      }
+      None => {
+        return None;
+      }
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn find_held_approved(queue: &RequestQueue, held: &List<Held>, actor: &String, op: &String, version: Int, digest: &Bytes) -> Option<Int>
+  intent "行為者・操作・仕様の版・引数の SHA-256 が一致する許可済みの要求のうち、トークンを保持しているものの番号を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let all = queue.all();
+  let mut i = 0;
+  while i < all.len() {
+    match all.get(i) {
+      Some(r) => {
+        if r.actor == actor && r.op == op && r.spec_version == version && r.args_digest == digest && is_status(&r.status, 1) {
+          match held_token(&held, r.id) {
+            Some(t) => {
+              return Some(r.id);
+            }
+            None => {}
+          }
+        }
+      }
+      None => {
+        return None;
+      }
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn held_token(held: &List<Held>, id: Int) -> Option<Bytes>
+  intent "要求番号に対して保持しているトークンを探す（入口の内部だけで使う）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < held.len() {
+    match held.get(i) {
+      Some(h) => {
+        if h.request_id == id {
+          return Some(h.token.clone());
+        }
+      }
+      None => {
+        return None;
+      }
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn drop_held(held: &List<Held>, id: Int) -> List<Held>
+  intent "要求番号のトークンを取り除いた一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < held.len() {
+    match held.get(i) {
+      Some(h) => {
+        if h.request_id != id {
+          out.push(h.clone());
+        }
+      }
+      None => {
+        return out;
+      }
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn token_kept_on(e: &GateError) -> Bool
+  intent "この拒否ではトークンを使っていない（承認の使用より前の拒否）か"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    GateError.BadRequest => true,
+    GateError.UnknownOp => true,
+    GateError.Destination => true,
+    GateError.OverLimit => true,
+    GateError.NoSecret => true,
+    _ => false,
+  };
+}
+
+fn summarize(r: &ApprovalRequest) -> RequestSummary
+  intent "承認要求の要約（秘密・生の引数・引数の SHA-256 も含めない）"
+  requires none
+  ensures none
+  effects none
+{
+  return RequestSummary { id: r.id, actor: r.actor.clone(), op: r.op.clone(), spec_version: r.spec_version, status: r.status.clone(), decided_by: r.decided_by.clone(), expires_at: r.requested_expires_at };
+}
+
+fn put_field(out: &mut Bytes, b: &Bytes)
+  intent "長さ（4 バイト）付きで 1 欄を書く"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u32_be(b.byte_len());
+  out.extend(&b);
+}
+
+struct ImgField {
+  data: Bytes,
+  next: Int,
+}
+
+fn get_field(img: &Bytes, off: Int) -> Result<ImgField, EntryError>
+  intent "長さ付きの 1 欄を読む（範囲外は切り詰められた像として拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = img.read_u32_be(off).ok_or(EntryError.Truncated)?;
+  let start = off + 4;
+  if n < 0 || n > img.byte_len() - start {
+    return Err(EntryError.Truncated);
+  }
+  let d = img.slice(start, start + n).map_err(|e| EntryError.Truncated)?;
+  return Ok(ImgField { data: d, next: start + n });
+}
+
+fn intact(img: &Bytes) -> Bool
+  intent "監査ログの像が復元でき、連鎖が壊れていないか"
+  requires none
+  ensures none
+  effects none
+{
+  return match AuditLog.from_bytes(&img) {
+    Ok(l) => l.is_intact(),
+    Err(e) => false,
+  };
+}
+
+fn head_of(img: &Bytes) -> Bytes
+  intent "監査ログの像から先頭のハッシュを得る（復元できなければ空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match AuditLog.from_bytes(&img) {
+    Ok(l) => l.head(),
+    Err(e) => Bytes.new(),
+  };
+}
+
+impl KuraEntry {
+  // 範囲: 空の入口を新規に作る（新規作成を明示する入口。保存済みの状態を読むときは load_file を使う）。approval_ttl は承認要求の有効秒数（1 以上）。
+  pub fn create(kek: Secret, approval_ttl: Int) -> Result<KuraEntry, EntryError>
+    intent "空の入口を新規に作る"
+    requires none
+    ensures none
+    effects none
+  {
+    if approval_ttl < 1 || approval_ttl > 31536000 {
+      return Err(EntryError.BadRequest);
+    }
+    let vault = Vault.new(kek).map_err(|e| EntryError.VaultFailed)?;
+    return Ok(KuraEntry { vault: vault, gate: Gate.new(), book: ApprovalBook.new(), queue: RequestQueue.new(), log: AuditLog.new(), held: List.new(), ttl: approval_ttl });
+  }
+
+  // 範囲: 秘密を名前で登録する（書き込みのみ。値を読み出す入口は無い）。
+  pub fn put_secret(self: &mut KuraEntry, name: &String, value: Secret) -> Result<Bool, EntryError>
+    intent "秘密を名前で保管庫へ登録する（値は返さない）"
+    requires none
+    ensures none
+    effects random
+  {
+    match self.vault.put(&name, value) {
+      Ok(n) => {
+        return Ok(true);
+      }
+      Err(e) => {
+        return Err(EntryError.VaultFailed);
+      }
+    }
+  }
+
+  // 範囲: 操作の仕様を登録する（人間側の入口）。欄が足りない仕様・同名の仕様は登録しない（上書きできない）。
+  pub fn register_op(self: &mut KuraEntry, spec: OpSpec) -> Result<Bool, EntryError>
+    intent "操作の仕様を登録する（不正・同名は拒否）"
+    requires none
+    ensures none
+    effects none
+  {
+    if self.gate.add_op(spec) {
+      return Ok(true);
+    }
+    return Err(EntryError.BadSpec);
+  }
+
+  // 範囲: 操作を依頼する（エージェント側の入口）。承認不要の操作は代行実行して検閲済みの応答（Done）を返す。承認が要る操作は、
+  // 有効な承認済みの要求があれば単回だけ実行し、無ければ実行せず承認要求を登録して要求番号（Pending）を返す。拒否・失敗は理由付きのエラー（秘密・生の引数を含まない）。
+  pub fn call(self: &mut KuraEntry, req: &Request, now: Int, timeout_ms: Int) -> Result<CallOutcome, EntryError>
+    intent "仕様にある操作だけを依頼どおりに実行するか、承認要求として登録する"
+    requires none
+    ensures none
+    effects clock, net.client, task.spawn, task.suspend
+  {
+    if now < 0 {
+      return Err(EntryError.BadRequest);
+    }
+    let mut needs_approval = false;
+    let mut version = 0;
+    match self.gate.spec_of(&req.op) {
+      Some(s) => {
+        needs_approval = s.approval_required;
+        version = s.version;
+      }
+      None => {}
+    }
+    if !needs_approval {
+      match self.gate.call_http(&self.vault, &req, timeout_ms) {
+        Ok(reply) => {
+          return Ok(CallOutcome.Done(reply));
+        }
+        Err(e) => {
+          return Err(map_gate_error(e));
+        }
+      }
+    }
+    let digest = sha256(&req.args);
+    let mut approved_id = 0;
+    match find_held_approved(&self.queue, &self.held, &req.actor, &req.op, version, &digest) {
+      Some(id) => {
+        approved_id = id;
+      }
+      None => {}
+    }
+    if approved_id > 0 {
+      match held_token(&self.held, approved_id) {
+        Some(token) => {
+          match self.gate.call_http_approved(&self.vault, &req, &mut self.book, &token, now, timeout_ms) {
+            Ok(reply) => {
+              self.held = drop_held(&self.held, approved_id);
+              return Ok(CallOutcome.Done(reply));
+            }
+            Err(e) => {
+              if token_kept_on(&e) {
+                return Err(map_gate_error(e));
+              }
+              self.held = drop_held(&self.held, approved_id);
+              match e {
+                GateError.NeedsApproval => {}
+                _ => {
+                  return Err(map_gate_error(e));
+                }
+              }
+            }
+          }
+        }
+        None => {}
+      }
+    } else {
+      match self.gate.call_http(&self.vault, &req, timeout_ms) {
+        Ok(reply) => {
+          return Ok(CallOutcome.Done(reply));
+        }
+        Err(e) => {
+          match e {
+            GateError.NeedsApproval => {}
+            _ => {
+              return Err(map_gate_error(e));
+            }
+          }
+        }
+      }
+    }
+    match find_request(&self.queue, &req.actor, &req.op, version, &digest, 0) {
+      Some(id) => {
+        return Ok(CallOutcome.Pending(id));
+      }
+      None => {}
+    }
+    match self.queue.submit_audited(&mut self.log, &req.actor, &req.op, version, &req.args, now + self.ttl) {
+      Ok(r) => {
+        return Ok(CallOutcome.Pending(r.request_id));
+      }
+      Err(e) => {
+        return Err(map_audited_error(e));
+      }
+    }
+  }
+
+  // 範囲: 承認者が待ちの要求を許可（approve = true）または却下する。行為者本人は決定できない。決定は監査ログへ直接追記し、記録できなければ成立させない。
+  // 許可で発行したトークンは入口の内部に保持し、返さない。
+  pub fn decide(self: &mut KuraEntry, request_id: Int, approver: &String, approve: Bool, now: Int) -> Result<RequestSummary, EntryError>
+    intent "承認者が承認要求を許可または却下する（トークンは返さない）"
+    requires none
+    ensures none
+    effects random
+  {
+    if approve {
+      match self.queue.approve_audited(&mut self.book, &mut self.log, request_id, &approver, now) {
+        Ok(res) => {
+          self.held.push(Held { request_id: request_id, token: res.token });
+        }
+        Err(e) => {
+          return Err(map_audited_error(e));
+        }
+      }
+    } else {
+      match self.queue.reject_audited(&mut self.log, request_id, &approver) {
+        Ok(res) => {}
+        Err(e) => {
+          return Err(map_audited_error(e));
+        }
+      }
+    }
+    return match self.queue.get(request_id) {
+      Some(r) => Ok(summarize(&r)),
+      None => Err(EntryError.NotFound),
+    };
+  }
+
+  // 範囲: 全承認要求の要約（秘密・生の引数を含まない）。
+  pub fn requests(self: &KuraEntry) -> List<RequestSummary>
+    intent "承認要求の一覧の要約を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    let all = self.queue.all();
+    let mut out = List.new();
+    let mut i = 0;
+    while i < all.len() {
+      match all.get(i) {
+        Some(r) => {
+          out.push(summarize(&r));
+        }
+        None => {
+          return out;
+        }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+
+  // 範囲: 要求番号の状態の要約。無ければ None。
+  pub fn request_status(self: &KuraEntry, request_id: Int) -> Option<RequestSummary>
+    intent "承認要求 1 件の要約を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return match self.queue.get(request_id) {
+      Some(r) => Some(summarize(&r)),
+      None => None,
+    };
+  }
+
+  // 範囲: 2 本の監査ログの件数・連鎖の完全性・先頭ハッシュだけを返す（記録の中身は返さない）。
+  pub fn audit_summary(self: &KuraEntry) -> AuditSummary
+    intent "監査ログの完全性の要約を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    let gimg = self.gate.audit_bytes();
+    let aimg = self.log.to_bytes();
+    return AuditSummary { gate_len: self.gate.audit_len(), gate_intact: intact(&gimg), gate_head: head_of(&gimg), approval_len: self.log.len(), approval_intact: self.log.is_intact(), approval_head: self.log.head() };
+  }
+
+  // 範囲: 入口の全状態の像（版つき）を返す。保管庫は暗号化済み、承認簿はトークンを含まず、要求簿・監査ログは引数の SHA-256 だけ。承認トークンは含めない。
+  pub fn to_bytes(self: &KuraEntry) -> Bytes
+    intent "入口の全状態の像を返す（秘密の平文・トークン・生の引数は含まれない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = Bytes.new();
+    out.extend(&"KENT1".as_bytes());
+    let mut t = Bytes.new();
+    t.push_u64_be(self.ttl);
+    put_field(&mut out, &t);
+    put_field(&mut out, &self.vault.to_bytes());
+    put_field(&mut out, &self.gate.to_bytes());
+    put_field(&mut out, &self.book.to_bytes());
+    put_field(&mut out, &self.queue.to_bytes());
+    put_field(&mut out, &self.log.to_bytes());
+    return out;
+  }
+
+  // 範囲: 像から復元する。未知の版・切り詰め・余分な末尾・どれかの部品の像の不正（部品ごとの理由）は拒否する（失敗は閉じる）。
+  pub fn from_bytes(kek: Secret, img: &Bytes) -> Result<KuraEntry, EntryError>
+    intent "像から入口の全状態を復元する（不正な像は理由付きで拒否する）"
+    requires none
+    ensures none
+    effects none
+  {
+    let magic = img.slice(0, 5).map_err(|e| EntryError.Truncated)?;
+    if magic != "KENT1".as_bytes() {
+      return Err(EntryError.BadImage);
+    }
+    let f_ttl = get_field(&img, 5)?;
+    let f_vault = get_field(&img, f_ttl.next)?;
+    let f_gate = get_field(&img, f_vault.next)?;
+    let f_book = get_field(&img, f_gate.next)?;
+    let f_queue = get_field(&img, f_book.next)?;
+    let f_log = get_field(&img, f_queue.next)?;
+    if f_log.next != img.byte_len() {
+      return Err(EntryError.TrailingData);
+    }
+    if f_ttl.data.byte_len() != 8 {
+      return Err(EntryError.BadImage);
+    }
+    let hi = f_ttl.data.read_u32_be(0).ok_or(EntryError.BadImage)?;
+    let lo = f_ttl.data.read_u32_be(4).ok_or(EntryError.BadImage)?;
+    let ttl = hi << 32 | lo;
+    if ttl < 1 || ttl > 31536000 {
+      return Err(EntryError.BadImage);
+    }
+    let vault = Vault.from_bytes(kek, &f_vault.data).map_err(|e| EntryError.BadVault)?;
+    // 誤った KEK・改変された項目をここで検出する（censor は全項目を復号して認証する。出力は捨てる）
+    let u_check = vault.censor(&"k6a-verify".as_bytes()).map_err(|e| EntryError.BadVault)?;
+    let gate = Gate.from_bytes(&f_gate.data).map_err(|e| EntryError.BadGate)?;
+    let book = ApprovalBook.from_bytes(&f_book.data).map_err(|e| EntryError.BadApprovals)?;
+    let queue = RequestQueue.from_bytes(&f_queue.data).map_err(|e| EntryError.BadRequests)?;
+    let log = AuditLog.from_bytes(&f_log.data).map_err(|e| EntryError.BadAudit)?;
+    return Ok(KuraEntry { vault: vault, gate: gate, book: book, queue: queue, log: log, held: List.new(), ttl: ttl });
+  }
+
+  // 範囲: 入口の全状態を 0600 権限で原子的に 1 つのファイルへ保存する（K5a の storage を再利用）。
+  pub fn save_file(self: &KuraEntry, path: &Path) -> Result<Unit, EntryError>
+    intent "入口の全状態を 0600 権限で原子的にファイルへ保存する"
+    requires none
+    ensures none
+    effects fs, random
+  {
+    let img = self.to_bytes();
+    return write_atomic_0600(&path, &img).map_err(|e| EntryError.Io);
+  }
+
+  // 範囲: ファイルから入口の全状態を復元する。存在しない・読めないパス・壊れた像は理由付きで拒否し、空の状態にはしない。
+  pub fn load_file(kek: Secret, path: &Path) -> Result<KuraEntry, EntryError>
+    intent "ファイルから入口の全状態を復元する（失敗は閉じる）"
+    requires none
+    ensures none
+    effects fs.read
+  {
+    let img = read_bounded(&path).map_err(|e| EntryError.Io)?;
+    return KuraEntry.from_bytes(kek, &img);
+  }
+}
