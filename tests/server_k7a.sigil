@@ -611,7 +611,9 @@ fn build_put_body(name: &String, val: &String) -> Bytes
   ensures none
   effects none
 {
-  let mut b = name.as_bytes();
+  let mut b = credential();
+  b.push(10);
+  b.extend(&name.as_bytes());
   b.push(10);
   b.extend(&val.as_bytes());
   b.push(10);
@@ -619,12 +621,14 @@ fn build_put_body(name: &String, val: &String) -> Bytes
 }
 
 fn build_op_body(name: &String, ver: &String, target: &String, method: &String, path: &String, sec: &String, lim: &String, needs: &String) -> Bytes
-  intent "POST /v1/ops の 8 行本文を組み立てる"
+  intent "POST /v1/ops の資格付き 8 行本文を組み立てる"
   requires none
   ensures none
   effects none
 {
-  let mut b = name.as_bytes();
+  let mut b = credential();
+  b.push(10);
+  b.extend(&name.as_bytes());
   b.push(10);
   b.extend(&ver.as_bytes());
   b.push(10);

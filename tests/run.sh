@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -286,11 +286,28 @@ grep -qx listening "$KURA_TMP_F/srv.out"
 if "$K" put "$SST" "$SKEK" api/conflict <<< "dummy-conflict" >"$KURA_TMP_F/err_busy" 2>&1; then echo "サーバー常駐中の CLI put が成功した" >&2; exit 1; fi
 grep -qx busy "$KURA_TMP_F/err_busy"
 # HTTP で秘密登録・読み出し拒否・仕様登録・依頼(pending)・自己承認拒否・許可・監査確認を一周
-curl -sS -f --data-binary $'api/demo\ndummy-srv-secret-K7A-SMOKE\n' "http://127.0.0.1:${SRV_PORT}/v1/secrets" >"$KURA_TMP_F/r1"
+secrets_body=$'api/demo\ndummy-srv-secret-K7A-SMOKE\n'
+{ cat "$APPROVAL"; printf '\n%s' "$secrets_body"; } | curl -sS -f --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/secrets" >"$KURA_TMP_F/r1"
 grep -qx ok "$KURA_TMP_F/r1"
 CODE_GET="$(curl -sS -o "$KURA_TMP_F/r_get" -w '%{http_code}' "http://127.0.0.1:${SRV_PORT}/v1/secrets")"
 [ "$CODE_GET" = "405" ] || { echo "GET /v1/secrets が 405 でない: $CODE_GET" >&2; exit 1; }
-curl -sS -f --data-binary $'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n' "http://127.0.0.1:${SRV_PORT}/v1/ops" >"$KURA_TMP_F/r2"
+ops_body=$'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n'
+# K7c: 既存秘密の上書きと新規仕様の登録を拒否し、監査を含む状態像を保つ。
+cp "$SST" "$KURA_TMP_F/before_registration"
+for route in secrets ops; do
+  payload="$ops_body"
+  if [ "$route" = secrets ]; then payload=$'api/demo\ndummy-srv-replacement\n'; fi
+  for kind in missing wrong; do
+    response="$KURA_TMP_F/r_${kind}_${route}"
+    {
+      if [ "$kind" = wrong ]; then printf 'dummy-srv-approval-%013d\n' 2; fi
+      printf '%s' "$payload"
+    } | curl -sS -o "$response" -w '%{http_code}\n' --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/$route" | grep -qx 403
+    grep -qx approval_required "$response"
+    cmp "$SST" "$KURA_TMP_F/before_registration"
+  done
+done
+{ cat "$APPROVAL"; printf '\n%s' "$ops_body"; } | curl -sS -f --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/ops" >"$KURA_TMP_F/r2"
 grep -qx ok "$KURA_TMP_F/r2"
 curl -sS -f --data-binary $'agent-1\npay\n127.0.0.1:9\nPOST\n/v1/pay\ndummy-srv-arg-K7A-SMOKE' "http://127.0.0.1:${SRV_PORT}/v1/call" >"$KURA_TMP_F/r3"
 grep -qx pending "$KURA_TMP_F/r3"
