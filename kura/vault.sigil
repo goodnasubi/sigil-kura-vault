@@ -6,6 +6,9 @@ use kura.http.ApiReply;
 use kura.http.CallError;
 use kura.http.api_reply;
 use kura.http.send_http_bearer;
+use kura.storage.StorageError;
+use kura.storage.read_bounded;
+use kura.storage.write_atomic_0600;
 
 // Kura K1: API キーの保管（ADR 0001 決定 2・決定 5）。
 // - 秘密を名前で保管し、値を読み出す関数は公開しない（書き込み `put` と使用 `hmac_sha256` だけ）。
@@ -21,6 +24,7 @@ pub enum VaultError {
   Random,
   BadName,
   BadImage,
+  Io,
 }
 
 pub struct Sealed {
@@ -251,6 +255,29 @@ fn int_of(b: &Bytes) -> Result<Int, VaultError>
     return Err(VaultError.BadImage);
   }
   return b.read_u32_be(0).ok_or(VaultError.BadImage);
+}
+
+fn verify_all_items(v: &Vault) -> Result<Bool, VaultError>
+  intent "保管庫の全項目について DEK と暗号文の GCM タグを検証する（平文は破棄し外に出さない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < v.items.len() {
+    match v.items.get(i) {
+      Some(it) => {
+        let dek = open_dek(&v.kek, &it)?;
+        let n = Nonce96.from_slice(&it.nonce).map_err(|e| VaultError.Tampered)?;
+        let u_secret = aes256_gcm_open(&dek, &n, &aad(&it.name, it.version), &it.sealed).map_err(|e| VaultError.Tampered)?;
+      }
+      None => {
+        return Err(VaultError.BadImage);
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(true);
 }
 
 impl Vault {
@@ -488,5 +515,35 @@ impl Vault {
         }
       }
     }
+  }
+
+  // 範囲: 暗号化済みの保管庫の像を 0600 権限で原子的にファイルへ保存する。
+  pub fn save_file(self: &Vault, path: &Path) -> Result<Unit, VaultError>
+    intent "暗号化済みの保管庫の像を 0600 権限で原子的にファイルへ保存する"
+    requires none
+    ensures none
+    effects fs, random
+  {
+    let img = self.to_bytes();
+    return match write_atomic_0600(&path, &img) {
+      Ok(u) => Ok(u),
+      Err(e) => match e {
+        StorageError.Random => Err(VaultError.Random),
+        StorageError.Io => Err(VaultError.Io),
+      },
+    };
+  }
+
+  // 範囲: ファイルから保管庫を読み込んで復元し、全項目の GCM 認証タグを検証する（失敗は閉じ、空の保管庫にも改変済みの保管庫にもしない）。
+  pub fn load_file(kek: Secret, path: &Path) -> Result<Vault, VaultError>
+    intent "ファイルから保管庫を読み込んで復元し、全項目の認証を確かめる"
+    requires none
+    ensures none
+    effects fs.read
+  {
+    let img = read_bounded(&path).map_err(|e| VaultError.Io)?;
+    let v = Vault.from_bytes(kek, &img)?;
+    verify_all_items(&v)?;
+    return Ok(v);
   }
 }

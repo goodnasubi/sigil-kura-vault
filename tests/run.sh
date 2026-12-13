@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
 
 echo "== 1. 検査（型・意図・効果）"
+"$SIGIL" check --root . kura/storage.sigil
 "$SIGIL" check --root . kura/http.sigil
 "$SIGIL" check --root . kura/vault.sigil
 "$SIGIL" check --root . tests/vault_k1.sigil
@@ -20,11 +21,12 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/approval_audit_k4c.sigil
 "$SIGIL" check --root . tests/exec_k3b2.sigil
 "$SIGIL" check --root . tests/demo_k3b2.sigil
+"$SIGIL" check --root . tests/persistence_k5a.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
 methods="$(printf '%s\n' "$spec" | sed -n 's/^メソッド \(Vault\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.http_call Vault.new Vault.put Vault.to_bytes "
+want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.http_call Vault.load_file Vault.new Vault.put Vault.save_file Vault.to_bytes "
 if [ "$methods" != "$want" ]; then
   echo "公開メソッドの集合が想定と違う: [$methods] (想定 [$want])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さないことを確認して想定を更新すること" >&2
@@ -43,7 +45,7 @@ echo "全て通った"
 echo "== 4. K2 監査ログ: 公開 API の面（ADR 0001 決定 5）"
 aspec="$("$SIGIL" spec --root . kura/audit.sigil)"
 amethods="$(printf '%s\n' "$aspec" | sed -n 's/^メソッド \(AuditLog\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-awant="AuditLog.append AuditLog.append_digest AuditLog.can_append AuditLog.first_broken AuditLog.from_bytes AuditLog.head AuditLog.is_intact AuditLog.len AuditLog.matches_head AuditLog.new AuditLog.new_bounded AuditLog.op_at AuditLog.to_bytes "
+awant="AuditLog.append AuditLog.append_digest AuditLog.can_append AuditLog.first_broken AuditLog.from_bytes AuditLog.head AuditLog.is_intact AuditLog.len AuditLog.load_file AuditLog.matches_head AuditLog.new AuditLog.new_bounded AuditLog.op_at AuditLog.save_file AuditLog.to_bytes "
 if [ "$amethods" != "$awant" ]; then
   echo "監査ログの公開メソッドの集合が想定と違う: [$amethods] (想定 [$awant])" >&2
   echo "追記・削除・書き換えの入口を足すときは、追記のみ・連鎖の規則を壊さないことを確認して想定を更新すること" >&2
@@ -128,3 +130,9 @@ echo "K4b も全て通った"
 echo "== 13. K4c 承認イベントの監査ログ直接追記: 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
 "$SIGIL" --root . --allow random tests/approval_audit_k4c.sigil
 echo "K4c も全て通った"
+
+echo "== 14. K5a ファイル保存と max_entries 保持: 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+KURA_TMP="$(mktemp -d)"
+trap 'rm -rf "$KURA_TMP"' EXIT
+KURA_TEST_DIR="$KURA_TMP" "$SIGIL" --root . --allow random --allow env.get=KURA_TEST_DIR --allow fs.read="$KURA_TMP" --allow fs.write="$KURA_TMP" tests/persistence_k5a.sigil
+echo "K5a も全て通った"

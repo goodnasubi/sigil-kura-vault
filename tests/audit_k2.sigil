@@ -96,13 +96,14 @@ fn three() -> AuditLog
 }
 
 fn with_header(count: Int, recs: &Bytes) -> Bytes
-  intent "像の先頭（KAUD1 と件数）に記録の並びをつなぐ"
+  intent "像の先頭（KAUD2 と上限なし・件数）に記録の並びをつなぐ"
   requires none
   ensures none
   effects none
 {
   let mut out = Bytes.new();
-  out.extend(&"KAUD1".as_bytes());
+  out.extend(&"KAUD2".as_bytes());
+  out.push_u64_be(-1);
   out.push_u32_be(count);
   out.extend(&recs);
   return out;
@@ -181,7 +182,7 @@ fn run() -> Result<Int, Int>
   if !kind_is(AuditLog.from_bytes(&flip(&img, img.byte_len() - 1)), 2) {
     return Err(12);
   }
-  if !kind_is(AuditLog.from_bytes(&flip(&img, 33)), 2) {
+  if !kind_is(AuditLog.from_bytes(&flip(&img, 41)), 2) {
     return Err(13);
   }
 
@@ -193,7 +194,7 @@ fn run() -> Result<Int, Int>
   let u_r = p2.append(&"agent-1", &"http.post", 1, &"appr-7", &"second".as_bytes());
   let len1 = p1.to_bytes().byte_len();
   let len2 = p2.to_bytes().byte_len();
-  let rec0 = img.slice(9, len1).map_err(|e| 14)?;
+  let rec0 = img.slice(17, len1).map_err(|e| 14)?;
   let rec1 = img.slice(len1, len2).map_err(|e| 15)?;
   let rec2 = img.slice(len2, img.byte_len()).map_err(|e| 16)?;
   let mut del = Bytes.new();

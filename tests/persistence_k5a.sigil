@@ -1,0 +1,533 @@
+module tests.persistence_k5a
+  targets server
+  trust none
+
+use kura.audit.AuditError;
+use kura.audit.AuditLog;
+use kura.vault.Vault;
+use kura.vault.VaultError;
+
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+
+fn kek_bytes(base: Int) -> Bytes
+  intent "試験用の 32 バイトの KEK を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push((base + i) % 256);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn kek1() -> Secret
+  intent "試験用の KEK（正）"
+  requires none
+  ensures none
+  effects none
+{
+  return Secret.from_bytes(kek_bytes(10));
+}
+
+fn kek2() -> Secret
+  intent "試験用の KEK（誤）"
+  requires none
+  ensures none
+  effects none
+{
+  return Secret.from_bytes(kek_bytes(100));
+}
+
+fn secret_plain() -> Bytes
+  intent "試験用のダミー秘密（ファイルに平文で現れてはならない）"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K5A-SECRET-VALUE-9876543210".as_bytes();
+}
+
+fn arg_plain() -> Bytes
+  intent "試験用のダミー引数（監査ログファイルに平文で現れてはならない）"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K5A-ARG-PLAINTEXT-55555555".as_bytes();
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn starts_with_tmp(name: &String) -> Bool
+  intent "ファイル名が .tmp. で始まるか"
+  requires none
+  ensures none
+  effects none
+{
+  let b = name.as_bytes();
+  if b.byte_len() < 5 {
+    return false;
+  }
+  return match b.slice(0, 5) {
+    Ok(s) => s == ".tmp.".as_bytes(),
+    Err(e) => false,
+  };
+}
+
+fn flip(img: &Bytes, pos: Int) -> Bytes
+  intent "pos のバイトを 1 つ変えた複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut c = img.clone();
+  let v = c.get(pos).unwrap_or(0);
+  c.set(pos, (v + 1) % 256);
+  return c;
+}
+
+fn file_mode_of(p: &Path) -> Result<Int, Int>
+  intent "ファイルの権限ビット（0o000..0o777）を File.mode() で取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(true).write(false).follow_symlinks(false);
+  let f = opts.open(&p).map_err(|e| 900)?;
+  match f.mode() {
+    Ok(v) => {
+      let u = f.close().map_err(|e| 902)?;
+      return Ok(v);
+    }
+    Err(e) => {
+      let u = f.close();
+      return Err(901);
+    }
+  }
+}
+
+fn has_tmp_files(dir_path: &Path) -> Result<Bool, Int>
+  intent "ディレクトリ内に .tmp. で始まるエントリが残っているか"
+  requires none
+  ensures none
+  effects fs
+{
+  let d = Dir.open(&dir_path).map_err(|e| 910)?;
+  match d.read_entries(1024) {
+    Ok(entries) => {
+      let u = d.close().map_err(|e| 912)?;
+      let mut i = 0;
+      while i < entries.len() {
+        match entries.get(i) {
+          Some(ent) => {
+            if starts_with_tmp(&ent.name()) {
+              return Ok(true);
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+      return Ok(false);
+    }
+    Err(e) => {
+      let u = d.close();
+      return Err(911);
+    }
+  }
+}
+
+fn vault_err_kind(r: Result<Vault, VaultError>, want: Int) -> Bool
+  intent "Vault 復元のエラー種別が want（1=Tampered, 2=BadImage, 3=Io）か"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => false,
+    Err(e) => match e {
+      VaultError.Tampered => want == 1,
+      VaultError.BadImage => want == 2,
+      VaultError.Io => want == 3,
+      _ => false,
+    },
+  };
+}
+
+fn audit_err_kind(r: Result<AuditLog, AuditError>, want: Int) -> Bool
+  intent "AuditLog 復元のエラー種別が want（1=BadImage, 2=Broken, 3=Io, 4=Full）か"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(l) => false,
+    Err(e) => match e {
+      AuditError.BadImage => want == 1,
+      AuditError.Broken => want == 2,
+      AuditError.Io => want == 3,
+      AuditError.Full => want == 4,
+      _ => false,
+    },
+  };
+}
+
+fn write_raw(p: &Path, data: &Bytes) -> Result<Unit, Int>
+  intent "試験用に不正像をファイルへ書く"
+  requires none
+  ensures none
+  effects fs.write
+{
+  return fs.write_bytes(&p, &data, 67108864).map_err(|e| 920);
+}
+
+fn test_vault(base: &Path) -> Result<Bool, Int>
+  intent "保管庫のファイル保存・読み込み（要件 1〜6, 13）を検証する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let name = "api/k5a";
+  let msg = "payload-for-hmac".as_bytes();
+  let mut v = Vault.new(kek1()).map_err(|e| 1)?;
+  let u1 = v.put(&name, Secret.from_bytes(secret_plain())).map_err(|e| 2)?;
+  let expected_mac = v.hmac(&name, &msg).map_err(|e| 3)?;
+
+  let vpath = base.join(&"vault.kura");
+  v.save_file(&vpath).map_err(|e| 4)?;
+
+  // 要件 4: 権限 0600 (384)
+  let m = file_mode_of(&vpath)?;
+  if m != 384 {
+    return Err(5);
+  }
+
+  // 要件 3: 保存された保管庫ファイルに秘密の平文が含まれない
+  let raw_disk = fs.read_bytes(&vpath, 67108864).map_err(|e| 6)?;
+  if contains_sub(&raw_disk, &secret_plain()) {
+    return Err(7);
+  }
+
+  // 要件 1: 往復後に count, contains, hmac, censor が従来どおり動作する
+  let v2 = Vault.load_file(kek1(), &vpath).map_err(|e| 8)?;
+  if v2.count() != 1 || !v2.contains(&name) {
+    return Err(9);
+  }
+  let mac2 = v2.hmac(&name, &msg).map_err(|e| 10)?;
+  if mac2 != expected_mac {
+    return Err(11);
+  }
+  let mut leaked = "prefix:".as_bytes();
+  leaked.extend(&secret_plain());
+  leaked.extend(&":suffix".as_bytes());
+  let censored = v2.censor(&leaked).map_err(|e| 12)?;
+  if censored != "prefix:[REDACTED]:suffix".as_bytes() {
+    return Err(13);
+  }
+
+  // 要件 2: 誤った KEK で Vault.load_file が VaultError.Tampered で失敗する
+  if !vault_err_kind(Vault.load_file(kek2(), &vpath), 1) {
+    return Err(14);
+  }
+
+  // 要件 5: 改変・切り詰め・余分な末尾データ・未知の版が復元時に弾かれる
+  let bad_flip_path = base.join(&"vault_flip.kura");
+  write_raw(&bad_flip_path, &flip(&raw_disk, raw_disk.byte_len() - 1))?;
+  if !vault_err_kind(Vault.load_file(kek1(), &bad_flip_path), 1) {
+    return Err(15);
+  }
+
+  let bad_trunc_path = base.join(&"vault_trunc.kura");
+  let trunc = raw_disk.slice(0, raw_disk.byte_len() - 3).map_err(|e| 16)?;
+  write_raw(&bad_trunc_path, &trunc)?;
+  if !vault_err_kind(Vault.load_file(kek1(), &bad_trunc_path), 2) {
+    return Err(17);
+  }
+
+  let bad_extra_path = base.join(&"vault_extra.kura");
+  let mut extra = raw_disk.clone();
+  extra.push(0);
+  write_raw(&bad_extra_path, &extra)?;
+  if !vault_err_kind(Vault.load_file(kek1(), &bad_extra_path), 2) {
+    return Err(18);
+  }
+
+  let bad_ver_path = base.join(&"vault_ver.kura");
+  write_raw(&bad_ver_path, &flip(&raw_disk, 4))?;
+  if !vault_err_kind(Vault.load_file(kek1(), &bad_ver_path), 2) {
+    return Err(19);
+  }
+
+  // 要件 6: 存在しないファイル・ディレクトリパスで Vault.load_file が VaultError.Io で弾かれる
+  let missing = base.join(&"does_not_exist.kura");
+  if !vault_err_kind(Vault.load_file(kek1(), &missing), 3) {
+    return Err(20);
+  }
+  if !vault_err_kind(Vault.load_file(kek1(), &base), 3) {
+    return Err(21);
+  }
+
+  // 要件 13 (Vault): 上書き保存後に内容が更新され .tmp. が残らない。保存先が既存ディレクトリなら失敗し .tmp. も残らない
+  let u2 = v.put(&"api/second", Secret.from_bytes("dummy-second-secret".as_bytes())).map_err(|e| 22)?;
+  v.save_file(&vpath).map_err(|e| 23)?;
+  let v3 = Vault.load_file(kek1(), &vpath).map_err(|e| 24)?;
+  if v3.count() != 2 || !v3.contains(&"api/second") {
+    return Err(25);
+  }
+  if has_tmp_files(&base)? {
+    return Err(26);
+  }
+  let sub_dir = base.join(&"existing_dir");
+  fs.create_dir(&sub_dir).map_err(|e| 27)?;
+  match v.save_file(&sub_dir) {
+    Ok(u) => {
+      return Err(28);
+    }
+    Err(e) => {
+      match e {
+        VaultError.Io => {}
+        _ => {
+          return Err(29);
+        }
+      }
+    }
+  }
+  if has_tmp_files(&base)? {
+    return Err(30);
+  }
+  // 既存ファイルも壊れていない
+  let v4 = Vault.load_file(kek1(), &vpath).map_err(|e| 31)?;
+  if v4.count() != 2 {
+    return Err(32);
+  }
+  return Ok(true);
+}
+
+fn test_audit(base: &Path) -> Result<Bool, Int>
+  intent "監査ログの max_entries 保持・ファイル保存・読み込み（要件 7〜13）を検証する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  // 要件 7a: new_bounded(2) で 1 件追記 -> to_bytes/from_bytes 往復 -> 2 件目成功 -> 3 件目で Full
+  let mut b_log = AuditLog.new_bounded(2).map_err(|e| 40)?;
+  let u1 = b_log.append(&"agent-1", &"op.one", 1, &"none", &arg_plain()).map_err(|e| 41)?;
+  let head1 = b_log.head();
+  let b_img = b_log.to_bytes();
+  let mut b_mem = AuditLog.from_bytes(&b_img).map_err(|e| 42)?;
+  if !b_mem.is_intact() || !b_mem.matches_head(&head1) || b_mem.len() != 1 {
+    return Err(43);
+  }
+  let u2 = b_mem.append(&"agent-1", &"op.two", 1, &"appr-1", &"second".as_bytes()).map_err(|e| 44)?;
+  if !b_mem.is_intact() || b_mem.len() != 2 {
+    return Err(45);
+  }
+  match b_mem.append(&"agent-1", &"op.three", 1, &"none", &"third".as_bytes()) {
+    Ok(n) => {
+      return Err(46);
+    }
+    Err(e) => {
+      match e {
+        AuditError.Full => {}
+        _ => {
+          return Err(47);
+        }
+      }
+    }
+  }
+
+  // 要件 7a (save_file/load_file 往復) + 要件 8 (0600) + 要件 9 (平文なし) + 要件 12 (is_intact/head/連鎖継続)
+  let apath = base.join(&"audit_bounded.log");
+  b_log.save_file(&apath).map_err(|e| 48)?;
+  let amode = file_mode_of(&apath)?;
+  if amode != 384 {
+    return Err(49);
+  }
+  let raw_audit = fs.read_bytes(&apath, 67108864).map_err(|e| 50)?;
+  if contains_sub(&raw_audit, &arg_plain()) || contains_sub(&raw_audit, &secret_plain()) {
+    return Err(51);
+  }
+  let mut b_disk = AuditLog.load_file(&apath).map_err(|e| 52)?;
+  if !b_disk.is_intact() || !b_disk.matches_head(&head1) || b_disk.len() != 1 {
+    return Err(53);
+  }
+  let u3 = b_disk.append(&"agent-1", &"op.two", 1, &"appr-1", &"second".as_bytes()).map_err(|e| 54)?;
+  if !b_disk.is_intact() || b_disk.len() != 2 || b_disk.head() != b_mem.head() {
+    return Err(55);
+  }
+  match b_disk.append(&"agent-1", &"op.three", 1, &"none", &"third".as_bytes()) {
+    Ok(n) => {
+      return Err(56);
+    }
+    Err(e) => {
+      match e {
+        AuditError.Full => {}
+        _ => {
+          return Err(57);
+        }
+      }
+    }
+  }
+
+  // 要件 7b: new()（上限なし -1）で to_bytes/from_bytes と save_file/load_file の往復後も複数件追記できる
+  let mut u_log = AuditLog.new();
+  let u4 = u_log.append(&"agent-1", &"u.1", 1, &"none", &"a".as_bytes()).map_err(|e| 58)?;
+  let upath = base.join(&"audit_unbounded.log");
+  u_log.save_file(&upath).map_err(|e| 59)?;
+  let mut u_mem = AuditLog.from_bytes(&u_log.to_bytes()).map_err(|e| 60)?;
+  let mut u_disk = AuditLog.load_file(&upath).map_err(|e| 61)?;
+  let mut k = 0;
+  while k < 5 {
+    let ua = u_mem.append(&"agent-1", &"u.more", 1, &"none", &"x".as_bytes()).map_err(|e| 62)?;
+    let ub = u_disk.append(&"agent-1", &"u.more", 1, &"none", &"x".as_bytes()).map_err(|e| 63)?;
+    k = k + 1;
+  }
+  if !u_mem.is_intact() || u_mem.len() != 6 || !u_disk.is_intact() || u_disk.len() != 6 || u_mem.head() != u_disk.head() {
+    return Err(64);
+  }
+
+  // 要件 7c: entries 件数が max_entries を超える像（max_entries を count=2 未満の 1 に改ざん）が BadImage で弾かれる
+  let img2 = b_mem.to_bytes();
+  let mut over_max = img2.clone();
+  // off 5..13 が max_entries (i64_be)。現在の値 2 は off=12 が 2。これを 1 に変える
+  over_max.set(12, 1).map_err(|e| 65)?;
+  if !audit_err_kind(AuditLog.from_bytes(&over_max), 1) {
+    return Err(66);
+  }
+
+  // 要件 7d: 旧像 KAUD1 および max_entries < -1 の像が BadImage で弾かれる
+  let mut kaud1 = Bytes.new();
+  kaud1.extend(&"KAUD1".as_bytes());
+  kaud1.push_u32_be(0);
+  if !audit_err_kind(AuditLog.from_bytes(&kaud1), 1) {
+    return Err(67);
+  }
+  let mut neg2 = Bytes.new();
+  neg2.extend(&"KAUD2".as_bytes());
+  neg2.push_u64_be(-2);
+  neg2.push_u32_be(0);
+  if !audit_err_kind(AuditLog.from_bytes(&neg2), 1) {
+    return Err(68);
+  }
+
+  // 要件 10: 監査ログファイルの改変・切り詰め・余分な末尾データ・未知の版が復元時に弾かれる
+  let a_flip = base.join(&"audit_flip.log");
+  write_raw(&a_flip, &flip(&raw_audit, raw_audit.byte_len() - 1))?;
+  if !audit_err_kind(AuditLog.load_file(&a_flip), 2) {
+    return Err(69);
+  }
+
+  let a_trunc = base.join(&"audit_trunc.log");
+  let atr = raw_audit.slice(0, raw_audit.byte_len() - 3).map_err(|e| 70)?;
+  write_raw(&a_trunc, &atr)?;
+  if !audit_err_kind(AuditLog.load_file(&a_trunc), 1) {
+    return Err(71);
+  }
+
+  let a_extra = base.join(&"audit_extra.log");
+  let mut aex = raw_audit.clone();
+  aex.push(0);
+  write_raw(&a_extra, &aex)?;
+  if !audit_err_kind(AuditLog.load_file(&a_extra), 1) {
+    return Err(72);
+  }
+
+  let a_ver = base.join(&"audit_ver.log");
+  write_raw(&a_ver, &flip(&raw_audit, 4))?;
+  if !audit_err_kind(AuditLog.load_file(&a_ver), 1) {
+    return Err(73);
+  }
+
+  // 要件 11: 存在しないファイル・ディレクトリパスで AuditLog.load_file が AuditError.Io で弾かれる
+  let amissing = base.join(&"no_such_audit.log");
+  if !audit_err_kind(AuditLog.load_file(&amissing), 3) {
+    return Err(74);
+  }
+  if !audit_err_kind(AuditLog.load_file(&base), 3) {
+    return Err(75);
+  }
+
+  // 要件 13 (AuditLog): 上書き保存（原子的置換）後に内容が更新され .tmp. が残らない
+  b_disk.save_file(&apath).map_err(|e| 76)?;
+  let b_reloaded = AuditLog.load_file(&apath).map_err(|e| 77)?;
+  if b_reloaded.len() != 2 || !b_reloaded.is_intact() || b_reloaded.head() != b_disk.head() {
+    return Err(78);
+  }
+  if has_tmp_files(&base)? {
+    return Err(79);
+  }
+  // 保存先が既存ディレクトリなら失敗し、既存ファイルは壊れず .tmp. も残らない
+  let existing_dir = base.join(&"existing_dir");
+  match b_disk.save_file(&existing_dir) {
+    Ok(u) => {
+      return Err(80);
+    }
+    Err(e) => {
+      match e {
+        AuditError.Io => {}
+        _ => {
+          return Err(81);
+        }
+      }
+    }
+  }
+  if has_tmp_files(&base)? {
+    return Err(82);
+  }
+  let b_still_ok = AuditLog.load_file(&apath).map_err(|e| 83)?;
+  if b_still_ok.len() != 2 || b_still_ok.head() != b_disk.head() {
+    return Err(84);
+  }
+  return Ok(true);
+}
+
+fn run() -> Result<Int, Int>
+  intent "K5a の全検査を順に実行し、失敗した検査番号を Err で返す"
+  requires none
+  ensures none
+  effects env, fs, random
+{
+  let dir_str = env.get(&"KURA_TEST_DIR").ok_or(100)?;
+  let base = Path.new(&dir_str);
+  test_vault(&base)?;
+  test_audit(&base)?;
+  return Ok(0);
+}
+
+pub fn main() -> Int
+  intent "Kura K5a ファイル保存と max_entries 保持の試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects env, fs, random
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}

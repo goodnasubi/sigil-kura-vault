@@ -2,6 +2,9 @@ module kura.audit
   targets server
   trust none
 
+use kura.storage.read_bounded;
+use kura.storage.write_atomic_0600;
+
 // Kura K2: 監査ログ（最小の核。ADR 0001 決定 2・決定 5）。
 // - 追記のみ。各記録に直前の記録の SHA-256 を含めて連鎖させ、改変・削除・並べ替えを検出する。
 // - 記録に入れるのは「誰が・何を・どの仕様の版で・どの承認で」と引数の SHA-256 だけ。秘密の値も引数の値そのものも入れない。
@@ -14,6 +17,7 @@ pub enum AuditError {
   BadImage,
   Broken,
   Full,
+  Io,
 }
 
 pub struct Entry {
@@ -292,13 +296,14 @@ impl AuditLog {
   }
 
   pub fn to_bytes(self: &AuditLog) -> Bytes
-    intent "監査ログの像を返す（追記済みの記録をそのまま。秘密・引数の値は含まれない）"
+    intent "監査ログの像を返す（追記済みの記録と上限値をそのまま。秘密・引数の値は含まれない）"
     requires none
     ensures none
     effects none
   {
     let mut out = Bytes.new();
-    out.extend(&"KAUD1".as_bytes());
+    out.extend(&"KAUD2".as_bytes());
+    out.push_u64_be(self.max_entries);
     out.push_u32_be(self.entries.len());
     let mut i = 0;
     while i < self.entries.len() {
@@ -326,7 +331,7 @@ impl AuditLog {
     return out;
   }
 
-  // 範囲: 像から復元し、連鎖を確かめる。形式の誤り・連鎖の破れは拒否する（失敗は閉じる）。
+  // 範囲: 像から復元し、上限値と連鎖を確かめる。形式の誤り（旧像 KAUD1・不正な上限値・上限超過を含む）・連鎖の破れは拒否する（失敗は閉じる）。
   pub fn from_bytes(img: &Bytes) -> Result<AuditLog, AuditError>
     intent "像から監査ログを復元する（不正な像・壊れた連鎖は拒否する）"
     requires none
@@ -334,12 +339,21 @@ impl AuditLog {
     effects none
   {
     let magic = img.slice(0, 5).map_err(|e| AuditError.BadImage)?;
-    if magic != "KAUD1".as_bytes() {
+    if magic != "KAUD2".as_bytes() {
       return Err(AuditError.BadImage);
     }
-    let count = img.read_u32_be(5).ok_or(AuditError.BadImage)?;
-    let mut log = AuditLog.new();
-    let mut off = 9;
+    let hi = img.read_u32_be(5).ok_or(AuditError.BadImage)?;
+    let lo = img.read_u32_be(9).ok_or(AuditError.BadImage)?;
+    let max_entries = hi << 32 | lo;
+    if max_entries < -1 {
+      return Err(AuditError.BadImage);
+    }
+    let count = img.read_u32_be(13).ok_or(AuditError.BadImage)?;
+    if max_entries >= 0 && count > max_entries {
+      return Err(AuditError.BadImage);
+    }
+    let mut log = AuditLog { entries: List.new(), max_entries: max_entries };
+    let mut off = 17;
     let mut k = 0;
     while k < count {
       let f_seq = get_field(&img, off)?;
@@ -367,5 +381,27 @@ impl AuditLog {
       return Err(AuditError.Broken);
     }
     return Ok(log);
+  }
+
+  // 範囲: 監査ログの像を 0600 権限で原子的にファイルへ保存する。
+  pub fn save_file(self: &AuditLog, path: &Path) -> Result<Unit, AuditError>
+    intent "監査ログの像を 0600 権限で原子的にファイルへ保存する"
+    requires none
+    ensures none
+    effects fs, random
+  {
+    let img = self.to_bytes();
+    return write_atomic_0600(&path, &img).map_err(|e| AuditError.Io);
+  }
+
+  // 範囲: ファイルから監査ログを読み込んで復元し、上限値と連鎖を確かめる（失敗は閉じ、空のログにはしない）。
+  pub fn load_file(path: &Path) -> Result<AuditLog, AuditError>
+    intent "ファイルから監査ログを読み込んで復元する（失敗は閉じる）"
+    requires none
+    ensures none
+    effects fs.read
+  {
+    let img = read_bounded(&path).map_err(|e| AuditError.Io)?;
+    return AuditLog.from_bytes(&img);
   }
 }
