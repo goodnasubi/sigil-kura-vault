@@ -1235,6 +1235,18 @@ fn cmd_rotate_signing_key_locked(state_path: &String, guard_paths: &List<String>
     }
     gi = gi + 1;
   }
+  // 新公開鍵の出力先が引き継ぎ確認点（--gate / --approval）の別名（./gate.cp など）でも、同じ実体へ公開鍵と再署名済みの確認点を
+  // 続けて書くことになり、確認点が残らず検証できなくなる。綴りの違う別名は内容で見抜き、書き出しの前に拒否する。
+  // 確認点どうしの別名（./gate.cp と gate.cp を gate と approval に指定）も同様に拒否する。
+  if has_gate_cp && same_content_as_existing(&new_pub_path, &gate_cp_path) {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  if has_app_cp && same_content_as_existing(&new_pub_path, &app_cp_path) {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  if has_gate_cp && has_app_cp && same_content_as_existing(&gate_cp_path, &app_cp_path) {
+    return Err(rejected(&"bad_checkpoint_file"));
+  }
   let mut resigned_gate = Bytes.new();
   if has_gate_cp {
     let existing = read_existing_checkpoint_file(&gate_cp_path)?;
