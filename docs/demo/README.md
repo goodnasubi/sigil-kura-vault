@@ -1084,19 +1084,20 @@ kill "$RCV"; wait 2>/dev/null
 python3 - <<'PYEOF'
 import glob, os
 keys = ["kek1", "kek2", "reg1", "reg2", "app1", "app2", "sk1", "sk2"]
-needles = [b"DUMMY-demo-secret-0001"] + [open(k + ".bin", "rb").read() for k in keys]
+needles = [b"DUMMY-demo-secret-0001", b"DUMMY-demo-secret-0002"] + [open(k + ".bin", "rb").read() for k in keys]
 skip = {k + ".bin" for k in keys}
 files = [f for f in glob.glob("**/*", recursive=True) + glob.glob(".*") if os.path.isfile(f) and f not in skip]
 hits = [(f, i) for f in files for i, n in enumerate(needles) if n in open(f, "rb").read()]
 print("検査したファイル数:", len(files), "漏えい:", hits)
 PYEOF
+cd ..    # 片付けのため work に戻る
 ```
 
 ```text
 検査したファイル数: 17 漏えい: []
 ```
 
-バックアップ・復元した像・確認点・サーバーの標準出力のすべてが対象です。片付けは、下の「片付け」の手順で `kura-demo` ごと消してください。
+バックアップ・復元した像・確認点・サーバーの標準出力のすべてが対象で、5-1 で拒否された登録に送った 2 つ目のダミー秘密（`DUMMY-demo-secret-0002`）も探します。片付けは、下の「片付け」の手順で `kura-demo` ごと消してください。
 
 ### 5-8. この節の実行記録と、手順の中で知っておくこと
 
