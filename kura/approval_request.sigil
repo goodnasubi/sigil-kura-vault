@@ -1,0 +1,420 @@
+module kura.approval_request
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.approval.ApprovalError;
+
+// Kura K4b: 承認要求の経路の核（ADR 0001 決定 1 の A3・決定 2・決定 3）。
+// - 行為者（エージェント）が操作名・仕様の版・引数・希望期限で要求を登録し、一意な識別子と初期状態「待ち」を付ける。
+// - 引数そのものは要求・一覧・像・監査イベントに残さず、SHA-256（32 バイト）だけを持つ。
+// - 可否決定（許可・却下）は承認者だけが行い、行為者本人による自己決定は拒否する。
+// - 承認者が許可した場合にだけ、K4a の承認簿（ApprovalBook）へ内容結び付け・単回・期限つきの承認を発行する。
+// - 却下済み・許可済み・期限切れ・存在しない要求への決定、不正な欄は理由付きで拒否する（失敗は閉じる）。
+// - 通知・画面（UI）、承認者の本人確認（rune-auth）、要求簿・承認簿の永続、入口（API/CLI/常駐サーバー）の製品化は範囲外。
+
+pub enum RequestStatus {
+  Pending,
+  Approved,
+  Rejected,
+}
+
+pub enum RequestError {
+  BadField,
+  NotFound,
+  AlreadyDecided,
+  Expired,
+  SelfApproval,
+  IssueFailed,
+}
+
+pub enum AuditEventKind {
+  Requested,
+  Approved,
+  Rejected,
+}
+
+pub struct ApprovalRequest {
+  id: Int,
+  actor: String,
+  op: String,
+  spec_version: Int,
+  args_digest: Bytes,
+  requested_expires_at: Int,
+  status: RequestStatus,
+  decided_by: String,
+}
+
+pub struct RequestAuditEvent {
+  request_id: Int,
+  kind: AuditEventKind,
+  actor: String,
+  op: String,
+  spec_version: Int,
+  approver: String,
+  args_digest: Bytes,
+}
+
+pub struct SubmitResult {
+  request_id: Int,
+  audit: RequestAuditEvent,
+}
+
+pub struct ApproveResult {
+  token: Bytes,
+  audit: RequestAuditEvent,
+}
+
+pub struct RejectResult {
+  audit: RequestAuditEvent,
+}
+
+pub struct RequestQueue {
+  next_id: Int,
+  items: List<ApprovalRequest>,
+}
+
+fn valid_text(s: &String) -> Bool
+  intent "名前の文字列が空でなく、長すぎないか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = s.byte_len();
+  return n > 0 && n <= 256;
+}
+
+fn is_pending(s: &RequestStatus) -> Bool
+  intent "要求の状態が待ち（Pending）か"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    RequestStatus.Pending => true,
+    RequestStatus.Approved => false,
+    RequestStatus.Rejected => false,
+  };
+}
+
+fn status_code(s: &RequestStatus) -> Int
+  intent "状態を像に載せるための 1 バイト番号（0 = Pending、1 = Approved、2 = Rejected）"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    RequestStatus.Pending => 0,
+    RequestStatus.Approved => 1,
+    RequestStatus.Rejected => 2,
+  };
+}
+
+fn event_kind_code(k: &AuditEventKind) -> Int
+  intent "監査イベントの種類を像に載せるための 1 バイト番号（0 = Requested、1 = Approved、2 = Rejected）"
+  requires none
+  ensures none
+  effects none
+{
+  return match k {
+    AuditEventKind.Requested => 0,
+    AuditEventKind.Approved => 1,
+    AuditEventKind.Rejected => 2,
+  };
+}
+
+fn find_index(items: &List<ApprovalRequest>, request_id: Int) -> Option<Int>
+  intent "識別子に一致する承認要求の位置を探す"
+  requires none
+  ensures none
+  effects none
+{
+  if request_id <= 0 {
+    return None;
+  }
+  let mut i = 0;
+  while i < items.len() {
+    match items.get(i) {
+      Some(r) => {
+        if r.id == request_id {
+          return Some(i);
+        }
+      }
+      None => {
+        return None;
+      }
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn with_decision(items: &List<ApprovalRequest>, at: Int, status: RequestStatus, approver: &String) -> List<ApprovalRequest>
+  intent "位置 at の要求の状態と承認者を更新した一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    match items.get(i) {
+      Some(r) => {
+        let mut c = r.clone();
+        if i == at {
+          c.status = status.clone();
+          c.decided_by = approver.clone();
+        }
+        out.push(c);
+      }
+      None => {
+        return out;
+      }
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn map_approval_error(e: ApprovalError) -> RequestError
+  intent "K4a 承認簿の発行エラーを要求経路のエラーへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    ApprovalError.BadField => RequestError.BadField,
+    ApprovalError.SelfApproval => RequestError.SelfApproval,
+    _ => RequestError.IssueFailed,
+  };
+}
+
+impl RequestAuditEvent {
+  // 範囲: 監査イベントの内容を連結した像（試験での非露出確認用）。引数の値そのものや秘密は含まない。
+  pub fn image(self: &RequestAuditEvent) -> Bytes
+    intent "監査イベントの内容を連結した像を返す（引数は SHA-256 のみ）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = Bytes.new();
+    out.push_u32_be(self.request_id);
+    out.push(event_kind_code(&self.kind));
+    out.extend(&self.actor.as_bytes());
+    out.extend(&self.op.as_bytes());
+    out.push_u32_be(self.spec_version);
+    out.extend(&self.approver.as_bytes());
+    out.extend(&self.args_digest);
+    return out;
+  }
+}
+
+impl RequestQueue {
+  pub fn new() -> RequestQueue
+    intent "空の承認要求の待ち行列を作る"
+    requires none
+    ensures none
+    effects none
+  {
+    return RequestQueue { next_id: 1, items: List.new() };
+  }
+
+  pub fn len(self: &RequestQueue) -> Int
+    intent "登録された承認要求の総数（決定済みを含む）"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.items.len();
+  }
+
+  // 範囲: 行為者（エージェント）が承認要求を 1 件登録し、一意な識別子と登録イベントの監査情報を返す。引数そのものは保持せず SHA-256 だけを持つ。
+  pub fn submit(self: &mut RequestQueue, actor: &String, op: &String, spec_version: Int, args: &Bytes, requested_expires_at: Int) -> Result<SubmitResult, RequestError>
+    intent "承認要求を待ち状態で登録し、識別子と監査情報を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    if !valid_text(&actor) || !valid_text(&op) || spec_version < 0 || spec_version > 4294967295 || requested_expires_at < 0 {
+      return Err(RequestError.BadField);
+    }
+    let id = self.next_id;
+    self.next_id = self.next_id + 1;
+    let digest = sha256(&args);
+    self.items.push(ApprovalRequest { id: id, actor: actor.clone(), op: op.clone(), spec_version: spec_version, args_digest: digest.clone(), requested_expires_at: requested_expires_at, status: RequestStatus.Pending, decided_by: "" });
+    let ev = RequestAuditEvent { request_id: id, kind: AuditEventKind.Requested, actor: actor.clone(), op: op.clone(), spec_version: spec_version, approver: "", args_digest: digest };
+    return Ok(SubmitResult { request_id: id, audit: ev });
+  }
+
+  // 範囲: 承認者が待ち状態の要求を許可し、K4a の承認（内容結び付け・単回・期限つき）を発行する。自己承認・期限切れ・決定済み・不明・不正な欄は拒否し、承認を発行しない。
+  pub fn approve(self: &mut RequestQueue, book: &mut ApprovalBook, request_id: Int, approver: &String, now: Int) -> Result<ApproveResult, RequestError>
+    intent "承認者が承認要求を許可し、K4a の単回承認トークンと監査情報を返す"
+    requires none
+    ensures none
+    effects random
+  {
+    if !valid_text(&approver) || now < 0 {
+      return Err(RequestError.BadField);
+    }
+    let mut at = 0;
+    match find_index(&self.items, request_id) {
+      Some(i) => {
+        at = i;
+      }
+      None => {
+        return Err(RequestError.NotFound);
+      }
+    }
+    let mut req = ApprovalRequest { id: 0, actor: "", op: "", spec_version: 0, args_digest: Bytes.new(), requested_expires_at: 0, status: RequestStatus.Rejected, decided_by: "" };
+    match self.items.get(at) {
+      Some(r) => {
+        req = r.clone();
+      }
+      None => {
+        return Err(RequestError.NotFound);
+      }
+    }
+    if !is_pending(&req.status) {
+      return Err(RequestError.AlreadyDecided);
+    }
+    if approver == req.actor {
+      return Err(RequestError.SelfApproval);
+    }
+    if now >= req.requested_expires_at {
+      return Err(RequestError.Expired);
+    }
+    let token = book.issue_digest(&approver, &req.actor, &req.op, req.spec_version, &req.args_digest, req.requested_expires_at).map_err(|e| map_approval_error(e))?;
+    self.items = with_decision(&self.items, at, RequestStatus.Approved, &approver);
+    let ev = RequestAuditEvent { request_id: req.id, kind: AuditEventKind.Approved, actor: req.actor, op: req.op, spec_version: req.spec_version, approver: approver.clone(), args_digest: req.args_digest };
+    return Ok(ApproveResult { token: token, audit: ev });
+  }
+
+  // 範囲: 承認者が待ち状態の要求を却下する。却下した要求からは承認を発行できない。自己決定・決定済み・不明・不正な欄は拒否する。
+  pub fn reject(self: &mut RequestQueue, request_id: Int, approver: &String) -> Result<RejectResult, RequestError>
+    intent "承認者が承認要求を却下し、監査情報を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    if !valid_text(&approver) {
+      return Err(RequestError.BadField);
+    }
+    let mut at = 0;
+    match find_index(&self.items, request_id) {
+      Some(i) => {
+        at = i;
+      }
+      None => {
+        return Err(RequestError.NotFound);
+      }
+    }
+    let mut req = ApprovalRequest { id: 0, actor: "", op: "", spec_version: 0, args_digest: Bytes.new(), requested_expires_at: 0, status: RequestStatus.Rejected, decided_by: "" };
+    match self.items.get(at) {
+      Some(r) => {
+        req = r.clone();
+      }
+      None => {
+        return Err(RequestError.NotFound);
+      }
+    }
+    if !is_pending(&req.status) {
+      return Err(RequestError.AlreadyDecided);
+    }
+    if approver == req.actor {
+      return Err(RequestError.SelfApproval);
+    }
+    self.items = with_decision(&self.items, at, RequestStatus.Rejected, &approver);
+    let ev = RequestAuditEvent { request_id: req.id, kind: AuditEventKind.Rejected, actor: req.actor, op: req.op, spec_version: req.spec_version, approver: approver.clone(), args_digest: req.args_digest };
+    return Ok(RejectResult { audit: ev });
+  }
+
+  pub fn get(self: &RequestQueue, request_id: Int) -> Option<ApprovalRequest>
+    intent "識別子に対応する承認要求の写しを返す（引数そのものは含まない）"
+    requires none
+    ensures none
+    effects none
+  {
+    return match find_index(&self.items, request_id) {
+      Some(i) => match self.items.get(i) {
+        Some(r) => Some(r.clone()),
+        None => None,
+      },
+      None => None,
+    };
+  }
+
+  pub fn pending(self: &RequestQueue) -> List<ApprovalRequest>
+    intent "待ち状態の承認要求の一覧を返す（引数そのものは含まない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = List.new();
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(r) => {
+          if is_pending(&r.status) {
+            out.push(r.clone());
+          }
+        }
+        None => {
+          return out;
+        }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+
+  pub fn all(self: &RequestQueue) -> List<ApprovalRequest>
+    intent "全承認要求の一覧を返す（引数そのものは含まない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = List.new();
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(r) => {
+          out.push(r.clone());
+        }
+        None => {
+          return out;
+        }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+
+  // 範囲: 待ち行列の内容の像（試験での非露出確認用）。引数そのものは含まず、SHA-256 だけが入る。
+  pub fn image(self: &RequestQueue) -> Bytes
+    intent "承認要求の待ち行列を連結した像を返す（引数は SHA-256 のみ）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = Bytes.new();
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(r) => {
+          out.push_u32_be(r.id);
+          out.extend(&r.actor.as_bytes());
+          out.extend(&r.op.as_bytes());
+          out.push_u32_be(r.spec_version);
+          out.extend(&r.args_digest);
+          out.push(status_code(&r.status));
+          out.extend(&r.decided_by.as_bytes());
+        }
+        None => {
+          return out;
+        }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+}
