@@ -1178,8 +1178,38 @@ fn read_existing_checkpoint_file(cp_path: &String) -> Result<Bytes, CliResult>
   return read_bounded(&cp_p).map_err(|e| rejected(&"bad_checkpoint_file"));
 }
 
-fn cmd_rotate_signing_key_locked(state_path: &String, kek: Secret, old_sk: &EcdsaP256PrivateKey, new_sk: &EcdsaP256PrivateKey, new_pub_path: &String, has_gate_cp: Bool, gate_cp_path: &String, has_app_cp: Bool, app_cp_path: &String) -> Result<CliResult, CliResult>
-  intent "排他ロック保持下で旧署名鍵照合・引き継ぎ確認点検証と再署名・拘束更新・監査記録・0600 原子的保存を行う"
+fn same_content_as_existing(target_path: &String, other_path: &String) -> Bool
+  intent "書き出し先に既存の通常ファイルがあり、その内容が別の入力・状態ファイルと同一なら true（パスの綴りが違っても同じ実体を指す別名を、文字列比較に頼らず内容で見抜く）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  return match read_bounded(&Path.new(&target_path)) {
+    Ok(a) => match read_bounded(&Path.new(&other_path)) {
+      Ok(b) => a.byte_len() == b.byte_len() && ct_eq(&a, &b),
+      Err(e) => false,
+    },
+    Err(e) => false,
+  };
+}
+
+fn resign_or_keep_resigned(entry: &KuraEntry, is_gate: Bool, existing: &Bytes, old_pub: &EcdsaP256PublicKey, new_pub: &EcdsaP256PublicKey, new_sk: &EcdsaP256PrivateKey) -> Result<Bytes, CliResult>
+  intent "既存確認点を旧公開鍵で再署名する。すでに新公開鍵で再署名済み（前回の中断後の再実行）ならそのまま採用して再実行を可能にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match entry.resign_audit_checkpoint(side_of(is_gate), &existing, &old_pub, &new_sk) {
+    Ok(resigned) => Ok(resigned),
+    Err(e) => match entry.verify_audit_checkpoint(side_of(is_gate), &existing, &new_pub) {
+      Ok(count) => Ok(existing.clone()),
+      Err(e2) => Err(rejected(&checkpoint_reason(&e))),
+    },
+  };
+}
+
+fn cmd_rotate_signing_key_locked(state_path: &String, guard_paths: &List<String>, kek: Secret, old_sk: &EcdsaP256PrivateKey, new_sk: &EcdsaP256PrivateKey, new_pub_path: &String, has_gate_cp: Bool, gate_cp_path: &String, has_app_cp: Bool, app_cp_path: &String) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で旧署名鍵照合・出力先の別名検査・引き継ぎ確認点の検証と再署名を行い、新公開鍵・確認点を先に書き出してから、最後に拘束更新後の状態像を 0600 原子的に保存する"
   requires none
   ensures none
   effects fs, random
@@ -1187,23 +1217,37 @@ fn cmd_rotate_signing_key_locked(state_path: &String, kek: Secret, old_sk: &Ecds
   let mut entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
   let old_pub = ecdsa_p256_public_key(&old_sk);
   let old_pub_hash = sha256(&old_pub.to_bytes());
-  let new_pub_bytes = ecdsa_p256_public_key(&new_sk).to_bytes();
+  let new_pub = ecdsa_p256_public_key(&new_sk);
+  let new_pub_bytes = new_pub.to_bytes();
   let new_pub_hash = sha256(&new_pub_bytes);
   if !entry.matches_signing_pubkey(&old_pub_hash) {
     return Err(rejected(&"signing_key_mismatch"));
   }
+  // 新公開鍵の出力先が状態像・鍵・資格と同じ実体（./state や ../dir/state など綴りの違う別名、ハードリンク）だと、
+  // 書き出しで状態像などが 65 バイトの公開鍵に置き換わり復元できなくなる。状態を変える前に内容で見抜いて拒否する。
+  if same_content_as_existing(&new_pub_path, &state_path) {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  let mut gi = 0;
+  while gi < guard_paths.len() {
+    if same_content_as_existing(&new_pub_path, &arg_at(&guard_paths, gi)) {
+      return Err(rejected(&"bad_pubkey_file"));
+    }
+    gi = gi + 1;
+  }
   let mut resigned_gate = Bytes.new();
   if has_gate_cp {
     let existing = read_existing_checkpoint_file(&gate_cp_path)?;
-    resigned_gate = entry.resign_audit_checkpoint(AuditSide.Gate, &existing, &old_pub, &new_sk).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+    resigned_gate = resign_or_keep_resigned(&entry, true, &existing, &old_pub, &new_pub, &new_sk)?;
   }
   let mut resigned_app = Bytes.new();
   if has_app_cp {
     let existing = read_existing_checkpoint_file(&app_cp_path)?;
-    resigned_app = entry.resign_audit_checkpoint(AuditSide.Approval, &existing, &old_pub, &new_sk).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+    resigned_app = resign_or_keep_resigned(&entry, false, &existing, &old_pub, &new_pub, &new_sk)?;
   }
   let u_ok = entry.rotate_signing_key(&old_pub_hash, &new_pub_hash).map_err(|e| rejected(&rotate_reason(&e)))?;
-  entry.save_file(&Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  // 失敗しうる書き出し（新公開鍵・確認点の引き継ぎ）を状態像の確定より前に行う。出力先ディレクトリの欠落などで失敗しても
+  // 状態像は旧署名鍵の拘束のまま変わらず、同じコマンドを出力先を直して再実行できる（再署名済みの確認点は採用される）。
   write_atomic_0600(&Path.new(&new_pub_path), &new_pub_bytes).map_err(|e| rejected(&"io"))?;
   if has_gate_cp {
     write_atomic_0600(&Path.new(&gate_cp_path), &resigned_gate).map_err(|e| rejected(&"io"))?;
@@ -1211,6 +1255,7 @@ fn cmd_rotate_signing_key_locked(state_path: &String, kek: Secret, old_sk: &Ecds
   if has_app_cp {
     write_atomic_0600(&Path.new(&app_cp_path), &resigned_app).map_err(|e| rejected(&"io"))?;
   }
+  entry.save_file(&Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
   return Ok(word_result(0, &"ok"));
 }
 
@@ -1347,7 +1392,15 @@ fn cmd_rotate_signing_key(args: &List<String>) -> Result<CliResult, CliResult>
     }
   }
   let lock = acquire_state_lock(&state_path)?;
-  let res = cmd_rotate_signing_key_locked(&state_path, kek.secret, &old_sk.key, &new_sk.key, &new_pub_path, has_gate_cp, &gate_cp_path, has_app_cp, &app_cp_path);
+  let mut guard_paths = List.new();
+  guard_paths.push(kek_path.clone());
+  guard_paths.push(old_sk_path.clone());
+  guard_paths.push(new_sk_path.clone());
+  if has_creds {
+    guard_paths.push(reg_path.clone());
+    guard_paths.push(app_path.clone());
+  }
+  let res = cmd_rotate_signing_key_locked(&state_path, &guard_paths, kek.secret, &old_sk.key, &new_sk.key, &new_pub_path, has_gate_cp, &gate_cp_path, has_app_cp, &app_cp_path);
   release_state_lock(lock);
   return res;
 }
