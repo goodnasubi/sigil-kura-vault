@@ -556,7 +556,7 @@ fn cl_raw(cmd: &String, input: &List<String>) -> ClientResult
   intent "クライアントを引数文字列そのままで実行する"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   return run_client(&words(&cmd), &input);
 }
@@ -565,7 +565,7 @@ fn cl(port: Int, cmd: &String, input: &List<String>) -> ClientResult
   intent "127.0.0.1 の <port> に対してクライアントを実行する"
   requires port >= 1 && port <= 65535
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   let mut line = port_text(port).as_bytes();
   line.push(32);
@@ -639,11 +639,70 @@ fn raw_http(code_line: &String, headers: &String, body: &String) -> Bytes
   return out;
 }
 
+fn serve_hang(port_out: &Atomic<Int>) -> Int
+  intent "接続を受けても応答も切断も返さず待つローカル受け口（無応答の検証用）"
+  requires none
+  ensures none
+  effects clock, net.server, task.share, task.suspend
+{
+  match net.listen(&"127.0.0.1", 0, 16) {
+    Ok(listener) => {
+      port_out.store(listener.local_port());
+      match listener.accept() {
+        Ok(stream) => {
+          let _ = stream.read(4096);
+          task.sleep(12000);
+          let _ = stream.shutdown();
+          return 1;
+        }
+        Err(e) => {
+          return 0;
+        }
+      }
+    }
+    Err(e) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn t_hang() -> Result<Bool, Int>
+  intent "検査 40: 接続を受けたまま応答しない相手に対し、期限内に timeout で失敗する（成功を装わず、終了できる）"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  let res = task.scope(|s| {
+    let port = Atomic.new(0);
+    let port_c = port.clone();
+    let t = s.spawn(move || serve_hang(&port_c));
+    let mut p = 0;
+    match wait_port(&port) {
+      Ok(v) => {
+        p = v;
+      }
+      Err(c) => {
+        let _ = t.join();
+        return Err(c);
+      }
+    }
+    let r = cl(p, &"audit", &no_input());
+    let _ = t.join();
+    if !is_word(&r, 1, &"rejected\ntimeout\n") {
+      return Err(40);
+    }
+    return Ok(true);
+  });
+  let _ = res?;
+  return Ok(true);
+}
+
 fn t_args_and_hosts() -> Result<Bool, Int>
   intent "検査 1〜24: 127.0.0.1 以外の接続先・不正ポート・引数過不足を接続前に理由付きで拒否し、登録・決定・読み出しのコマンドが無い"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   // 127.0.0.1 以外は、閉じたポートでも connect_failed ではなく host_not_loopback（接続前に拒否）
   let hosts = words(&"localhost 0.0.0.0 ::1 127.0.0.2 example.com 127.0.0.1.evil 127.1 [::1] LOCALHOST");
@@ -783,7 +842,7 @@ fn run_flow(sport: Int, target: &String, state_path: &String, be_hits: &Atomic<I
   intent "試験側が人間用資格で登録・決定し、クライアントは操作依頼・要約確認・監査確認だけを行う一周"
   requires sport >= 1 && sport <= 65535
   ensures none
-  effects fs.read, net.client, task.share, task.suspend
+  effects clock, fs.read, net.client, task
 {
   // 人間側の登録（クライアントには無い経路。試験側が資格つきで行う）
   let r_s1 = http_send(sport, &"POST", &"/v1/secrets", &build_put_body(&"api/demo", &secret_main()))?;
@@ -984,6 +1043,12 @@ pub fn main() -> Int
     }
   }
   match t_args_and_hosts() {
+    Ok(ok) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+  match t_hang() {
     Ok(ok) => {}
     Err(code) => {
       return code;

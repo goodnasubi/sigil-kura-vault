@@ -9,7 +9,7 @@ module kura.client
 //   人間用資格（承認資格ファイル）を読む・保持する・送る経路は無い。このファイルはファイルを一切開かず、`fs` 効果も持たない。
 // - 接続先は 127.0.0.1 だけ。それ以外のホスト指定（localhost・0.0.0.0・::1・名前）は host_not_loopback で、接続を試みる前に拒否する。
 // - 依頼の引数は標準入力で受け、コマンド引数に残さない。サーバーの応答本体はそのまま伝え、改変しない。
-// - 失敗は閉じる。接続できない・応答が壊れている・長さが合わない・想定外の形の応答は、理由の語を出して失敗し、成功を装わない。
+// - 失敗は閉じる。接続できない・期限内に応答がない（timeout）・応答が壊れている・長さが合わない・想定外の形の応答は、理由の語を出して失敗し、成功を装わない。
 // - 終了コード（K6b CLI と同じ）: 0 = 成功、1 = 拒否・失敗（先頭 2 行は `rejected` と理由の語、または監査の broken）、2 = 使い方の誤り。
 // - 範囲外: 外部公開、TLS、承認の通知・画面、本人確認、登録・決定・秘密読み出し、実在サービスへの接続。
 
@@ -383,7 +383,7 @@ fn parse_content_length(buf: &Bytes, head_end: Int) -> Option<Int>
   return Some(length);
 }
 
-fn exchange(port: Int, method: &String, path: &String, body: &Bytes) -> Result<ParsedReply, ClientResult>
+fn exchange_once(port: Int, method: &String, path: &String, body: &Bytes) -> Result<ParsedReply, ClientResult>
   intent "127.0.0.1:<port> へ HTTP/1.1 要求を 1 件送り、上限付きで応答を読んで厳密に検査する（失敗は閉じる）"
   requires port >= 1 && port <= 65535
   ensures none
@@ -425,6 +425,27 @@ fn exchange(port: Int, method: &String, path: &String, body: &Bytes) -> Result<P
   }
   let reply_body = wire.slice(head_end + 4, wire.byte_len()).map_err(|e| rejected(&"bad_response"))?;
   return Ok(ParsedReply { status: status, body: reply_body });
+}
+
+fn exchange_timeout_ms() -> Int
+  intent "接続・送信・受信を含む 1 回の交換全体の期限（10 秒。サーバーの代行実行の待ち 5 秒より長い）"
+  requires none
+  ensures none
+  effects none
+{
+  return 10000;
+}
+
+fn exchange(port: Int, method: &String, path: &String, body: &Bytes) -> Result<ParsedReply, ClientResult>
+  intent "exchange_once を期限付きで行う。無応答・切断待ちは timeout で失敗し、成功を装わない"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  return match task.timeout(exchange_timeout_ms(), || exchange_once(port, &method, &path, &body)) {
+    Some(r) => r,
+    None => Err(rejected(&"timeout")),
+  };
 }
 
 fn starts_with(b: &Bytes, lit: &Bytes) -> Bool
@@ -484,7 +505,7 @@ fn cmd_call(port: Int, args: &List<String>, at: Int, input: &List<String>) -> Re
   intent "call: 行為者・操作・宛先・メソッド・パスと標準入力の引数を、サーバーの行形式の本文にして POST /v1/call へ送る"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   if args.len() != at + 6 {
     return Err(usage());
@@ -524,7 +545,7 @@ fn cmd_get(port: Int, args: &List<String>, at: Int, path: &String, expected_args
   intent "読み取り専用の GET（requests・status・audit）を送る。本文は送らない"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   if args.len() != at + 1 + expected_args {
     return Err(usage());
@@ -537,7 +558,7 @@ fn cmd_status(port: Int, args: &List<String>, at: Int) -> Result<ClientResult, C
   intent "status: 承認要求 1 件の要約を GET /v1/requests/<id> で確認する（番号は 1 以上の 10 進数字だけ）"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   let id_text = arg_at(&args, at + 1);
   if args.len() != at + 2 || !all_digits(&id_text) || id_text.byte_len() > 9 {
@@ -557,7 +578,7 @@ fn dispatch(args: &List<String>, input: &List<String>) -> Result<ClientResult, C
   intent "コマンド名で振り分ける。call・requests・status・audit 以外（登録・決定・読み出しを含む）は使い方の誤り"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   let target = parse_target(&args)?;
   let cmd = arg_at(&args, target.cmd_at);
@@ -580,7 +601,7 @@ pub fn run_client(args: &List<String>, input: &List<String>) -> ClientResult
   intent "コマンドを 1 つ実行して結果を返す（接続先は 127.0.0.1 のみ。未知のコマンド・引数の過不足は使い方の誤り。失敗は閉じる）"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   return match dispatch(&args, &input) {
     Ok(r) => r,

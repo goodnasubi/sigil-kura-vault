@@ -64,7 +64,7 @@ pub fn main() -> Int
   intent "エージェント向けクライアント（コマンドを 1 つ実行し、応答を出力して終了コードで合否を返す）"
   requires none
   ensures none
-  effects console, env, net.client, process, task.suspend
+  effects clock, console, env, net.client, process, task.spawn, task.suspend
 {
   let args = env.args();
   let mut input = List.new();
