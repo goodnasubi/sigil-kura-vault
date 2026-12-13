@@ -219,9 +219,9 @@ if [ "$cfuncs" != "$cwant" ]; then
   echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
   exit 1
 fi
-# コマンド名の分岐は固定の 10 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+# コマンド名の分岐は固定の 12 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
 cmds="$(sed -n 's/^  if cmd == "\([a-z-]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
-ccmds="audit call checkpoint decide init put register requests rotate-kek status "
+ccmds="audit call checkpoint decide init put register requests rotate-credentials rotate-kek rotate-signing-key status "
 if [ "$cmds" != "$ccmds" ]; then
   echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
   exit 1
