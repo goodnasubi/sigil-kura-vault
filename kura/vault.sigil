@@ -81,6 +81,68 @@ fn valid_name(name: &String) -> Bool
   return n > 0 && n <= 256;
 }
 
+fn censor_all(data: &Bytes, needles: &List<Bytes>, mark: &Bytes) -> Bytes
+  intent "data の中の、どれかの needle に覆われる位置をまとめて mark に置き換えた複製を返す（重なる一致も 1 つの区間として伏せる。空の needle は無視する）"
+  requires none
+  ensures none
+  effects none
+{
+  let len = data.byte_len();
+  let mut covered = Bytes.new();
+  let mut p = 0;
+  while p < len {
+    covered.push(0);
+    p = p + 1;
+  }
+  let mut k = 0;
+  while k < needles.len() {
+    match needles.get(k) {
+      Some(nd) => {
+        let n = nd.byte_len();
+        let mut i = 0;
+        let mut done = 0;
+        while n > 0 && i + n <= len {
+          match data.slice(i, i + n) {
+            Ok(s) => {
+              if s == nd {
+                let mut j = i;
+                if done > j {
+                  j = done;
+                }
+                while j < i + n {
+                  covered.set(j, 1);
+                  j = j + 1;
+                }
+                done = i + n;
+              }
+            }
+            Err(e) => {}
+          }
+          i = i + 1;
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  let mut out = Bytes.new();
+  let mut q = 0;
+  let mut in_run = false;
+  while q < len {
+    if covered.get(q).unwrap_or(1) == 1 {
+      if !in_run {
+        out.extend(&mark);
+        in_run = true;
+      }
+    } else {
+      in_run = false;
+      out.push(data.get(q).unwrap_or(0));
+    }
+    q = q + 1;
+  }
+  return out;
+}
+
 fn find(items: &List<Sealed>, name: &String) -> Option<Int>
   intent "名前に一致する項目の位置を探す"
   requires none
@@ -361,5 +423,34 @@ impl Vault {
         }
       }
     }
+  }
+
+  // 範囲: 保管中のすべての秘密と一致する部分を `[REDACTED]` に置き換えて返す（応答の検閲）。重なる一致は 1 つの区間として伏せる。出るのは検閲後のバイト列だけで、秘密は返さない。
+  // 限界: 一致は、保管した値のままの並びに限る。宛先が値を変形（符号化・分割・大文字小文字の変更）して返す場合は伏せられない（ADR 0001 の守らない範囲の境界）。
+  // 空の秘密は何にでも一致してしまうので対象にしない。復号できない（改ざん）項目があれば、検閲できないので Err を返し、未検閲の data は返さない。
+  pub fn censor(self: &Vault, data: &Bytes) -> Result<Bytes, VaultError>
+    intent "応答から、保管中の秘密と一致する部分を伏せて返す（検閲できなければ未検閲のまま返さない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mark = "[REDACTED]".as_bytes();
+    let mut needles = List.new();
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(it) => {
+          let dek = open_dek(&self.kek, &it)?;
+          let n = Nonce96.from_slice(&it.nonce).map_err(|e| VaultError.Tampered)?;
+          let secret = aes256_gcm_open(&dek, &n, &aad(&it.name, it.version), &it.sealed).map_err(|e| VaultError.Tampered)?;
+          needles.push(secret.expose());
+        }
+        None => {
+          return Err(VaultError.NotFound);
+        }
+      }
+      i = i + 1;
+    }
+    return Ok(censor_all(&data, &needles, &mark));
   }
 }

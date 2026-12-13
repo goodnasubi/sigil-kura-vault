@@ -1,0 +1,175 @@
+module tests.censor_k3b
+  targets server
+  trust none
+
+use kura.vault.Vault;
+
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+
+fn kek() -> Secret
+  intent "試験用の KEK（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 1);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn flip(img: &Bytes, pos: Int) -> Bytes
+  intent "pos のバイトを 1 つ反転した複製を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut c = img.clone();
+  let v = c.get(pos).unwrap_or(0);
+  c.set(pos, (v + 1) % 256);
+  return c;
+}
+
+fn put(v: &mut Vault, name: &String, value: &String) -> Bool
+  intent "試験用の秘密を保管する（成功したか）"
+  requires none
+  ensures none
+  effects random
+{
+  return match v.put(&name, Secret.from_bytes(value.as_bytes())) {
+    Ok(n) => true,
+    Err(e) => false,
+  };
+}
+
+fn censored(v: &Vault, text: &String) -> Bytes
+  intent "検閲した結果を返す（Err なら空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match v.censor(&text.as_bytes()) {
+    Ok(b) => b,
+    Err(e) => Bytes.new(),
+  };
+}
+
+pub fn main() -> Int
+  intent "Kura K3b-1 の検閲の試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects random
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
+
+fn run() -> Result<Int, Int>
+  intent "検査を順に実行し、最初に失敗した検査の番号を Err で返す"
+  requires none
+  ensures none
+  effects random
+{
+  let mut v = Vault.new(kek()).map_err(|e| 1)?;
+  if !put(&mut v, &"api/a", &"SECRET-alpha-0001") {
+    return Err(2);
+  }
+
+  // 中・先頭・末尾の一致が伏せられ、秘密は残らない
+  let mid = censored(&v, &"before SECRET-alpha-0001 after");
+  if mid != "before [REDACTED] after".as_bytes() {
+    return Err(3);
+  }
+  if censored(&v, &"SECRET-alpha-0001 tail") != "[REDACTED] tail".as_bytes() {
+    return Err(4);
+  }
+  if censored(&v, &"head SECRET-alpha-0001") != "head [REDACTED]".as_bytes() {
+    return Err(5);
+  }
+  // 複数回の出現
+  if censored(&v, &"SECRET-alpha-0001 and SECRET-alpha-0001") != "[REDACTED] and [REDACTED]".as_bytes() {
+    return Err(6);
+  }
+  // 一致しなければ変わらない
+  if censored(&v, &"nothing here") != "nothing here".as_bytes() {
+    return Err(7);
+  }
+  // 空の入力は空のまま
+  if censored(&v, &"").byte_len() != 0 {
+    return Err(8);
+  }
+
+  // 複数の秘密: どちらも伏せる
+  if !put(&mut v, &"api/b", &"TOKEN-beta-9999") {
+    return Err(9);
+  }
+  let both = censored(&v, &"x SECRET-alpha-0001 y TOKEN-beta-9999 z");
+  if contains_sub(&both, &"SECRET-alpha-0001".as_bytes()) || contains_sub(&both, &"TOKEN-beta-9999".as_bytes()) {
+    return Err(10);
+  }
+  if both != "x [REDACTED] y [REDACTED] z".as_bytes() {
+    return Err(11);
+  }
+
+  // 重なる一致は 1 つの区間として伏せる（先に消した側の残りが漏れない）
+  let mut w = Vault.new(kek()).map_err(|e| 12)?;
+  if !put(&mut w, &"o/1", &"abcd") {
+    return Err(13);
+  }
+  if !put(&mut w, &"o/2", &"cdef") {
+    return Err(14);
+  }
+  if censored(&w, &"xabcdefx") != "x[REDACTED]x".as_bytes() {
+    return Err(15);
+  }
+
+  // 空の秘密は対象にしない（全体に一致して応答が壊れない）
+  let mut e = Vault.new(kek()).map_err(|x| 16)?;
+  if !put(&mut e, &"empty", &"") {
+    return Err(17);
+  }
+  if censored(&e, &"unchanged text") != "unchanged text".as_bytes() {
+    return Err(18);
+  }
+
+  // 改ざんされた項目があるときは、検閲できないので Err を返し、未検閲の data を返さない
+  let img = v.to_bytes();
+  let last = img.byte_len() - 1;
+  let t = Vault.from_bytes(kek(), &flip(&img, last)).map_err(|x| 19)?;
+  match t.censor(&"SECRET-alpha-0001".as_bytes()) {
+    Ok(b) => {
+      return Err(20);
+    }
+    Err(x) => {}
+  }
+  return Err(0);
+}
