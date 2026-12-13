@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -31,6 +31,9 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . kura/server.sigil
 "$SIGIL" check --root . kura/server_main.sigil
 "$SIGIL" check --root . tests/server_k7a.sigil
+"$SIGIL" check --root . kura/client.sigil
+"$SIGIL" check --root . kura/client_main.sigil
+"$SIGIL" check --root . tests/client_k8a.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
@@ -337,3 +340,106 @@ if grep -q 'dummy-srv-' "$SST" "$KURA_TMP_F"/r* "$KURA_TMP_F/srv.out" "$KURA_TMP
 [ "$(stat -c %a "$SST")" = "600" ] || { echo "状態ファイルの権限が 0600 でない" >&2; exit 1; }
 [ "$(stat -c %a "$KURA_TMP_F/.srv.state.lock")" = "600" ] || { echo "ロックファイルの権限が 0600 でない" >&2; exit 1; }
 echo "K7a 実バイナリの一周も通った"
+
+echo "== 24. K8a エージェント向けクライアント: 公開 API・コマンド・ファイル非接触の面（登録・決定・秘密読み出し・人間用資格の経路が無い。ADR 0001 決定 2）"
+clspec="$("$SIGIL" spec --root . kura/client.sigil)"
+clfuncs="$(printf '%s\n' "$clspec" | sed -n 's/^関数 \([a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+clwant="needs_input run_client "
+if [ "$clfuncs" != "$clwant" ]; then
+  echo "クライアントの公開関数の集合が想定と違う: [$clfuncs] (想定 [$clwant])" >&2
+  exit 1
+fi
+clcmds="$(sed -n 's/^  if cmd == "\([a-z]*\)" {$/\1/p' kura/client.sigil | sort | tr '\n' ' ')"
+clwant_cmds="audit call requests status "
+if [ "$clcmds" != "$clwant_cmds" ]; then
+  echo "クライアントのコマンドの集合が想定と違う: [$clcmds] (想定 [$clwant_cmds])" >&2
+  exit 1
+fi
+# コメントを除いた本文に、登録・決定の経路、資格、ファイル・鍵・秘密の型が現れない
+code_only="$(cat kura/client.sigil kura/client_main.sigil | grep -v '^ *//')"
+for forbidden in '/v1/secrets' '/v1/ops' '/decide' 'approval' 'File' 'Path' 'read_bounded' 'Secret' 'Vault' 'KuraEntry' 'use kura\.server\.' 'use kura\.cli\.'; do
+  if printf '%s\n' "$code_only" | grep -q -- "$forbidden"; then
+    echo "クライアントに禁止された経路・型が現れた: $forbidden" >&2; exit 1
+  fi
+done
+# 効果は net.client・task.suspend（と入口の console・env・process）だけで、fs を持たない
+if printf '%s\n' "$code_only" | grep '^ *effects' | grep -q 'fs'; then
+  echo "クライアントが fs 効果を持つ" >&2; exit 1
+fi
+echo "ok: クライアントの公開関数 = $clfuncs / コマンド = $clcmds"
+
+echo "== 25. K8a エージェント向けクライアント: 境界検証の実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+KURA_TMP_G="$(mktemp -d)"
+trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C" "$KURA_TMP_D" "$KURA_TMP_E" "$KURA_TMP_F" "$KURA_TMP_G"' EXIT
+KURA_TEST_DIR="$KURA_TMP_G" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* --allow fs.read="$KURA_TMP_G" --allow fs.write="$KURA_TMP_G" tests/client_k8a.sigil
+echo "K8a 境界検証も全て通った"
+
+echo "== 26. K8a エージェント向けクライアント: 実バイナリでの一周（サーバー実バイナリ + クライアント実バイナリ。登録・決定は人間用資格つき HTTP）"
+"$SIGIL" build --raw-argv kura/client_main.sigil main -o "$KURA_TMP_G/kura-client" >/dev/null
+CL="$KURA_TMP_G/kura-client"; GST="$KURA_TMP_G/g.state"; GKEK="$KURA_TMP_G/g.kek"; GAPP="$KURA_TMP_G/g.approval"
+head -c 32 /dev/urandom > "$GKEK"
+(umask 077; printf 'dummy-cl-approval-%014d' 1 > "$GAPP")
+"$K" init "$GST" "$GKEK" 600 >/dev/null
+"$SRV" "$GST" "$GKEK" "$GAPP" 127.0.0.1 0 >"$KURA_TMP_G/srv.out" 2>"$KURA_TMP_G/srv.err" &
+SRV_PID=$!
+GPORT=""
+for _ in $(seq 1 50); do
+  if [ "$(wc -l < "$KURA_TMP_G/srv.out")" -ge 2 ]; then GPORT="$(sed -n '2p' "$KURA_TMP_G/srv.out")"; break; fi
+  sleep 0.1
+done
+[ -n "$GPORT" ] || { echo "サーバーの待ち受けポートが取得できない" >&2; exit 1; }
+{ cat "$GAPP"; printf '\napi/demo\ndummy-cl-secret-K8A-SMOKE\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${GPORT}/v1/secrets" >/dev/null
+{ cat "$GAPP"; printf '\npay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${GPORT}/v1/ops" >/dev/null
+# 操作依頼（承認が要るので pending）。依頼の引数は標準入力で、コマンド引数に残さない
+printf 'dummy-cl-arg-K8A-SMOKE\n' | "$CL" "$GPORT" call agent-1 pay 127.0.0.1:9 POST /v1/pay >"$KURA_TMP_G/c1"
+[ "$(cat "$KURA_TMP_G/c1")" = "$(printf 'ok\npending\n1')" ]
+"$CL" "$GPORT" requests >"$KURA_TMP_G/c2"
+"$CL" 127.0.0.1 "$GPORT" status 1 >"$KURA_TMP_G/c3"
+grep -qx pending "$KURA_TMP_G/c3"
+"$CL" "$GPORT" audit >"$KURA_TMP_G/c4"
+grep -qx intact "$KURA_TMP_G/c4"
+# 登録・決定・秘密読み出しのコマンドは存在しない（使い方の誤り 2）。127.0.0.1 以外は接続前に拒否（1）
+for bad in "put api/demo" "register" "decide 1 allow alice" "secrets" "ops" "get api/demo" "read api/demo"; do
+  set +e
+  # shellcheck disable=SC2086
+  "$CL" "$GPORT" $bad </dev/null >"$KURA_TMP_G/bad.out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" = 2 ] || { echo "禁止コマンド [$bad] の終了コードが 2 でない: $rc" >&2; exit 1; }
+  grep -qx usage "$KURA_TMP_G/bad.out"
+done
+for host in localhost 0.0.0.0 ::1 127.0.0.2; do
+  set +e
+  "$CL" "$host" "$GPORT" audit >"$KURA_TMP_G/bad.out" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" = 1 ] || { echo "ホスト [$host] の終了コードが 1 でない: $rc" >&2; exit 1; }
+  grep -qx host_not_loopback "$KURA_TMP_G/bad.out"
+done
+# 拒否の理由がそのまま伝わる（仕様に無い操作）
+set +e
+"$CL" "$GPORT" call agent-1 nosuch 127.0.0.1:9 POST /v1/pay </dev/null >"$KURA_TMP_G/c5" 2>&1
+rc=$?
+set -e
+[ "$rc" = 1 ] || { echo "仕様に無い操作の終了コードが 1 でない: $rc" >&2; exit 1; }
+grep -qx unknown_op "$KURA_TMP_G/c5"
+# 人間側の決定（資格つき）の後、クライアントからの再依頼は宛先へ届く（受け口は無いので exec 失敗系の拒否になり、成功を装わない）
+{ cat "$GAPP"; printf '\nallow\nalice\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${GPORT}/v1/requests/1/decide" >/dev/null
+set +e
+printf 'dummy-cl-arg-K8A-SMOKE\n' | "$CL" "$GPORT" call agent-1 pay 127.0.0.1:9 POST /v1/pay >"$KURA_TMP_G/c6" 2>&1
+rc=$?
+set -e
+[ "$rc" = 1 ] || { echo "宛先に受け口が無いときの終了コードが 1 でない: $rc" >&2; exit 1; }
+grep -qx rejected "$KURA_TMP_G/c6"
+kill "$SRV_PID" 2>/dev/null || true
+wait "$SRV_PID" 2>/dev/null || true
+if grep -q 'dummy-cl-' "$GST" "$KURA_TMP_G"/c* "$KURA_TMP_G/srv.out" "$KURA_TMP_G/srv.err" "$KURA_TMP_G/bad.out"; then echo "秘密・依頼の引数が状態ファイルまたは出力に現れた" >&2; exit 1; fi
+# サーバーを止めた後は接続できず、成功を装わない
+set +e
+"$CL" "$GPORT" audit >"$KURA_TMP_G/c7" 2>&1
+rc=$?
+set -e
+[ "$rc" = 1 ] || { echo "サーバー停止後の終了コードが 1 でない: $rc" >&2; exit 1; }
+grep -qx connect_failed "$KURA_TMP_G/c7"
+echo "K8a 実バイナリの一周も通った"
+

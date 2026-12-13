@@ -1,0 +1,1005 @@
+module tests.client_k8a
+  targets server
+  trust none
+
+use kura.client.ClientResult;
+use kura.client.run_client;
+use kura.entry.KuraEntry;
+use kura.server.LocalServer;
+use kura.server.server_config;
+use kura.storage.read_bounded;
+use kura.storage.write_atomic_0600;
+
+// Kura K8a: エージェント向けクライアント最小版の境界検証試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+// 本物の秘密・実在サービスは使わず、ダミー秘密と 127.0.0.1 のローカル受け口だけで検証する。
+// 登録（秘密・操作仕様）と承認の決定は、試験側が人間用資格つきで HTTP から行う。クライアントにはその経路が無い。
+
+fn secret_main() -> String
+  intent "試験用のダミー API キー（応答・状態像・標準出力に現れてはならない）"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-throwaway-key-K8A-1234567890";
+}
+
+fn secret_other() -> String
+  intent "保管庫内の別ダミー秘密（反射されても検閲で伏せられること）"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-other-secret-K8A-9999999999";
+}
+
+fn arg_a() -> String
+  intent "試験用のダミー引数 A（応答要約・状態像に平文で現れてはならない）"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K8A-ARG-AAAA-0001";
+}
+
+fn arg_b() -> String
+  intent "試験用のダミー引数 B"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K8A-ARG-BBBB-0002";
+}
+
+fn arg_c() -> String
+  intent "試験用のダミー引数 C"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K8A-ARG-CCCC-0003";
+}
+
+fn kek_bytes() -> Bytes
+  intent "試験用の 32 バイト鍵（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 41);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  if n == 0 {
+    return true;
+  }
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn decimal_bytes(n: Int) -> Bytes
+  intent "非負整数を 10 進 ASCII バイト列にする"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  if n == 0 {
+    out.push(48);
+    return out;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out;
+}
+
+fn host_port(port: Int) -> String
+  intent "127.0.0.1:<port> の文字列を作る"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects none
+{
+  let mut b = "127.0.0.1:".as_bytes();
+  b.extend(&decimal_bytes(port));
+  return b.to_string_utf8().unwrap_or("127.0.0.1:1");
+}
+
+fn join_path(dir: &String, name: &String) -> String
+  intent "dir/name を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = dir.as_bytes();
+  b.push(47);
+  b.extend(&name.as_bytes());
+  return b.to_string_utf8().unwrap_or(".".clone());
+}
+
+fn credential() -> Bytes
+  intent "改行も含むダミー承認資格 32 バイト"
+  requires none
+  ensures none
+  effects none
+{
+  return "0123456789abcdef\n123456789abcdef".as_bytes();
+}
+
+fn approval_path(key: &String) -> String
+  intent "試験用の鍵とは別の資格ファイル名"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = key.as_bytes();
+  b.extend(&".approval".as_bytes());
+  return b.to_string_utf8().unwrap_or("".clone());
+}
+
+fn http_200(body: &Bytes) -> Bytes
+  intent "ローカル受け口用の HTTP/1.1 200 OK 応答を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "HTTP/1.1 200 OK\r\nContent-Length: ".as_bytes();
+  out.extend(&decimal_bytes(body.byte_len()));
+  out.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  out.extend(&body);
+  return out;
+}
+
+fn serve_backend(port_out: &Atomic<Int>, hits: &Atomic<Int>, auth_ok: &Atomic<Int>, stop: &Atomic<Int>) -> Int
+  intent "代行実行先となるローカル HTTP 受け口（ダミー秘密を反射して検閲を検証する）"
+  requires none
+  ensures none
+  effects net.server, task.share, task.suspend
+{
+  match net.listen(&"127.0.0.1", 0, 16) {
+    Ok(listener) => {
+      port_out.store(listener.local_port());
+      let want_auth = "Authorization: Bearer dummy-throwaway-key-K8A-1234567890".as_bytes();
+      let read_body = "ok:read:dummy-throwaway-key-K8A-1234567890;other=dummy-other-secret-K8A-9999999999".as_bytes();
+      let pay_body = "ok:pay-done:dummy-throwaway-key-K8A-1234567890".as_bytes();
+      let mut served = 0;
+      while served < 32 {
+        match listener.accept() {
+          Ok(stream) => {
+            if stop.load() != 0 {
+              let _ = stream.shutdown();
+              return served;
+            }
+            hits.store(hits.load() + 1);
+            served = served + 1;
+            match stream.read(4096) {
+              Ok(req) => {
+                if contains_sub(&req, &want_auth) {
+                  auth_ok.store(auth_ok.load() + 1);
+                }
+                if contains_sub(&req, &"POST /v1/pay ".as_bytes()) {
+                  let _ = stream.write_all(&http_200(&pay_body));
+                } else {
+                  let _ = stream.write_all(&http_200(&read_body));
+                }
+                let _ = stream.shutdown();
+              }
+              Err(e) => {
+                let _ = stream.shutdown();
+              }
+            }
+          }
+          Err(e) => {
+            return served;
+          }
+        }
+      }
+      return served;
+    }
+    Err(e) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn wake_stop(port: Int, stop: &Atomic<Int>)
+  intent "停止フラグを立てて 1 回接続し、accept から抜けさせる"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects net.client, task.share, task.suspend
+{
+  stop.store(1);
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c) => {}
+    Err(e) => {}
+  }
+}
+
+fn wait_port(port_out: &Atomic<Int>) -> Result<Int, Int>
+  intent "別タスクで開いた待ち受けポート番号が書き込まれるまで待つ"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let mut tries = 0;
+  while tries < 200 {
+    let p = port_out.load();
+    if p > 0 {
+      return Ok(p);
+    }
+    if p < 0 {
+      return Err(900);
+    }
+    task.sleep(10);
+    tries = tries + 1;
+  }
+  return Err(901);
+}
+
+struct ClientReply {
+  status: Int,
+  body: Bytes,
+}
+
+fn find_crlf2(buf: &Bytes) -> Option<Int>
+  intent "buf の中で最初の CRLF CRLF の開始位置を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = buf.byte_len();
+  let mut i = 0;
+  while i + 3 < n {
+    if buf.get(i).unwrap_or(0) == 13 && buf.get(i + 1).unwrap_or(0) == 10 && buf.get(i + 2).unwrap_or(0) == 13 && buf.get(i + 3).unwrap_or(0) == 10 {
+      return Some(i);
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn parse_status(buf: &Bytes) -> Int
+  intent "HTTP/1.1 <3桁> からステータスコードを読む"
+  requires none
+  ensures none
+  effects none
+{
+  if buf.byte_len() < 12 {
+    return 0;
+  }
+  let d1 = buf.get(9).unwrap_or(48) - 48;
+  let d2 = buf.get(10).unwrap_or(48) - 48;
+  let d3 = buf.get(11).unwrap_or(48) - 48;
+  return d1 * 100 + d2 * 10 + d3;
+}
+
+fn http_send(port: Int, method: &String, path: &String, body: &Bytes) -> Result<ClientReply, Int>
+  intent "127.0.0.1:<port> へ HTTP/1.1 要求を送り、ステータスと本文を受ける"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects net.client, task.suspend
+{
+  let mut req = method.as_bytes();
+  req.push(32);
+  req.extend(&path.as_bytes());
+  req.extend(&" HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ".as_bytes());
+  req.extend(&decimal_bytes(body.byte_len()));
+  req.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  req.extend(&body);
+  let mut conn = net.connect(&"127.0.0.1", port).map_err(|e| 910)?;
+  conn.write_all(&req).map_err(|e| 911)?;
+  let mut wire = Bytes.new();
+  let mut more = true;
+  while more {
+    let chunk = conn.read(4096).map_err(|e| 912)?;
+    if chunk.byte_len() == 0 {
+      more = false;
+    } else {
+      wire.extend(&chunk);
+    }
+  }
+  let head_end = find_crlf2(&wire).ok_or(913)?;
+  let status = parse_status(&wire);
+  let rbody = wire.slice(head_end + 4, wire.byte_len()).map_err(|e| 914)?;
+  return Ok(ClientReply { status: status, body: rbody });
+}
+
+fn no_leaks(b: &Bytes) -> Bool
+  intent "バイト列に承認資格・ダミー秘密 2 種が含まれないか"
+  requires none
+  ensures none
+  effects none
+{
+  if contains_sub(&b, &credential()) {
+    return false;
+  }
+  if contains_sub(&b, &secret_main().as_bytes()) {
+    return false;
+  }
+  if contains_sub(&b, &secret_other().as_bytes()) {
+    return false;
+  }
+  return true;
+}
+
+fn no_arg_leaks(b: &Bytes) -> Bool
+  intent "バイト列にダミー秘密・ダミー引数 3 種が含まれないか"
+  requires none
+  ensures none
+  effects none
+{
+  if !no_leaks(&b) {
+    return false;
+  }
+  if contains_sub(&b, &arg_a().as_bytes()) {
+    return false;
+  }
+  if contains_sub(&b, &arg_b().as_bytes()) {
+    return false;
+  }
+  if contains_sub(&b, &arg_c().as_bytes()) {
+    return false;
+  }
+  return true;
+}
+
+fn build_put_body(name: &String, val: &String) -> Bytes
+  intent "POST /v1/secrets の本文を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = credential();
+  b.push(10);
+  b.extend(&name.as_bytes());
+  b.push(10);
+  b.extend(&val.as_bytes());
+  b.push(10);
+  return b;
+}
+
+fn build_op_body(name: &String, ver: &String, target: &String, method: &String, path: &String, sec: &String, lim: &String, needs: &String) -> Bytes
+  intent "POST /v1/ops の資格付き 8 行本文を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = credential();
+  b.push(10);
+  b.extend(&name.as_bytes());
+  b.push(10);
+  b.extend(&ver.as_bytes());
+  b.push(10);
+  b.extend(&target.as_bytes());
+  b.push(10);
+  b.extend(&method.as_bytes());
+  b.push(10);
+  b.extend(&path.as_bytes());
+  b.push(10);
+  b.extend(&sec.as_bytes());
+  b.push(10);
+  b.extend(&lim.as_bytes());
+  b.push(10);
+  b.extend(&needs.as_bytes());
+  b.push(10);
+  return b;
+}
+
+fn build_call_body(actor: &String, op: &String, target: &String, method: &String, path: &String, args: &String) -> Bytes
+  intent "POST /v1/call の本文を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = actor.as_bytes();
+  b.push(10);
+  b.extend(&op.as_bytes());
+  b.push(10);
+  b.extend(&target.as_bytes());
+  b.push(10);
+  b.extend(&method.as_bytes());
+  b.push(10);
+  b.extend(&path.as_bytes());
+  b.push(10);
+  b.extend(&args.as_bytes());
+  return b;
+}
+
+fn build_decide_body(verdict: &String, approver: &String) -> Bytes
+  intent "POST /v1/requests/<id>/decide の本文を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = credential();
+  b.push(10);
+  b.extend(&verdict.as_bytes());
+  b.push(10);
+  b.extend(&approver.as_bytes());
+  b.push(10);
+  return b;
+}
+
+fn run_kura_server(state_path: &String, key_path: &String, port_out: &Atomic<Int>, stop: &Atomic<Int>, clock_ov: &Atomic<Int>) -> Int
+  intent "別タスクで Kura ローカル常駐サーバーを起動して要求を処理する"
+  requires none
+  ensures none
+  effects clock, fs, net, random, task
+{
+  let cfg = server_config(&"127.0.0.1", 0, &state_path, &key_path, &approval_path(&key_path));
+  match LocalServer.open(&cfg) {
+    Ok(srv) => {
+      port_out.store(srv.local_port());
+      match srv.serve(0, &stop, &clock_ov) {
+        Ok(n) => {
+          return n;
+        }
+        Err(r) => {
+          if r == "save_failed" {
+            return -3;
+          }
+          return -2;
+        }
+      }
+    }
+    Err(r) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn words(s: &String) -> List<String>
+  intent "空白区切りの語に分ける（試験用の引数組み立て）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut out = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i <= b.byte_len() {
+    let mut c = 32;
+    if i < b.byte_len() {
+      c = b.get(i).unwrap_or(32);
+    }
+    if c == 32 {
+      if cur.byte_len() > 0 {
+        out.push(cur.to_string_utf8().unwrap_or("".clone()));
+        cur = Bytes.new();
+      }
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn at(xs: &List<String>, i: Int) -> String
+  intent "i 番目の語（無ければ空文字列）"
+  requires none
+  ensures none
+  effects none
+{
+  return match xs.get(i) {
+    Some(v) => v.clone(),
+    None => "".clone(),
+  };
+}
+
+fn port_text(p: Int) -> String
+  intent "ポート番号の 10 進文字列"
+  requires p >= 0
+  ensures none
+  effects none
+{
+  return decimal_bytes(p).to_string_utf8().unwrap_or("0".clone());
+}
+
+fn no_input() -> List<String>
+  intent "標準入力が空の場合"
+  requires none
+  ensures none
+  effects none
+{
+  return List.new();
+}
+
+fn one_line(s: &String) -> List<String>
+  intent "標準入力 1 行"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = List.new();
+  v.push(s.clone());
+  return v;
+}
+
+fn cl_raw(cmd: &String, input: &List<String>) -> ClientResult
+  intent "クライアントを引数文字列そのままで実行する"
+  requires none
+  ensures none
+  effects net.client, task.suspend
+{
+  return run_client(&words(&cmd), &input);
+}
+
+fn cl(port: Int, cmd: &String, input: &List<String>) -> ClientResult
+  intent "127.0.0.1 の <port> に対してクライアントを実行する"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects net.client, task.suspend
+{
+  let mut line = port_text(port).as_bytes();
+  line.push(32);
+  line.extend(&cmd.as_bytes());
+  return run_client(&words(&line.to_string_utf8().unwrap_or("".clone())), &input);
+}
+
+fn is_word(r: &ClientResult, code: Int, text: &String) -> Bool
+  intent "終了コードと本文が完全一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == code && r.body == text.as_bytes();
+}
+
+fn serve_script(port_out: &Atomic<Int>, replies: &List<Bytes>) -> Int
+  intent "決め打ちの応答を接続ごとに 1 件ずつ返すローカル受け口（壊れた応答の検証用）"
+  requires none
+  ensures none
+  effects net.server, task.share, task.suspend
+{
+  match net.listen(&"127.0.0.1", 0, 16) {
+    Ok(listener) => {
+      port_out.store(listener.local_port());
+      let mut served = 0;
+      while served < replies.len() {
+        match listener.accept() {
+          Ok(stream) => {
+            match stream.read(4096) {
+              Ok(req) => {
+                match replies.get(served) {
+                  Some(r) => {
+                    let _ = stream.write_all(&r);
+                  }
+                  None => {}
+                }
+                let _ = stream.shutdown();
+              }
+              Err(e) => {
+                let _ = stream.shutdown();
+              }
+            }
+            served = served + 1;
+          }
+          Err(e) => {
+            return served;
+          }
+        }
+      }
+      return served;
+    }
+    Err(e) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn raw_http(code_line: &String, headers: &String, body: &String) -> Bytes
+  intent "壊れた応答も作れる生の HTTP 応答バイト列"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = code_line.as_bytes();
+  out.extend(&"\r\n".as_bytes());
+  out.extend(&headers.as_bytes());
+  out.extend(&"\r\n".as_bytes());
+  out.extend(&body.as_bytes());
+  return out;
+}
+
+fn t_args_and_hosts() -> Result<Bool, Int>
+  intent "検査 1〜24: 127.0.0.1 以外の接続先・不正ポート・引数過不足を接続前に理由付きで拒否し、登録・決定・読み出しのコマンドが無い"
+  requires none
+  ensures none
+  effects net.client, task.suspend
+{
+  // 127.0.0.1 以外は、閉じたポートでも connect_failed ではなく host_not_loopback（接続前に拒否）
+  let hosts = words(&"localhost 0.0.0.0 ::1 127.0.0.2 example.com 127.0.0.1.evil 127.1 [::1] LOCALHOST");
+  let mut i = 0;
+  while i < hosts.len() {
+    let h = at(&hosts, i);
+    let r = cl_raw(&format_two(&h, &"1 audit"), &no_input());
+    if !is_word(&r, 1, &"rejected\nhost_not_loopback\n") {
+      return Err(1 + i);
+    }
+    i = i + 1;
+  }
+  // ポートの範囲外・不正
+  let mut bad = 0;
+  let ports = words(&"0 65536 99999999 007x");
+  while bad < ports.len() {
+    let p = at(&ports, bad);
+    let r = cl_raw(&format_two(&"127.0.0.1", &format_two(&p, &"audit")), &no_input());
+    if !is_word(&r, 1, &"rejected\nbad_port\n") {
+      return Err(11 + bad);
+    }
+    bad = bad + 1;
+  }
+  // 閉じたポートは connect_failed（成功を装わない）
+  let closed = cl_raw(&"127.0.0.1 1 audit", &no_input());
+  if !is_word(&closed, 1, &"rejected\nconnect_failed\n") {
+    return Err(15);
+  }
+  let closed2 = cl_raw(&"1 requests", &no_input());
+  if !is_word(&closed2, 1, &"rejected\nconnect_failed\n") {
+    return Err(16);
+  }
+  // 引数なし・ポートだけ・未知のコマンド・過不足は使い方の誤り（終了コード 2）
+  let mut cases = List.new();
+  let mut cur = Bytes.new();
+  let ub = "|1|1 bogus|1 audit extra|1 requests extra|1 status|1 status 0|1 status x|1 status 1 2|1 call a b c d|1 call a b c d e f|127.0.0.1 1".as_bytes();
+  let mut k = 0;
+  while k <= ub.byte_len() {
+    let mut c = 124;
+    if k < ub.byte_len() {
+      c = ub.get(k).unwrap_or(124);
+    }
+    if c == 124 {
+      cases.push(cur.to_string_utf8().unwrap_or("".clone()));
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    k = k + 1;
+  }
+  let mut u = 0;
+  while u < cases.len() {
+    let r = cl_raw(&at(&cases, u), &no_input());
+    if !is_word(&r, 2, &"usage\n") {
+      return Err(17 + u);
+    }
+    u = u + 1;
+  }
+  return Ok(true);
+}
+
+fn format_two(a: &String, b: &String) -> String
+  intent "a と b を空白でつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut x = a.as_bytes();
+  x.push(32);
+  x.extend(&b.as_bytes());
+  return x.to_string_utf8().unwrap_or("".clone());
+}
+
+fn t_broken_replies() -> Result<Bool, Int>
+  intent "検査 50〜62: 壊れた・想定外の応答を成功にせず理由付きで失敗する"
+  requires none
+  ensures none
+  effects clock, net, task
+{
+  let mut replies = List.new();
+  replies.push(raw_http(&"HTTP/1.1 200 OK", &"Content-Length: 5\r\nConnection: close\r\n", &"hello"));
+  replies.push(raw_http(&"HTTP/1.1 200 OK", &"Content-Length: 10\r\n", &"ok\n"));
+  replies.push("garbage".as_bytes());
+  replies.push(raw_http(&"HTTP/1.1 200 OK", &"Content-Length: 3\r\n", &"ok\n"));
+  replies.push(raw_http(&"HTTP/1.1 403 Forbidden", &"Content-Length: 9\r\n", &"rejected\n"));
+  replies.push(raw_http(&"HTTP/1.1 200 OK", &"Content-Length: 3\r\nContent-Length: 3\r\n", &"ok\n"));
+  replies.push(raw_http(&"HTTP/1.1 200 OK", &"Transfer-Encoding: chunked\r\n", &"3\r\nok\n\r\n0\r\n\r\n"));
+  replies.push(raw_http(&"HTTP/1.1 302 Found", &"Content-Length: 2\r\n", &"hi"));
+  replies.push(raw_http(&"HTTP/1.1 200 OK", &"Content-Length: 4\r\n", &"ok\nX"));
+  replies.push(raw_http(&"HTTP/1.1 200 OK", &"Content-Length: 3\r\n", &"ok\n"));
+  let n = replies.len();
+  let res = task.scope(|s| {
+    let port = Atomic.new(0);
+    let port_c = port.clone();
+    let rep = replies.clone();
+    let t = s.spawn(move || serve_script(&port_c, &rep));
+    let mut p = 0;
+    match wait_port(&port) {
+      Ok(v) => {
+        p = v;
+      }
+      Err(c) => {
+        let _ = t.join();
+        return Err(c);
+      }
+    }
+    let mut out = Ok(true);
+    let mut i = 0;
+    while i < n {
+      let r = cl(p, &"audit", &no_input());
+      let mut good = false;
+      if i == 0 || i == 1 || i == 2 || i == 5 || i == 6 || i == 7 {
+        good = is_word(&r, 1, &"rejected\nbad_response\n");
+      }
+      if i == 3 || i == 9 {
+        good = is_word(&r, 0, &"ok\n");
+      }
+      if i == 4 {
+        good = is_word(&r, 1, &"rejected\n");
+      }
+      if i == 8 {
+        good = is_word(&r, 0, &"ok\nX");
+      }
+      if !good {
+        out = Err(50 + i);
+      }
+      i = i + 1;
+    }
+    let _ = t.join();
+    return out;
+  });
+  let _ = res?;
+  return Ok(true);
+}
+
+fn run_flow(sport: Int, target: &String, state_path: &String, be_hits: &Atomic<Int>, be_auth: &Atomic<Int>) -> Result<Bool, Int>
+  intent "試験側が人間用資格で登録・決定し、クライアントは操作依頼・要約確認・監査確認だけを行う一周"
+  requires sport >= 1 && sport <= 65535
+  ensures none
+  effects fs.read, net.client, task.share, task.suspend
+{
+  // 人間側の登録（クライアントには無い経路。試験側が資格つきで行う）
+  let r_s1 = http_send(sport, &"POST", &"/v1/secrets", &build_put_body(&"api/demo", &secret_main()))?;
+  if r_s1.status != 200 || r_s1.body != "ok\n".as_bytes() {
+    return Err(70);
+  }
+  let r_s2 = http_send(sport, &"POST", &"/v1/secrets", &build_put_body(&"api/other", &secret_other()))?;
+  if r_s2.status != 200 {
+    return Err(95);
+  }
+  let r_op1 = http_send(sport, &"POST", &"/v1/ops", &build_op_body(&"read", &"1", &target, &"GET", &"/v1/read", &"api/demo", &"2", &"no"))?;
+  let r_op2 = http_send(sport, &"POST", &"/v1/ops", &build_op_body(&"pay", &"3", &target, &"POST", &"/v1/pay", &"api/demo", &"3", &"yes"))?;
+  if r_op1.status != 200 || r_op2.status != 200 {
+    return Err(71);
+  }
+  // (a) 承認不要の操作をクライアントから依頼して実行（応答は検閲済みで秘密を含まない）
+  let call_read = format_two(&"call agent-1 read", &format_two(&target, &"GET /v1/read"));
+  let r1 = cl(sport, &call_read, &one_line(&arg_a()));
+  if r1.code != 0 || !contains_sub(&r1.body, &"ok\ndone\n200\n".as_bytes()) || !contains_sub(&r1.body, &"ok:read:".as_bytes()) || !no_leaks(&r1.body) {
+    return Err(72);
+  }
+  if be_hits.load() != 1 || be_auth.load() != 1 {
+    return Err(73);
+  }
+  // 承認が要る操作は pending（実行されない）
+  let call_pay = format_two(&"call agent-1 pay", &format_two(&target, &"POST /v1/pay"));
+  let r2 = cl(sport, &call_pay, &one_line(&arg_a()));
+  if !is_word(&r2, 0, &"ok\npending\n1\n") || be_hits.load() != 1 {
+    return Err(74);
+  }
+  // 承認要求の要約確認（秘密・生の引数を含まない）
+  let rl = cl(sport, &"requests", &no_input());
+  if rl.code != 0 || !contains_sub(&rl.body, &"ok\n1\n1\nagent-1\npay\n3\npending\n\n700\n".as_bytes()) || !no_arg_leaks(&rl.body) {
+    return Err(75);
+  }
+  let rs = cl(sport, &"status 1", &no_input());
+  if rs.code != 0 || !is_word(&rs, 0, &"ok\n1\nagent-1\npay\n3\npending\n\n700\n") {
+    return Err(76);
+  }
+  let rs99 = cl(sport, &"status 99", &no_input());
+  if !is_word(&rs99, 1, &"rejected\nnot_found\n") {
+    return Err(77);
+  }
+  // 承認前の再依頼は新しい要求になり実行されない
+  let r2b = cl(sport, &call_pay, &one_line(&arg_b()));
+  if !is_word(&r2b, 0, &"ok\npending\n2\n") || be_hits.load() != 1 {
+    return Err(78);
+  }
+  // 人間側の決定（資格つき）の後、クライアントからの再依頼で単回実行
+  let dec = http_send(sport, &"POST", &"/v1/requests/1/decide", &build_decide_body(&"allow", &"alice"))?;
+  if dec.status != 200 || !contains_sub(&dec.body, &"approved\nalice\n".as_bytes()) {
+    return Err(79);
+  }
+  let r3 = cl(sport, &call_pay, &one_line(&arg_a()));
+  if r3.code != 0 || !contains_sub(&r3.body, &"ok\ndone\n200\n".as_bytes()) || !contains_sub(&r3.body, &"ok:pay-done:".as_bytes()) || !no_leaks(&r3.body) {
+    return Err(80);
+  }
+  if be_hits.load() != 2 || be_auth.load() != 2 {
+    return Err(81);
+  }
+  // 使用済みの承認は再利用できず、新しい要求になる
+  let r4 = cl(sport, &call_pay, &one_line(&arg_a()));
+  if !is_word(&r4, 0, &"ok\npending\n3\n") || be_hits.load() != 2 {
+    return Err(82);
+  }
+  // (d) 拒否の理由がそのまま伝わる（実行されない）
+  let unknown = cl(sport, &format_two(&"call agent-1 nosuch", &format_two(&target, &"GET /v1/read")), &no_input());
+  if !is_word(&unknown, 1, &"rejected\nunknown_op\n") || be_hits.load() != 2 {
+    return Err(83);
+  }
+  let wrong_dest = cl(sport, &"call agent-1 read 127.0.0.1:1 GET /v1/read", &no_input());
+  if !is_word(&wrong_dest, 1, &"rejected\ndestination_mismatch\n") || be_hits.load() != 2 {
+    return Err(84);
+  }
+  let r5 = cl(sport, &call_read, &no_input());
+  if r5.code != 0 || be_hits.load() != 3 {
+    return Err(85);
+  }
+  let over = cl(sport, &call_read, &no_input());
+  if !is_word(&over, 1, &"rejected\nover_limit\n") || be_hits.load() != 3 {
+    return Err(86);
+  }
+  let bad_arg = cl(sport, &call_read, &one_line(&"a\rb"));
+  if bad_arg.code == 0 || be_hits.load() != 3 {
+    return Err(87);
+  }
+  // (b) 登録・決定・読み出しのコマンドは存在しない（使い方の誤り。接続も状態変更もしない）
+  let img_before = read_bounded(&Path.new(&state_path)).map_err(|e| 88)?;
+  let forbidden = words(&"put register init decide secrets ops get read show export dump cat list");
+  let mut i = 0;
+  while i < forbidden.len() {
+    let c = at(&forbidden, i);
+    let r = cl(sport, &format_two(&c, &"1 allow alice"), &one_line(&secret_main()));
+    if !is_word(&r, 2, &"usage\n") {
+      return Err(89);
+    }
+    let r_noargs = cl(sport, &c, &no_input());
+    if !is_word(&r_noargs, 2, &"usage\n") {
+      return Err(90);
+    }
+    i = i + 1;
+  }
+  let img_after = read_bounded(&Path.new(&state_path)).map_err(|e| 91)?;
+  if img_before != img_after || be_hits.load() != 3 {
+    return Err(92);
+  }
+  // 監査ログの完全性確認
+  let ra = cl(sport, &"audit", &no_input());
+  if ra.code != 0 || !contains_sub(&ra.body, &"intact".as_bytes()) || contains_sub(&ra.body, &"broken".as_bytes()) || !no_arg_leaks(&ra.body) {
+    return Err(93);
+  }
+  return Ok(true);
+}
+
+fn t_flow(dir: &String) -> Result<Bool, Int>
+  intent "検査 70〜99: ローカル常駐サーバーに対する操作依頼・要約確認・監査確認の一周と境界"
+  requires none
+  ensures none
+  effects clock, fs, net, random, task
+{
+  let key_path = join_path(&dir, &"k8a_kek.bin");
+  let state_path = join_path(&dir, &"k8a.state");
+  write_atomic_0600(&Path.new(&key_path), &kek_bytes()).map_err(|e| 60)?;
+  write_atomic_0600(&Path.new(&approval_path(&key_path)), &credential()).map_err(|e| 61)?;
+  let init_entry = KuraEntry.create(Secret.from_bytes(kek_bytes()), 600).map_err(|e| 62)?;
+  init_entry.save_file(&Path.new(&state_path)).map_err(|e| 63)?;
+  let flow_res = task.scope(|s| {
+    let be_port = Atomic.new(0);
+    let be_hits = Atomic.new(0);
+    let be_auth = Atomic.new(0);
+    let be_stop = Atomic.new(0);
+    let b_port_c = be_port.clone();
+    let b_hits_c = be_hits.clone();
+    let b_auth_c = be_auth.clone();
+    let b_stop_c = be_stop.clone();
+    let be_task = s.spawn(move || serve_backend(&b_port_c, &b_hits_c, &b_auth_c, &b_stop_c));
+    let mut bport = 0;
+    match wait_port(&be_port) {
+      Ok(p) => {
+        bport = p;
+      }
+      Err(c) => {
+        let _ = be_task.join();
+        return Err(c);
+      }
+    }
+    let target = host_port(bport);
+    let srv_port = Atomic.new(0);
+    let srv_stop = Atomic.new(0);
+    let clk = Atomic.new(100);
+    let s_port_c = srv_port.clone();
+    let s_stop_c = srv_stop.clone();
+    let clk_c = clk.clone();
+    let sp = state_path.clone();
+    let kp = key_path.clone();
+    let srv_task = s.spawn(move || run_kura_server(&sp, &kp, &s_port_c, &s_stop_c, &clk_c));
+    let mut sport = 0;
+    match wait_port(&srv_port) {
+      Ok(p) => {
+        sport = p;
+      }
+      Err(c) => {
+        wake_stop(bport, &be_stop);
+        let _ = be_task.join();
+        let _ = srv_task.join();
+        return Err(c);
+      }
+    }
+    let res = run_flow(sport, &target, &state_path, &be_hits, &be_auth);
+    wake_stop(sport, &srv_stop);
+    let _ = srv_task.join();
+    wake_stop(bport, &be_stop);
+    let _ = be_task.join();
+    return res;
+  });
+  let _ = flow_res?;
+  // 状態像に秘密・生の引数が現れないこと
+  let final_img = read_bounded(&Path.new(&state_path)).map_err(|e| 64)?;
+  if !no_arg_leaks(&final_img) {
+    return Err(65);
+  }
+  return Ok(true);
+}
+
+pub fn main() -> Int
+  intent "K8a エージェント向けクライアントの全境界検証を実行する（0 = 全て通る）"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  let mut dir = "".clone();
+  match env.get(&"KURA_TEST_DIR") {
+    Some(d) => {
+      dir = d;
+    }
+    None => {
+      return 999;
+    }
+  }
+  match t_args_and_hosts() {
+    Ok(ok) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+  match t_broken_replies() {
+    Ok(ok) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+  match t_flow(&dir) {
+    Ok(ok) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+  return 0;
+}
