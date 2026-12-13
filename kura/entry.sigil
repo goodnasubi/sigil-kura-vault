@@ -8,6 +8,11 @@ use kura.approval_request.AuditedRequestError;
 use kura.approval_request.RequestQueue;
 use kura.approval_request.RequestStatus;
 use kura.audit.AuditLog;
+use kura.audit.AuditSide;
+use kura.audit.CheckpointError;
+use kura.audit.sign_checkpoint;
+use kura.audit.verify_checkpoint;
+use kura.audit.verify_checkpoint_exact;
 use kura.gate.Gate;
 use kura.gate.GateError;
 use kura.gate.OpSpec;
@@ -638,6 +643,63 @@ impl KuraEntry {
     let gimg = self.gate.audit_bytes();
     let aimg = self.log.to_bytes();
     return AuditSummary { gate_len: self.gate.audit_len(), gate_intact: intact(&gimg), gate_head: head_of(&gimg), approval_len: self.log.len(), approval_intact: self.log.is_intact(), approval_head: self.log.head() };
+  }
+
+  // 範囲: 指定した種別（操作ゲート／承認）の監査ログの現在位置を専用鍵で署名する（ADR 0003）。秘密・資格・依頼本文は含めない。
+  pub fn sign_audit_checkpoint(self: &KuraEntry, side: AuditSide, key: &EcdsaP256PrivateKey) -> Result<Bytes, CheckpointError>
+    intent "指定種別の監査ログの現在位置を署名つき確認点として生成する"
+    requires none
+    ensures none
+    effects none
+  {
+    match side {
+      AuditSide.Gate => {
+        let gimg = self.gate.audit_bytes();
+        let glog = AuditLog.from_bytes(&gimg).map_err(|e| CheckpointError.BrokenChain)?;
+        return sign_checkpoint(&glog, AuditSide.Gate, &key);
+      }
+      AuditSide.Approval => {
+        return sign_checkpoint(&self.log, AuditSide.Approval, &key);
+      }
+    }
+  }
+
+  // 範囲: 指定した種別の監査ログが既存確認点の正当な延長であるかを検証し、署名済みの件数を返す（再開・再発行前の照合用）。
+  pub fn verify_audit_checkpoint(self: &KuraEntry, side: AuditSide, point: &Bytes, public: &EcdsaP256PublicKey) -> Result<Int, CheckpointError>
+    intent "指定種別の監査ログを既存確認点と照合し、署名済みの件数を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    match side {
+      AuditSide.Gate => {
+        let gimg = self.gate.audit_bytes();
+        return verify_checkpoint(&gimg, AuditSide.Gate, &point, &public);
+      }
+      AuditSide.Approval => {
+        let aimg = self.log.to_bytes();
+        return verify_checkpoint(&aimg, AuditSide.Approval, &point, &public);
+      }
+    }
+  }
+
+  // 範囲: 指定した種別の監査ログを固定公開鍵と確認点で検証し、署名済み件数と現在件数の一致まで要求する（K10b）。
+  pub fn verify_audit_checkpoint_exact(self: &KuraEntry, side: AuditSide, point: &Bytes, public: &EcdsaP256PublicKey) -> Result<Int, CheckpointError>
+    intent "指定種別の監査ログを確認点で検証し、最新点と現在件数の一致まで確かめる"
+    requires none
+    ensures none
+    effects none
+  {
+    match side {
+      AuditSide.Gate => {
+        let gimg = self.gate.audit_bytes();
+        return verify_checkpoint_exact(&gimg, AuditSide.Gate, &point, &public);
+      }
+      AuditSide.Approval => {
+        let aimg = self.log.to_bytes();
+        return verify_checkpoint_exact(&aimg, AuditSide.Approval, &point, &public);
+      }
+    }
   }
 
   // 範囲: 入口の全状態の像（版つき）を返す。保管庫は暗号化済み、承認簿はトークンを含まず、要求簿・監査ログは引数の SHA-256 だけ。承認トークンは含めない。

@@ -434,6 +434,7 @@ pub enum CheckpointError {
   Truncated,
   BrokenChain,
   DifferentHistory,
+  Stale,
 }
 
 fn side_tag(side: AuditSide) -> Int
@@ -510,4 +511,18 @@ pub fn verify_checkpoint(img: &Bytes, side: AuditSide, point: &Bytes, public: &E
     return Err(CheckpointError.DifferentHistory);
   }
   return Ok(count);
+}
+
+pub fn verify_checkpoint_exact(img: &Bytes, side: AuditSide, point: &Bytes, public: &EcdsaP256PublicKey) -> Result<Int, CheckpointError>
+  intent "署名と対象を照合し、確認点の件数が現在の監査ログ件数と一致することまで検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let signed = verify_checkpoint(&img, side, &point, &public)?;
+  let log = AuditLog.from_bytes(&img).map_err(|e| CheckpointError.BrokenChain)?;
+  if log.len() != signed {
+    return Err(CheckpointError.Stale);
+  }
+  return Ok(signed);
 }

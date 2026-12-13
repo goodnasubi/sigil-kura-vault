@@ -1,0 +1,535 @@
+module tests.checkpoint_k10b
+  targets server
+  trust none
+
+use kura.cli.CliResult;
+use kura.cli.Out;
+use kura.cli.run_cli;
+use kura.storage.read_bounded;
+use kura.storage.write_atomic_0600;
+
+// Kura K10b: 署名つき確認点の運用経路（kura/cli.sigil の checkpoint pubkey / issue / verify）の試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+// 本物の秘密は使わず、ダミー値とローカルのみ（127.0.0.1）で検証する。
+
+fn s(x: &String) -> String
+  intent "文字列の複製"
+  requires none
+  ensures none
+  effects none
+{
+  return x.clone();
+}
+
+fn l1(a: &String) -> List<String>
+  intent "要素 1 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = List.new();
+  v.push(s(&a));
+  return v;
+}
+
+fn l3(a: &String, b: &String, c: &String) -> List<String>
+  intent "要素 3 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l1(&a);
+  v.push(s(&b));
+  v.push(s(&c));
+  return v;
+}
+
+fn l4(a: &String, b: &String, c: &String, d: &String) -> List<String>
+  intent "要素 4 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l3(&a, &b, &c);
+  v.push(s(&d));
+  return v;
+}
+
+fn l6(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String) -> List<String>
+  intent "要素 6 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l4(&a, &b, &c, &d);
+  v.push(s(&e));
+  v.push(s(&f));
+  return v;
+}
+
+fn l7(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String) -> List<String>
+  intent "要素 7 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l6(&a, &b, &c, &d, &e, &f);
+  v.push(s(&g));
+  return v;
+}
+
+fn l8(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String) -> List<String>
+  intent "要素 8 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l7(&a, &b, &c, &d, &e, &f, &g);
+  v.push(s(&h));
+  return v;
+}
+
+fn l9(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String, i: &String) -> List<String>
+  intent "要素 9 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l8(&a, &b, &c, &d, &e, &f, &g, &h);
+  v.push(s(&i));
+  return v;
+}
+
+fn none_in() -> List<String>
+  intent "空の標準入力"
+  requires none
+  ensures none
+  effects none
+{
+  return List.new();
+}
+
+fn word_at(r: &CliResult, i: Int) -> String
+  intent "出力 i 番目の語（語でなければ空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Word(w) => w.clone(),
+      _ => "".clone(),
+    },
+    None => "".clone(),
+  };
+}
+
+fn num_at(r: &CliResult, i: Int) -> Int
+  intent "出力 i 番目の数（数でなければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Num(n) => n,
+      _ => -1,
+    },
+    None => -1,
+  };
+}
+
+fn is_rejected(r: &CliResult, reason: &String) -> Bool
+  intent "終了コード 1 で rejected と指定の理由の語を返したか"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 1 && word_at(&r, 0) == "rejected" && word_at(&r, 1) == reason;
+}
+
+fn join_path(dir: &String, name: &String) -> String
+  intent "ディレクトリとファイル名をつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = dir.as_bytes();
+  b.push(47);
+  b.extend(&name.as_bytes());
+  return b.to_string_utf8().unwrap_or("".clone());
+}
+
+fn bytes_repeat(val: Int, n: Int) -> Bytes
+  intent "同じバイト値を n 個並べたバイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(val);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn write_mode(path: &String, data: &Bytes, mode: Int) -> Result<Bool, Int>
+  intent "指定の権限でファイルを作る"
+  requires none
+  ensures none
+  effects fs, random
+{
+  write_atomic_0600(&Path.new(&path), &data).map_err(|e| 900)?;
+  if mode != 384 {
+    let opts = OpenOptions.new().read(true).follow_symlinks(false);
+    let f = opts.open(&Path.new(&path)).map_err(|e| 901)?;
+    f.set_mode(mode).map_err(|e| 902)?;
+    let _ = f.close();
+  }
+  return Ok(true);
+}
+
+fn file_mode(path: &String) -> Result<Int, Int>
+  intent "ファイルの権限モードを取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(true).follow_symlinks(false);
+  let f = opts.open(&Path.new(&path)).map_err(|e| 910)?;
+  let m = f.mode().map_err(|e| 911)?;
+  let _ = f.close();
+  return Ok(m);
+}
+
+fn contains_bytes(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay の中に needle が含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let h = hay.byte_len();
+  let n = needle.byte_len();
+  if n == 0 || n > h {
+    return false;
+  }
+  let mut i = 0;
+  while i + n <= h {
+    let mut ok = true;
+    let mut j = 0;
+    while j < n && ok {
+      if hay.get(i + j).unwrap_or(0) != needle.get(j).unwrap_or(1) {
+        ok = false;
+      }
+      j = j + 1;
+    }
+    if ok {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn run() -> Result<Int, Int>
+  intent "K10b の確認点発行・書き出し・固定公開鍵検証・各種拒否・非漏えいを検証する"
+  requires none
+  ensures none
+  effects clock, env, fs, net.client, random, task.spawn, task.suspend
+{
+  let dir = env.get(&"KURA_TEST_DIR").ok_or(1)?;
+  let st = join_path(&dir, &"state");
+  let st_v1 = join_path(&dir, &"state_v1");
+  let st_alt = join_path(&dir, &"state_alt");
+  let kek = join_path(&dir, &"kek");
+  let reg = join_path(&dir, &"reg");
+  let app = join_path(&dir, &"app");
+  let sk = join_path(&dir, &"signing.key");
+  let sk_other = join_path(&dir, &"signing_other.key");
+  let sk_pubmode = join_path(&dir, &"signing_0644.key");
+  let sk_short = join_path(&dir, &"signing_short.key");
+  let sk_zero = join_path(&dir, &"signing_zero.key");
+  let sk_ff = join_path(&dir, &"signing_ff.key");
+  let sk_kek_copy = join_path(&dir, &"signing_kek_copy.key");
+  let sk_reg_copy = join_path(&dir, &"signing_reg_copy.key");
+  let sk_app_copy = join_path(&dir, &"signing_app_copy.key");
+  let pub_f = join_path(&dir, &"signing.pub");
+  let pub_other = join_path(&dir, &"signing_other.pub");
+  let pub_bad = join_path(&dir, &"signing_bad.pub");
+  let cp_gate = join_path(&dir, &"gate.cp");
+  let cp_gate_v1 = join_path(&dir, &"gate_v1.cp");
+  let cp_app = join_path(&dir, &"approval.cp");
+  let cp_empty = join_path(&dir, &"empty.cp");
+  let cp_bad = join_path(&dir, &"bad.cp");
+  let cp_missing = join_path(&dir, &"missing.cp");
+  let cp_tampered = join_path(&dir, &"tampered.cp");
+
+  let kek_bytes = "dummy-k10b-kek-00000000000000001".as_bytes();
+  let reg_bytes = "dummy-k10b-reg-00000000000000002".as_bytes();
+  let app_bytes = "dummy-k10b-app-00000000000000003".as_bytes();
+  let sk_bytes = "dummy-k10b-sign-key-000000000004".as_bytes();
+  let sk_other_bytes = "dummy-k10b-sign-key-000000000005".as_bytes();
+
+  write_mode(&kek, &kek_bytes, 384)?;
+  write_mode(&reg, &reg_bytes, 384)?;
+  write_mode(&app, &app_bytes, 384)?;
+  write_mode(&sk, &sk_bytes, 384)?;
+  write_mode(&sk_other, &sk_other_bytes, 384)?;
+  write_mode(&sk_pubmode, &sk_bytes, 420)?;
+  write_mode(&sk_short, &"short".as_bytes(), 384)?;
+  write_mode(&sk_zero, &bytes_repeat(0, 32), 384)?;
+  write_mode(&sk_ff, &bytes_repeat(255, 32), 384)?;
+  write_mode(&sk_kek_copy, &kek_bytes, 384)?;
+  write_mode(&sk_reg_copy, &reg_bytes, 384)?;
+  write_mode(&sk_app_copy, &app_bytes, 384)?;
+  write_mode(&pub_bad, &"not-a-pubkey".as_bytes(), 384)?;
+  write_mode(&cp_empty, &Bytes.new(), 384)?;
+  write_mode(&cp_bad, &"bad".as_bytes(), 384)?;
+
+  // 1. 状態初期化・ダミー秘密登録・操作仕様 2 件（承認不要 + 承認必要）
+  let r_init = run_cli(&l4(&"init", &st, &kek, &"600"), &none_in(), 1000);
+  if r_init.code != 0 {
+    return Err(10);
+  }
+  let r_put = run_cli(&l4(&"put", &st, &kek, &"api/demo"), &l1(&"dummy-k10b-secret-VALUE-999"), 1001);
+  if r_put.code != 0 {
+    return Err(11);
+  }
+  let r_reg1 = run_cli(&l3(&"register", &st, &kek), &l8(&"ping", &"1", &"127.0.0.1:9", &"POST", &"/v1/ping", &"api/demo", &"5", &"no"), 1002);
+  if r_reg1.code != 0 {
+    return Err(12);
+  }
+  let r_reg2 = run_cli(&l3(&"register", &st, &kek), &l8(&"pay", &"1", &"127.0.0.1:9", &"POST", &"/v1/pay", &"api/demo", &"5", &"yes"), 1003);
+  if r_reg2.code != 0 {
+    return Err(13);
+  }
+
+  // 2. checkpoint pubkey: 正常と不正署名鍵・同一パスの拒否
+  let r_pk = run_cli(&l4(&"checkpoint", &"pubkey", &sk, &pub_f), &none_in(), 1004);
+  if r_pk.code != 0 || word_at(&r_pk, 0) != "ok" {
+    return Err(14);
+  }
+  if file_mode(&pub_f)? != 384 {
+    return Err(15);
+  }
+  let r_pk_other = run_cli(&l4(&"checkpoint", &"pubkey", &sk_other, &pub_other), &none_in(), 1004);
+  if r_pk_other.code != 0 {
+    return Err(16);
+  }
+  if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk, &sk), &none_in(), 1004), &"bad_pubkey_file") {
+    return Err(17);
+  }
+  if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk_pubmode, &pub_f), &none_in(), 1004), &"bad_signing_key_file") {
+    return Err(18);
+  }
+  if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk_short, &pub_f), &none_in(), 1004), &"bad_signing_key_file") {
+    return Err(19);
+  }
+  if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk_zero, &pub_f), &none_in(), 1004), &"bad_signing_key_file") {
+    return Err(20);
+  }
+  if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk_ff, &pub_f), &none_in(), 1004), &"bad_signing_key_file") {
+    return Err(21);
+  }
+
+  // 3. 空ログへの確認点発行は拒否（invalid_checkpoint）
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk, &"gate", &cp_gate, &reg, &app), &none_in(), 1005), &"invalid_checkpoint") {
+    return Err(22);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk, &"approval", &cp_app, &reg, &app), &none_in(), 1005), &"invalid_checkpoint") {
+    return Err(23);
+  }
+
+  // 4. 操作ゲートと承認の両監査ログに記録を発生させる
+  //    - 承認不要 op の call（127.0.0.1:9 なので接続失敗だがゲート監査に 1 件残る）
+  let r_g1 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"ping", &"127.0.0.1:9", &"POST", &"/v1/ping"), &l1(&"dummy-k10b-arg-1"), 1010);
+  //    - 承認必要 op の call（pending で承認監査に 1 件）+ decide allow（承認監査に 2 件目）
+  let r_p1 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"pay", &"127.0.0.1:9", &"POST", &"/v1/pay"), &l1(&"dummy-k10b-arg-2"), 1011);
+  if r_p1.code != 0 || word_at(&r_p1, 1) != "pending" {
+    return Err(24);
+  }
+  let r_d1 = run_cli(&l6(&"decide", &st, &kek, &"1", &"allow", &"alice"), &none_in(), 1012);
+  if r_d1.code != 0 {
+    return Err(25);
+  }
+
+  // 5. 署名鍵の兼用（KEK・登録資格・承認資格・状態像と同値／同一ファイル）と不正鍵を実行前に拒否
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &st, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"same_signing_key") {
+    return Err(26);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &kek, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"same_signing_key") {
+    return Err(27);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_kek_copy, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"same_signing_key") {
+    return Err(28);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &reg, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"same_signing_key") {
+    return Err(29);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_reg_copy, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"same_signing_key") {
+    return Err(30);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &app, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"same_signing_key") {
+    return Err(31);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_app_copy, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"same_signing_key") {
+    return Err(32);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_pubmode, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"bad_signing_key_file") {
+    return Err(33);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_short, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"bad_signing_key_file") {
+    return Err(34);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_zero, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"bad_signing_key_file") {
+    return Err(35);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_ff, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"bad_signing_key_file") {
+    return Err(36);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk, &"gate", &st, &reg, &app), &none_in(), 1013), &"bad_checkpoint_file") {
+    return Err(37);
+  }
+
+  // 6. 操作ゲート・承認の両ログについて確認点を発行し、0600 で状態像外に書き出し、exact 検証が通る
+  let r_au1 = run_cli(&l3(&"audit", &st, &kek), &none_in(), 1013);
+  let g_len_1 = num_at(&r_au1, 1);
+  let a_len_1 = num_at(&r_au1, 3);
+  if r_au1.code != 0 || g_len_1 <= 0 || a_len_1 != 2 {
+    return Err(37);
+  }
+  let r_ig = run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk, &"gate", &cp_gate, &reg, &app), &none_in(), 1014);
+  if r_ig.code != 0 || word_at(&r_ig, 0) != "ok" || num_at(&r_ig, 1) != g_len_1 {
+    return Err(38);
+  }
+  if file_mode(&cp_gate)? != 384 {
+    return Err(39);
+  }
+  let r_ia = run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk, &"approval", &cp_app, &reg, &app), &none_in(), 1015);
+  if r_ia.code != 0 || word_at(&r_ia, 0) != "ok" || num_at(&r_ia, 1) != a_len_1 {
+    return Err(40);
+  }
+  if file_mode(&cp_app)? != 384 {
+    return Err(41);
+  }
+
+  let r_vg = run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"gate", &cp_gate), &none_in(), 1016);
+  if r_vg.code != 0 || word_at(&r_vg, 0) != "ok" || word_at(&r_vg, 1) != "verified" || num_at(&r_vg, 2) != g_len_1 {
+    return Err(42);
+  }
+  let r_va = run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"approval", &cp_app), &none_in(), 1017);
+  if r_va.code != 0 || word_at(&r_va, 0) != "ok" || word_at(&r_va, 1) != "verified" || num_at(&r_va, 2) != a_len_1 {
+    return Err(43);
+  }
+
+  // v1 の状態像とゲート確認点を退避
+  let st_v1_bytes = read_bounded(&Path.new(&st)).map_err(|e| 44)?;
+  write_atomic_0600(&Path.new(&st_v1), &st_v1_bytes).map_err(|e| 45)?;
+  write_atomic_0600(&Path.new(&st_alt), &st_v1_bytes).map_err(|e| 46)?;
+  let cp_v1_bytes = read_bounded(&Path.new(&cp_gate)).map_err(|e| 47)?;
+  write_atomic_0600(&Path.new(&cp_gate_v1), &cp_v1_bytes).map_err(|e| 48)?;
+
+  // 7. 追記後に古い確認点で検証すると stale_checkpoint で拒否され、再発行後は exact 検証が通る
+  let r_g2 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"ping", &"127.0.0.1:9", &"POST", &"/v1/ping"), &l1(&"dummy-k10b-arg-3"), 1020);
+  let r_au2 = run_cli(&l3(&"audit", &st, &kek), &none_in(), 1020);
+  let g_len_2 = num_at(&r_au2, 1);
+  if g_len_2 <= g_len_1 {
+    return Err(49);
+  }
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"gate", &cp_gate_v1), &none_in(), 1021), &"stale_checkpoint") {
+    return Err(49);
+  }
+  let r_ig2 = run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk, &"gate", &cp_gate, &reg, &app), &none_in(), 1022);
+  if r_ig2.code != 0 || word_at(&r_ig2, 0) != "ok" || num_at(&r_ig2, 1) != g_len_2 {
+    return Err(50);
+  }
+  let r_vg2 = run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"gate", &cp_gate), &none_in(), 1023);
+  if r_vg2.code != 0 || word_at(&r_vg2, 1) != "verified" || num_at(&r_vg2, 2) != g_len_2 {
+    return Err(51);
+  }
+  let cp_v2_bytes = read_bounded(&Path.new(&cp_gate)).map_err(|e| 52)?;
+
+  // 8. 切り詰め（v1 の像を v2 の確認点で検証・再発行）は truncated で拒否し、既存確認点を壊さない
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st_v1, &kek, &pub_f, &"gate", &cp_gate), &none_in(), 1024), &"truncated") {
+    return Err(53);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st_v1, &kek, &sk, &"gate", &cp_gate, &reg, &app), &none_in(), 1025), &"truncated") {
+    return Err(54);
+  }
+  if read_bounded(&Path.new(&cp_gate)).map_err(|e| 55)? != cp_v2_bytes {
+    return Err(56);
+  }
+
+  // 9. 追記分の作り直し・別ログへのすり替え（st_alt に別引数の 2 件目を追記）は different_history で拒否し、再発行も拒否
+  let r_alt = run_cli(&l8(&"call", &st_alt, &kek, &"agent-1", &"ping", &"127.0.0.1:9", &"POST", &"/v1/ping"), &l1(&"dummy-k10b-arg-ALT"), 1026);
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st_alt, &kek, &pub_f, &"gate", &cp_gate), &none_in(), 1027), &"different_history") {
+    return Err(57);
+  }
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st_alt, &kek, &sk, &"gate", &cp_gate, &reg, &app), &none_in(), 1028), &"different_history") {
+    return Err(58);
+  }
+  if read_bounded(&Path.new(&cp_gate)).map_err(|e| 59)? != cp_v2_bytes {
+    return Err(60);
+  }
+
+  // 10. 欠落・空・形式不正・種別違い・署名改変・別公開鍵・不正公開鍵をすべて理由付きで拒否
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"gate", &cp_missing), &none_in(), 1029), &"missing_checkpoint") {
+    return Err(61);
+  }
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"gate", &cp_empty), &none_in(), 1029), &"missing_checkpoint") {
+    return Err(62);
+  }
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"gate", &cp_bad), &none_in(), 1029), &"invalid_checkpoint") {
+    return Err(63);
+  }
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"gate", &cp_app), &none_in(), 1029), &"wrong_side") {
+    return Err(64);
+  }
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"approval", &cp_gate), &none_in(), 1029), &"wrong_side") {
+    return Err(65);
+  }
+  let mut tamp = cp_v2_bytes.clone();
+  let last = tamp.byte_len() - 1;
+  let tb = tamp.get(last).unwrap_or(0);
+  tamp.set(last, (tb + 1) % 256);
+  write_atomic_0600(&Path.new(&cp_tampered), &tamp).map_err(|e| 66)?;
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_f, &"gate", &cp_tampered), &none_in(), 1029), &"bad_signature") {
+    return Err(67);
+  }
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_other, &"gate", &cp_gate), &none_in(), 1029), &"bad_signature") {
+    return Err(68);
+  }
+  if !is_rejected(&run_cli(&l7(&"checkpoint", &"verify", &st, &kek, &pub_bad, &"gate", &cp_gate), &none_in(), 1029), &"bad_pubkey_file") {
+    return Err(69);
+  }
+
+  // 11. 確認点ファイル・公開鍵ファイルに秘密の値・資格の値・署名鍵の秘密部分が含まれない
+  let pub_bytes = read_bounded(&Path.new(&pub_f)).map_err(|e| 70)?;
+  let app_cp_bytes = read_bounded(&Path.new(&cp_app)).map_err(|e| 71)?;
+  let sec_needle = "dummy-k10b-secret".as_bytes();
+  if contains_bytes(&cp_v2_bytes, &sec_needle) || contains_bytes(&cp_v2_bytes, &sk_bytes) || contains_bytes(&cp_v2_bytes, &kek_bytes) || contains_bytes(&cp_v2_bytes, &reg_bytes) || contains_bytes(&cp_v2_bytes, &app_bytes) {
+    return Err(72);
+  }
+  if contains_bytes(&app_cp_bytes, &sec_needle) || contains_bytes(&app_cp_bytes, &sk_bytes) || contains_bytes(&app_cp_bytes, &kek_bytes) || contains_bytes(&app_cp_bytes, &reg_bytes) || contains_bytes(&app_cp_bytes, &app_bytes) {
+    return Err(73);
+  }
+  if contains_bytes(&pub_bytes, &sk_bytes) {
+    return Err(74);
+  }
+
+  return Ok(0);
+}
+
+pub fn main() -> Int
+  intent "K10b 確認点運用経路試験の終了番号のみを返す"
+  requires none
+  ensures none
+  effects clock, env, fs, net.client, random, task.spawn, task.suspend
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
