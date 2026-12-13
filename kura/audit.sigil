@@ -13,6 +13,7 @@ pub enum AuditError {
   BadField,
   BadImage,
   Broken,
+  Full,
 }
 
 pub struct Entry {
@@ -28,6 +29,7 @@ pub struct Entry {
 
 pub struct AuditLog {
   entries: List<Entry>,
+  max_entries: Int,
 }
 
 fn zero_hash() -> Bytes
@@ -144,7 +146,20 @@ impl AuditLog {
     ensures none
     effects none
   {
-    return AuditLog { entries: List.new() };
+    return AuditLog { entries: List.new(), max_entries: -1 };
+  }
+
+  // 範囲: 記録数の上限を指定して空の監査ログを作る（上限が負なら拒否する）。上限に達した後の追記は AuditError.Full で拒否する。
+  pub fn new_bounded(max_entries: Int) -> Result<AuditLog, AuditError>
+    intent "記録数の上限つきで空の監査ログを作る"
+    requires none
+    ensures none
+    effects none
+  {
+    if max_entries < 0 {
+      return Err(AuditError.BadField);
+    }
+    return Ok(AuditLog { entries: List.new(), max_entries: max_entries });
   }
 
   pub fn len(self: &AuditLog) -> Int
@@ -173,6 +188,39 @@ impl AuditLog {
     };
   }
 
+  // 範囲: 1 件追記できる状態か（上限と欄の妥当性・32 バイトの args_digest）を事前に確かめる。
+  pub fn can_append(self: &AuditLog, actor: &String, op: &String, spec_version: Int, approval: &String, args_digest: &Bytes) -> Result<Bool, AuditError>
+    intent "追記の事前条件（容量上限と各欄・32 バイトハッシュ）を確かめる"
+    requires none
+    ensures none
+    effects none
+  {
+    if self.max_entries >= 0 && self.entries.len() >= self.max_entries {
+      return Err(AuditError.Full);
+    }
+    if !valid_text(&actor) || !valid_text(&op) || !valid_text(&approval) || spec_version < 0 || spec_version > 4294967295 || args_digest.byte_len() != 32 {
+      return Err(AuditError.BadField);
+    }
+    return Ok(true);
+  }
+
+  // 範囲: 1 件追記する（引数の SHA-256 像をそのまま受け取る。呼び出し側が生の引数を持たない承認要求経路向け）。
+  // 名前・操作・承認が空・長すぎ、仕様版が 0 未満・4 バイト超、または args_digest が 32 バイトでなければ拒否する。
+  pub fn append_digest(self: &mut AuditLog, actor: &String, op: &String, spec_version: Int, approval: &String, args_digest: &Bytes) -> Result<Int, AuditError>
+    intent "操作を 1 件追記する（引数の SHA-256 を検証つきでそのまま残す）"
+    requires none
+    ensures none
+    effects none
+  {
+    self.can_append(&actor, &op, spec_version, &approval, &args_digest)?;
+    let seq = self.entries.len();
+    let prev = self.head();
+    let digest = args_digest.clone();
+    let hash = sha256(&body_bytes(seq, &actor, &op, spec_version, &approval, &digest, &prev));
+    self.entries.push(Entry { seq: seq, actor: actor.clone(), op: op.clone(), spec_version: spec_version, approval: approval.clone(), args_digest: digest, prev: prev, hash: hash });
+    return Ok(seq);
+  }
+
   // 範囲: 1 件追記する。引数の値は受け取って SHA-256 にするだけで保存しない。名前・操作・承認が空・長すぎ、または仕様版が 0 未満・4 バイト（4294967295）超なら拒否する。記録の番号を返す。
   pub fn append(self: &mut AuditLog, actor: &String, op: &String, spec_version: Int, approval: &String, args: &Bytes) -> Result<Int, AuditError>
     intent "操作を 1 件追記する（引数は SHA-256 だけを残し、値は残さない）"
@@ -180,15 +228,7 @@ impl AuditLog {
     ensures none
     effects none
   {
-    if !valid_text(&actor) || !valid_text(&op) || !valid_text(&approval) || spec_version < 0 || spec_version > 4294967295 {
-      return Err(AuditError.BadField);
-    }
-    let seq = self.entries.len();
-    let prev = self.head();
-    let digest = sha256(&args);
-    let hash = sha256(&body_bytes(seq, &actor, &op, spec_version, &approval, &digest, &prev));
-    self.entries.push(Entry { seq: seq, actor: actor.clone(), op: op.clone(), spec_version: spec_version, approval: approval.clone(), args_digest: digest, prev: prev, hash: hash });
-    return Ok(seq);
+    return self.append_digest(&actor, &op, spec_version, &approval, &sha256(&args));
   }
 
   // 範囲: 連鎖を先頭から確かめ、最初に壊れた位置を返す。壊れていなければ None。

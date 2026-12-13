@@ -4,6 +4,7 @@ module kura.approval_request
 
 use kura.approval.ApprovalBook;
 use kura.approval.ApprovalError;
+use kura.audit.AuditLog;
 
 // Kura K4b: 承認要求の経路の核（ADR 0001 決定 1 の A3・決定 2・決定 3）。
 // - 行為者（エージェント）が操作名・仕様の版・引数・希望期限で要求を登録し、一意な識別子と初期状態「待ち」を付ける。
@@ -26,6 +27,16 @@ pub enum RequestError {
   Expired,
   SelfApproval,
   IssueFailed,
+}
+
+pub enum AuditedRequestError {
+  BadField,
+  NotFound,
+  AlreadyDecided,
+  Expired,
+  SelfApproval,
+  IssueFailed,
+  AuditFailed,
 }
 
 pub enum AuditEventKind {
@@ -189,6 +200,66 @@ fn map_approval_error(e: ApprovalError) -> RequestError
   };
 }
 
+fn map_audited_approval_error(e: ApprovalError) -> AuditedRequestError
+  intent "K4a 承認簿の発行エラーを監査つき要求経路のエラーへ変換する"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    ApprovalError.BadField => AuditedRequestError.BadField,
+    ApprovalError.SelfApproval => AuditedRequestError.SelfApproval,
+    _ => AuditedRequestError.IssueFailed,
+  };
+}
+
+fn append_int_ascii(out: &mut Bytes, n: Int)
+  intent "非負整数を 10 進 ASCII としてバイト列の末尾に追記する"
+  requires none
+  ensures none
+  effects none
+{
+  if n <= 0 {
+    out.push(48);
+    return;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+}
+
+fn audit_tag(request_id: Int, kind: &AuditEventKind, approver: &String) -> String
+  intent "K2 監査ログの承認欄に載せる承認イベントの識別子（イベント種別・要求番号・承認者）を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "req:".as_bytes();
+  append_int_ascii(&mut out, request_id);
+  match kind {
+    AuditEventKind.Requested => {
+      out.extend(&":requested".as_bytes());
+    }
+    AuditEventKind.Approved => {
+      out.extend(&":approved:".as_bytes());
+      out.extend(&approver.as_bytes());
+    }
+    AuditEventKind.Rejected => {
+      out.extend(&":rejected:".as_bytes());
+      out.extend(&approver.as_bytes());
+    }
+  }
+  return out.to_string_utf8().unwrap_or("req:0:invalid");
+}
+
 impl RequestAuditEvent {
   // 範囲: 監査イベントの内容を連結した像（試験での非露出確認用）。引数の値そのものや秘密は含まない。
   pub fn image(self: &RequestAuditEvent) -> Bytes
@@ -246,6 +317,26 @@ impl RequestQueue {
     return Ok(SubmitResult { request_id: id, audit: ev });
   }
 
+  // 範囲: 承認要求を登録し、K2 監査ログへ直接追記する。監査へ追記できなければ登録も成立させない（失敗は閉じる）。
+  pub fn submit_audited(self: &mut RequestQueue, log: &mut AuditLog, actor: &String, op: &String, spec_version: Int, args: &Bytes, requested_expires_at: Int) -> Result<SubmitResult, AuditedRequestError>
+    intent "承認要求を登録して監査ログへ直接追記する（記録できなければ登録しない）"
+    requires none
+    ensures none
+    effects none
+  {
+    if !valid_text(&actor) || !valid_text(&op) || spec_version < 0 || spec_version > 4294967295 || requested_expires_at < 0 {
+      return Err(AuditedRequestError.BadField);
+    }
+    let id = self.next_id;
+    let digest = sha256(&args);
+    let tag = audit_tag(id, &AuditEventKind.Requested, &"");
+    log.append_digest(&actor, &op, spec_version, &tag, &digest).map_err(|e| AuditedRequestError.AuditFailed)?;
+    self.next_id = self.next_id + 1;
+    self.items.push(ApprovalRequest { id: id, actor: actor.clone(), op: op.clone(), spec_version: spec_version, args_digest: digest.clone(), requested_expires_at: requested_expires_at, status: RequestStatus.Pending, decided_by: "" });
+    let ev = RequestAuditEvent { request_id: id, kind: AuditEventKind.Requested, actor: actor.clone(), op: op.clone(), spec_version: spec_version, approver: "", args_digest: digest };
+    return Ok(SubmitResult { request_id: id, audit: ev });
+  }
+
   // 範囲: 承認者が待ち状態の要求を許可し、K4a の承認（内容結び付け・単回・期限つき）を発行する。自己承認・期限切れ・決定済み・不明・不正な欄は拒否し、承認を発行しない。
   pub fn approve(self: &mut RequestQueue, book: &mut ApprovalBook, request_id: Int, approver: &String, now: Int) -> Result<ApproveResult, RequestError>
     intent "承認者が承認要求を許可し、K4a の単回承認トークンと監査情報を返す"
@@ -289,6 +380,53 @@ impl RequestQueue {
     return Ok(ApproveResult { token: token, audit: ev });
   }
 
+  // 範囲: 承認者が待ち状態の要求を許可し、K4a の承認（内容結び付け・単回・期限つき）を発行して K2 監査ログへ直接追記する。
+  // 監査に追記できない場合は承認も発行せず、要求・承認簿・監査ログのいずれも変えない（失敗は閉じる）。
+  pub fn approve_audited(self: &mut RequestQueue, book: &mut ApprovalBook, log: &mut AuditLog, request_id: Int, approver: &String, now: Int) -> Result<ApproveResult, AuditedRequestError>
+    intent "承認要求を許可し、K4a の単回承認を発行して監査ログへ直接追記する（記録できなければ許可しない）"
+    requires none
+    ensures none
+    effects random
+  {
+    if !valid_text(&approver) || now < 0 {
+      return Err(AuditedRequestError.BadField);
+    }
+    let mut at = 0;
+    match find_index(&self.items, request_id) {
+      Some(i) => {
+        at = i;
+      }
+      None => {
+        return Err(AuditedRequestError.NotFound);
+      }
+    }
+    let mut req = ApprovalRequest { id: 0, actor: "", op: "", spec_version: 0, args_digest: Bytes.new(), requested_expires_at: 0, status: RequestStatus.Rejected, decided_by: "" };
+    match self.items.get(at) {
+      Some(r) => {
+        req = r.clone();
+      }
+      None => {
+        return Err(AuditedRequestError.NotFound);
+      }
+    }
+    if !is_pending(&req.status) {
+      return Err(AuditedRequestError.AlreadyDecided);
+    }
+    if approver == req.actor {
+      return Err(AuditedRequestError.SelfApproval);
+    }
+    if now >= req.requested_expires_at {
+      return Err(AuditedRequestError.Expired);
+    }
+    let tag = audit_tag(req.id, &AuditEventKind.Approved, &approver);
+    log.can_append(&req.actor, &req.op, req.spec_version, &tag, &req.args_digest).map_err(|e| AuditedRequestError.AuditFailed)?;
+    let token = book.issue_digest(&approver, &req.actor, &req.op, req.spec_version, &req.args_digest, req.requested_expires_at).map_err(|e| map_audited_approval_error(e))?;
+    log.append_digest(&req.actor, &req.op, req.spec_version, &tag, &req.args_digest).map_err(|e| AuditedRequestError.AuditFailed)?;
+    self.items = with_decision(&self.items, at, RequestStatus.Approved, &approver);
+    let ev = RequestAuditEvent { request_id: req.id, kind: AuditEventKind.Approved, actor: req.actor, op: req.op, spec_version: req.spec_version, approver: approver.clone(), args_digest: req.args_digest };
+    return Ok(ApproveResult { token: token, audit: ev });
+  }
+
   // 範囲: 承認者が待ち状態の要求を却下する。却下した要求からは承認を発行できない。自己決定・決定済み・不明・不正な欄は拒否する。
   pub fn reject(self: &mut RequestQueue, request_id: Int, approver: &String) -> Result<RejectResult, RequestError>
     intent "承認者が承認要求を却下し、監査情報を返す"
@@ -323,6 +461,47 @@ impl RequestQueue {
     if approver == req.actor {
       return Err(RequestError.SelfApproval);
     }
+    self.items = with_decision(&self.items, at, RequestStatus.Rejected, &approver);
+    let ev = RequestAuditEvent { request_id: req.id, kind: AuditEventKind.Rejected, actor: req.actor, op: req.op, spec_version: req.spec_version, approver: approver.clone(), args_digest: req.args_digest };
+    return Ok(RejectResult { audit: ev });
+  }
+
+  // 範囲: 承認者が待ち状態の要求を却下し、K2 監査ログへ直接追記する。監査に追記できなければ却下も成立させない（失敗は閉じる）。
+  pub fn reject_audited(self: &mut RequestQueue, log: &mut AuditLog, request_id: Int, approver: &String) -> Result<RejectResult, AuditedRequestError>
+    intent "承認要求を却下して監査ログへ直接追記する（記録できなければ却下しない）"
+    requires none
+    ensures none
+    effects none
+  {
+    if !valid_text(&approver) {
+      return Err(AuditedRequestError.BadField);
+    }
+    let mut at = 0;
+    match find_index(&self.items, request_id) {
+      Some(i) => {
+        at = i;
+      }
+      None => {
+        return Err(AuditedRequestError.NotFound);
+      }
+    }
+    let mut req = ApprovalRequest { id: 0, actor: "", op: "", spec_version: 0, args_digest: Bytes.new(), requested_expires_at: 0, status: RequestStatus.Rejected, decided_by: "" };
+    match self.items.get(at) {
+      Some(r) => {
+        req = r.clone();
+      }
+      None => {
+        return Err(AuditedRequestError.NotFound);
+      }
+    }
+    if !is_pending(&req.status) {
+      return Err(AuditedRequestError.AlreadyDecided);
+    }
+    if approver == req.actor {
+      return Err(AuditedRequestError.SelfApproval);
+    }
+    let tag = audit_tag(req.id, &AuditEventKind.Rejected, &approver);
+    log.append_digest(&req.actor, &req.op, req.spec_version, &tag, &req.args_digest).map_err(|e| AuditedRequestError.AuditFailed)?;
     self.items = with_decision(&self.items, at, RequestStatus.Rejected, &approver);
     let ev = RequestAuditEvent { request_id: req.id, kind: AuditEventKind.Rejected, actor: req.actor, op: req.op, spec_version: req.spec_version, approver: approver.clone(), args_digest: req.args_digest };
     return Ok(RejectResult { audit: ev });

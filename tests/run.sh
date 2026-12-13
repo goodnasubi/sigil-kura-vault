@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -17,6 +17,7 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/approval_k4a.sigil
 "$SIGIL" check --root . kura/approval_request.sigil
 "$SIGIL" check --root . tests/approval_request_k4b.sigil
+"$SIGIL" check --root . tests/approval_audit_k4c.sigil
 "$SIGIL" check --root . tests/exec_k3b2.sigil
 "$SIGIL" check --root . tests/demo_k3b2.sigil
 
@@ -42,7 +43,7 @@ echo "全て通った"
 echo "== 4. K2 監査ログ: 公開 API の面（ADR 0001 決定 5）"
 aspec="$("$SIGIL" spec --root . kura/audit.sigil)"
 amethods="$(printf '%s\n' "$aspec" | sed -n 's/^メソッド \(AuditLog\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-awant="AuditLog.append AuditLog.first_broken AuditLog.from_bytes AuditLog.head AuditLog.is_intact AuditLog.len AuditLog.matches_head AuditLog.new AuditLog.op_at AuditLog.to_bytes "
+awant="AuditLog.append AuditLog.append_digest AuditLog.can_append AuditLog.first_broken AuditLog.from_bytes AuditLog.head AuditLog.is_intact AuditLog.len AuditLog.matches_head AuditLog.new AuditLog.new_bounded AuditLog.op_at AuditLog.to_bytes "
 if [ "$amethods" != "$awant" ]; then
   echo "監査ログの公開メソッドの集合が想定と違う: [$amethods] (想定 [$awant])" >&2
   echo "追記・削除・書き換えの入口を足すときは、追記のみ・連鎖の規則を壊さないことを確認して想定を更新すること" >&2
@@ -112,7 +113,7 @@ echo "K3b-2 最小デモも通った"
 echo "== 12. K4b 承認要求の経路の核: 公開 API の面と実行試験（ADR 0001 決定 2・決定 3）"
 qspec="$("$SIGIL" spec --root . kura/approval_request.sigil)"
 qmethods="$(printf '%s\n' "$qspec" | sed -n 's/^メソッド \(RequestQueue\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-qwant="RequestQueue.all RequestQueue.approve RequestQueue.get RequestQueue.image RequestQueue.len RequestQueue.new RequestQueue.pending RequestQueue.reject RequestQueue.submit "
+qwant="RequestQueue.all RequestQueue.approve RequestQueue.approve_audited RequestQueue.get RequestQueue.image RequestQueue.len RequestQueue.new RequestQueue.pending RequestQueue.reject RequestQueue.reject_audited RequestQueue.submit RequestQueue.submit_audited "
 if [ "$qmethods" != "$qwant" ]; then
   echo "承認要求待ち行列の公開メソッドの集合が想定と違う: [$qmethods] (想定 [$qwant])" >&2
   exit 1
@@ -123,3 +124,7 @@ fi
 echo "ok: RequestQueue の公開メソッド = $qmethods"
 "$SIGIL" --root . --allow random tests/approval_request_k4b.sigil
 echo "K4b も全て通った"
+
+echo "== 13. K4c 承認イベントの監査ログ直接追記: 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+"$SIGIL" --root . --allow random tests/approval_audit_k4c.sigil
+echo "K4c も全て通った"
