@@ -150,6 +150,26 @@ fn join_path(dir: &String, name: &String) -> String
   return b.to_string_utf8().unwrap_or(".".clone());
 }
 
+fn registration_credential() -> Bytes
+  intent "改行も含むダミー登録資格 32 バイト"
+  requires none
+  ensures none
+  effects none
+{
+  return "fedcba9876543210\n123456789abcdef".as_bytes();
+}
+
+fn registration_path(key: &String) -> String
+  intent "試験用の鍵とは別の資格ファイル名"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = key.as_bytes();
+  b.extend(&".registration".as_bytes());
+  return b.to_string_utf8().unwrap_or("".clone());
+}
+
 fn credential() -> Bytes
   intent "改行も含むダミー承認資格 32 バイト"
   requires none
@@ -339,12 +359,12 @@ fn http_send(port: Int, method: &String, path: &String, body: &Bytes) -> Result<
 }
 
 fn no_leaks(b: &Bytes) -> Bool
-  intent "バイト列に承認資格・ダミー秘密 2 種が含まれないか"
+  intent "バイト列に登録資格・承認資格・ダミー秘密 2 種が含まれないか"
   requires none
   ensures none
   effects none
 {
-  if contains_sub(&b, &credential()) {
+  if contains_sub(&b, &registration_credential()) || contains_sub(&b, &credential()) {
     return false;
   }
   if contains_sub(&b, &secret_main().as_bytes()) {
@@ -383,7 +403,7 @@ fn build_put_body(name: &String, val: &String) -> Bytes
   ensures none
   effects none
 {
-  let mut b = credential();
+  let mut b = registration_credential();
   b.push(10);
   b.extend(&name.as_bytes());
   b.push(10);
@@ -398,7 +418,7 @@ fn build_op_body(name: &String, ver: &String, target: &String, method: &String, 
   ensures none
   effects none
 {
-  let mut b = credential();
+  let mut b = registration_credential();
   b.push(10);
   b.extend(&name.as_bytes());
   b.push(10);
@@ -460,7 +480,7 @@ fn run_kura_server(state_path: &String, key_path: &String, port_out: &Atomic<Int
   ensures none
   effects clock, fs, net, random, task
 {
-  let cfg = server_config(&"127.0.0.1", 0, &state_path, &key_path, &approval_path(&key_path));
+  let cfg = server_config(&"127.0.0.1", 0, &state_path, &key_path, &registration_path(&key_path), &approval_path(&key_path));
   match LocalServer.open(&cfg) {
     Ok(srv) => {
       port_out.store(srv.local_port());
@@ -966,6 +986,7 @@ fn t_flow(dir: &String) -> Result<Bool, Int>
   let key_path = join_path(&dir, &"k8a_kek.bin");
   let state_path = join_path(&dir, &"k8a.state");
   write_atomic_0600(&Path.new(&key_path), &kek_bytes()).map_err(|e| 60)?;
+  write_atomic_0600(&Path.new(&registration_path(&key_path)), &registration_credential()).map_err(|e| 61)?;
   write_atomic_0600(&Path.new(&approval_path(&key_path)), &credential()).map_err(|e| 61)?;
   let init_entry = KuraEntry.create(Secret.from_bytes(kek_bytes()), 600).map_err(|e| 62)?;
   init_entry.save_file(&Path.new(&state_path)).map_err(|e| 63)?;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -286,20 +286,35 @@ SRV="$KURA_TMP_F/kura-server"; SST="$KURA_TMP_F/srv.state"; SKEK="$KURA_TMP_F/sr
 head -c 32 /dev/urandom > "$SKEK"
 "$K" init "$SST" "$SKEK" 600 >/dev/null
 echo "== K7b 承認資格の起動検査と決定経路の分離"
+REGISTRATION="$KURA_TMP_F/registration"
+(umask 077; printf 'dummy-registration-%013d' 1 > "$REGISTRATION")
 APPROVAL="$KURA_TMP_F/approval"
 (umask 077; printf 'dummy-srv-approval-%013d' 1 > "$APPROVAL")
 (umask 077; printf short > "$KURA_TMP_F/short")
 install -m 0644 "$APPROVAL" "$KURA_TMP_F/public"
 install -m 0600 "$SKEK" "$KURA_TMP_F/key_copy"
-for invalid in "$KURA_TMP_F/missing" "$KURA_TMP_F/short" "$KURA_TMP_F/public" "$KURA_TMP_F/key_copy" "$SKEK"; do
-  if timeout 5 "$SRV" "$SST" "$SKEK" "$invalid" 0 >"$KURA_TMP_F/err_auth" 2>&1; then exit 1; fi
-  grep -qx bad_approval_file "$KURA_TMP_F/err_auth"
+echo "== K9b 両資格の検査と同一値の拒否"
+reject_start() {
+  local reason=$1
+  shift
+  local rc=0
+  timeout 5 "$SRV" "$SST" "$SKEK" "$@" 0 >"$KURA_TMP_F/err_auth" 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] || exit 1
+  grep -qx "$reason" "$KURA_TMP_F/err_auth"
   if grep -qx listening "$KURA_TMP_F/err_auth"; then exit 1; fi
+}
+reject_start usage "$APPROVAL"
+for invalid in "$KURA_TMP_F/missing" "$KURA_TMP_F/short" "$KURA_TMP_F/public" "$KURA_TMP_F/key_copy" "$SKEK"; do
+  reject_start bad_approval_file "$REGISTRATION" "$invalid"
+  reject_start bad_registration_file "$invalid" "$APPROVAL"
 done
-if "$SRV" "$SST" "$SKEK" "$APPROVAL" 0.0.0.0 0 >"$KURA_TMP_F/err_host" 2>&1; then echo "0.0.0.0 待ち受けが成功した" >&2; exit 1; fi
+install -m 0600 "$REGISTRATION" "$KURA_TMP_F/registration_copy"
+reject_start same_credentials "$REGISTRATION" "$REGISTRATION"
+reject_start same_credentials "$REGISTRATION" "$KURA_TMP_F/registration_copy"
+if "$SRV" "$SST" "$SKEK" "$REGISTRATION" "$APPROVAL" 0.0.0.0 0 >"$KURA_TMP_F/err_host" 2>&1; then echo "0.0.0.0 待ち受けが成功した" >&2; exit 1; fi
 grep -qx host_not_loopback "$KURA_TMP_F/err_host"
-if "$SRV" "$KURA_TMP_F/missing.state" "$SKEK" "$APPROVAL" 127.0.0.1 0 >"$KURA_TMP_F/err_miss" 2>&1; then echo "不存在状態ファイルで起動が成功した" >&2; exit 1; fi
-"$SRV" "$SST" "$SKEK" "$APPROVAL" 127.0.0.1 0 >"$KURA_TMP_F/srv.out" 2>"$KURA_TMP_F/srv.err" &
+if "$SRV" "$KURA_TMP_F/missing.state" "$SKEK" "$REGISTRATION" "$APPROVAL" 127.0.0.1 0 >"$KURA_TMP_F/err_miss" 2>&1; then echo "不存在状態ファイルで起動が成功した" >&2; exit 1; fi
+"$SRV" "$SST" "$SKEK" "$REGISTRATION" "$APPROVAL" 127.0.0.1 0 >"$KURA_TMP_F/srv.out" 2>"$KURA_TMP_F/srv.err" &
 SRV_PID=$!
 trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C" "$KURA_TMP_D" "$KURA_TMP_E" "$KURA_TMP_F"' EXIT
 SRV_PORT=""
@@ -317,12 +332,12 @@ if "$K" put "$SST" "$SKEK" api/conflict <<< "dummy-conflict" >"$KURA_TMP_F/err_b
 grep -qx busy "$KURA_TMP_F/err_busy"
 # HTTP で秘密登録・読み出し拒否・仕様登録・依頼(pending)・自己承認拒否・許可・監査確認を一周
 secrets_body=$'api/demo\ndummy-srv-secret-K7A-SMOKE\n'
-{ cat "$APPROVAL"; printf '\n%s' "$secrets_body"; } | curl -sS -f --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/secrets" >"$KURA_TMP_F/r1"
+{ cat "$REGISTRATION"; printf '\n%s' "$secrets_body"; } | curl -sS -f --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/secrets" >"$KURA_TMP_F/r1"
 grep -qx ok "$KURA_TMP_F/r1"
 CODE_GET="$(curl -sS -o "$KURA_TMP_F/r_get" -w '%{http_code}' "http://127.0.0.1:${SRV_PORT}/v1/secrets")"
 [ "$CODE_GET" = "405" ] || { echo "GET /v1/secrets が 405 でない: $CODE_GET" >&2; exit 1; }
 ops_body=$'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n'
-# K7c: 既存秘密の上書きと新規仕様の登録を拒否し、監査を含む状態像を保つ。
+# K7c: 既存秘密の上書きと新規仕様の登録を拒否し、監査以外の状態を保つ。
 cp "$SST" "$KURA_TMP_F/before_registration"
 for route in secrets ops; do
   payload="$ops_body"
@@ -339,7 +354,7 @@ for route in secrets ops; do
     cp "$SST" "$KURA_TMP_F/before_registration"
   done
 done
-{ cat "$APPROVAL"; printf '\n%s' "$ops_body"; } | curl -sS -f --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/ops" >"$KURA_TMP_F/r2"
+{ cat "$REGISTRATION"; printf '\n%s' "$ops_body"; } | curl -sS -f --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/ops" >"$KURA_TMP_F/r2"
 grep -qx ok "$KURA_TMP_F/r2"
 curl -sS -f --data-binary $'agent-1\npay\n127.0.0.1:9\nPOST\n/v1/pay\ndummy-srv-arg-K7A-SMOKE' "http://127.0.0.1:${SRV_PORT}/v1/call" >"$KURA_TMP_F/r3"
 grep -qx pending "$KURA_TMP_F/r3"
@@ -410,7 +425,7 @@ CL="$KURA_TMP_G/kura-client"; GST="$KURA_TMP_G/g.state"; GKEK="$KURA_TMP_G/g.kek
 head -c 32 /dev/urandom > "$GKEK"
 (umask 077; printf 'dummy-cl-approval-%014d' 1 > "$GAPP")
 "$K" init "$GST" "$GKEK" 600 >/dev/null
-"$SRV" "$GST" "$GKEK" "$GAPP" 127.0.0.1 0 >"$KURA_TMP_G/srv.out" 2>"$KURA_TMP_G/srv.err" &
+"$SRV" "$GST" "$GKEK" "$REGISTRATION" "$GAPP" 127.0.0.1 0 >"$KURA_TMP_G/srv.out" 2>"$KURA_TMP_G/srv.err" &
 SRV_PID=$!
 GPORT=""
 for _ in $(seq 1 50); do
@@ -418,8 +433,8 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 [ -n "$GPORT" ] || { echo "サーバーの待ち受けポートが取得できない" >&2; exit 1; }
-{ cat "$GAPP"; printf '\napi/demo\ndummy-cl-secret-K8A-SMOKE\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${GPORT}/v1/secrets" >/dev/null
-{ cat "$GAPP"; printf '\npay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${GPORT}/v1/ops" >/dev/null
+{ cat "$REGISTRATION"; printf '\napi/demo\ndummy-cl-secret-K8A-SMOKE\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${GPORT}/v1/secrets" >/dev/null
+{ cat "$REGISTRATION"; printf '\npay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${GPORT}/v1/ops" >/dev/null
 # 操作依頼（承認が要るので pending）。依頼の引数は標準入力で、コマンド引数に残さない
 printf 'dummy-cl-arg-K8A-SMOKE\n' | "$CL" "$GPORT" call agent-1 pay 127.0.0.1:9 POST /v1/pay >"$KURA_TMP_G/c1"
 [ "$(cat "$KURA_TMP_G/c1")" = "$(printf 'ok\npending\n1')" ]
@@ -490,7 +505,7 @@ head -c 32 /dev/urandom > "$KKEK"
 "$K" init "$KST" "$KKEK" 600 >/dev/null
 start_k9a() {
   : > "$KD/srv.out"
-  "$SRV" "$KST" "$KKEK" "$KAPP" 127.0.0.1 0 >"$KD/srv.out" 2>"$KD/srv.err" &
+  "$SRV" "$KST" "$KKEK" "$REGISTRATION" "$KAPP" 127.0.0.1 0 >"$KD/srv.out" 2>"$KD/srv.err" &
   SRV_PID=$!
   KPORT=""
   for _ in $(seq 1 50); do
@@ -501,21 +516,28 @@ start_k9a() {
 }
 audit_len() { "$CL" "$KPORT" audit | sed -n '4p'; }
 start_k9a
-{ cat "$KAPP"; printf '\napi/demo\ndummy-k9a-secret-K9A-SMOKE\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${KPORT}/v1/secrets" >/dev/null
-{ cat "$KAPP"; printf '\npay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${KPORT}/v1/ops" >/dev/null
+{ cat "$REGISTRATION"; printf '\napi/demo\ndummy-k9a-secret-K9A-SMOKE\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${KPORT}/v1/secrets" >/dev/null
+{ cat "$REGISTRATION"; printf '\npay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${KPORT}/v1/ops" >/dev/null
 printf 'dummy-k9a-arg-K9A-SMOKE\n' | "$CL" "$KPORT" call agent-1 pay 127.0.0.1:9 POST /v1/pay >"$KD/c1"
 grep -qx pending "$KD/c1"
 BASE_LEN="$(audit_len)"
 cp "$KST" "$KD/snap"
-# 資格なし・誤資格の登録／決定: 従来どおり 403 approval_required。1 件ずつ記録され、他の状態は変わらない
+# K9b: 逆の役割の資格でも、監査だけが 1 件増える
 n=0
 for route in secrets ops requests/1/decide; do
-  for kind in missing wrong; do
+  case "$route" in
+    secrets) other="$KAPP"; payload=$'api/demo\ndummy-k9a-secret-replacement\n' ;;
+    ops) other="$KAPP"; payload=$'newop\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n' ;;
+    requests/1/decide) other="$REGISTRATION"; payload=$'allow\nalice\n' ;;
+  esac
+  for kind in missing wrong other; do
     {
       if [ "$kind" = wrong ]; then printf 'dummy-k9a-wrong-cred-%011d\n' 7; fi
-      printf 'allow\nalice\n'
+      if [ "$kind" = other ]; then cat "$other"; printf '\n'; fi
+      printf '%s' "$payload"
     } | curl -sS -o "$KD/r_deny" -w '%{http_code}\n' --data-binary @- "http://127.0.0.1:${KPORT}/v1/$route" | grep -qx 403
     grep -qx approval_required "$KD/r_deny"
+    cat "$KD/r_deny" >>"$KD/r_denials"
     n=$((n + 1))
     [ "$(audit_len)" = "$((BASE_LEN + n))" ] || { echo "試みの記録が 1 件ずつ増えていない: $route $kind" >&2; exit 1; }
     kura_state_parts "$KD/snap" "$KST" audit_changed
@@ -544,9 +566,15 @@ python3 - "$KST" "$KAPP" "$KD" <<'PYEOF3'
 import glob, sys
 state = open(sys.argv[1], "rb").read()
 cred = open(sys.argv[2], "rb").read()
+# 上限前に各経路で資格なし・誤資格・別役割の資格を 1 回ずつ試した。
+before_limit = open(sys.argv[3] + "/snap", "rb").read()
+for tag in (b"denied:put_secret", b"denied:register_op", b"denied:decide"):
+    assert before_limit.count(tag) == 3, tag
+assert before_limit.count(b"denied_attempt") == 9
+assert before_limit.count(b"unauthenticated") == 9
 assert cred not in state, "資格の値が状態ファイルにある"
 blobs = [state] + [open(f, "rb").read() for f in glob.glob(sys.argv[3] + "/r_*") + glob.glob(sys.argv[3] + "/srv.*") + glob.glob(sys.argv[3] + "/c*")]
-for needle in (b"dummy-k9a-wrong-cred", b"dummy-k9a-secret", b"dummy-k9a-arg", b"dummy-k9a-approval"):
+for needle in (b"dummy-k9a-wrong-cred", b"dummy-k9a-secret", b"dummy-k9a-arg", b"dummy-k9a-approval", b"dummy-registration-"):
     for blob in blobs:
         assert needle not in blob, needle
 PYEOF3
