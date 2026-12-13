@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -22,6 +22,7 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/exec_k3b2.sigil
 "$SIGIL" check --root . tests/demo_k3b2.sigil
 "$SIGIL" check --root . tests/persistence_k5a.sigil
+"$SIGIL" check --root . tests/persistence_k5b.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
@@ -83,11 +84,15 @@ echo "K3b-1 も全て通った"
 echo "== 9. K4a 承認: 公開 API の面（ADR 0001 決定 2）"
 pspec="$("$SIGIL" spec --root . kura/approval.sigil)"
 pmethods="$(printf '%s\n' "$pspec" | sed -n 's/^メソッド \(ApprovalBook\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-pwant="ApprovalBook.image ApprovalBook.issue ApprovalBook.issue_digest ApprovalBook.len ApprovalBook.new ApprovalBook.redeem "
+pwant="ApprovalBook.from_bytes ApprovalBook.image ApprovalBook.issue ApprovalBook.issue_digest ApprovalBook.len ApprovalBook.load_file ApprovalBook.new ApprovalBook.redeem ApprovalBook.save_file ApprovalBook.to_bytes "
 if [ "$pmethods" != "$pwant" ]; then
   echo "承認簿の公開メソッドの集合が想定と違う: [$pmethods] (想定 [$pwant])" >&2
   echo "新しい公開メソッドを足すときは、トークンを返さず、単回使用・内容への結び付けを壊さないことを確認して想定を更新すること" >&2
   exit 1
+fi
+# 公開の関数・メソッドの戻り値に Secret を含むものが無い（K5b: 像の保存・復元の入口を足したため）
+if printf '%s\n' "$pspec" | awk '/^(メソッド|関数) .*（公開）/{p=1;next} /^(メソッド|関数|構造体|列挙型) /{p=0} p&&/戻り値:.*Secret/{bad=1} END{exit bad?0:1}'; then
+  echo "kura/approval.sigil の公開の戻り値に Secret がある" >&2; exit 1
 fi
 echo "ok: 承認簿の公開メソッド = $pmethods"
 
@@ -115,7 +120,7 @@ echo "K3b-2 最小デモも通った"
 echo "== 12. K4b 承認要求の経路の核: 公開 API の面と実行試験（ADR 0001 決定 2・決定 3）"
 qspec="$("$SIGIL" spec --root . kura/approval_request.sigil)"
 qmethods="$(printf '%s\n' "$qspec" | sed -n 's/^メソッド \(RequestQueue\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-qwant="RequestQueue.all RequestQueue.approve RequestQueue.approve_audited RequestQueue.get RequestQueue.image RequestQueue.len RequestQueue.new RequestQueue.pending RequestQueue.reject RequestQueue.reject_audited RequestQueue.submit RequestQueue.submit_audited "
+qwant="RequestQueue.all RequestQueue.approve RequestQueue.approve_audited RequestQueue.from_bytes RequestQueue.get RequestQueue.image RequestQueue.len RequestQueue.load_file RequestQueue.new RequestQueue.pending RequestQueue.reject RequestQueue.reject_audited RequestQueue.save_file RequestQueue.submit RequestQueue.submit_audited RequestQueue.to_bytes "
 if [ "$qmethods" != "$qwant" ]; then
   echo "承認要求待ち行列の公開メソッドの集合が想定と違う: [$qmethods] (想定 [$qwant])" >&2
   exit 1
@@ -136,3 +141,9 @@ KURA_TMP="$(mktemp -d)"
 trap 'rm -rf "$KURA_TMP"' EXIT
 KURA_TEST_DIR="$KURA_TMP" "$SIGIL" --root . --allow random --allow env.get=KURA_TEST_DIR --allow fs.read="$KURA_TMP" --allow fs.write="$KURA_TMP" tests/persistence_k5a.sigil
 echo "K5a も全て通った"
+
+echo "== 15. K5b 承認簿・要求簿の像の保存・復元と監査タグの承認者名上限: 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+KURA_TMP_B="$(mktemp -d)"
+trap 'rm -rf "$KURA_TMP" "$KURA_TMP_B"' EXIT
+KURA_TEST_DIR="$KURA_TMP_B" "$SIGIL" --root . --allow random --allow env.get=KURA_TEST_DIR --allow fs.read="$KURA_TMP_B" --allow fs.write="$KURA_TMP_B" tests/persistence_k5b.sigil
+echo "K5b も全て通った"
