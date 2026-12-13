@@ -39,6 +39,9 @@ pub struct Sealed {
 pub struct Vault {
   kek: Aes256GcmKey,
   items: List<Sealed>,
+  has_kek_check: Bool,
+  kek_check_nonce: Bytes,
+  kek_check_sealed: Bytes,
 }
 
 fn aad(name: &String, version: Int) -> Bytes
@@ -257,12 +260,49 @@ fn int_of(b: &Bytes) -> Result<Int, VaultError>
   return b.read_u32_be(0).ok_or(VaultError.BadImage);
 }
 
-fn verify_all_items(v: &Vault) -> Result<Bool, VaultError>
-  intent "保管庫の全項目について DEK と暗号文の GCM タグを検証する（平文は破棄し外に出さない）"
+fn kek_check_aad() -> Bytes
+  intent "KURA2 の KEK 検証欄に使う固定の関連データ"
   requires none
   ensures none
   effects none
 {
+  return "kura-kek-check-v2".as_bytes();
+}
+
+fn verify_kek_check(kek: &Aes256GcmKey, nonce: &Bytes, sealed: &Bytes) -> Result<Bool, VaultError>
+  intent "KURA2 の KEK 検証欄の GCM 認証タグを確かめる（秘密 0 件でも旧 KEK での復元を拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = Nonce96.from_slice(&nonce).map_err(|e| VaultError.Tampered)?;
+  let plain = aes256_gcm_open(&kek, &n, &kek_check_aad(), &sealed).map_err(|e| VaultError.Tampered)?;
+  if plain.expose() != "kura-kek-v2".as_bytes() {
+    return Err(VaultError.Tampered);
+  }
+  return Ok(true);
+}
+
+fn make_kek_check(kek: &Aes256GcmKey, nonce: &Bytes) -> Result<Bytes, VaultError>
+  intent "KEK 検証欄の暗号文（GCM タグ付き）を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let n = Nonce96.from_slice(&nonce).map_err(|e| VaultError.Crypto)?;
+  let tag = Secret.from_bytes("kura-kek-v2".as_bytes());
+  return aes256_gcm_seal(&kek, n, &kek_check_aad(), &tag).map_err(|e| VaultError.Crypto);
+}
+
+fn verify_all_items(v: &Vault) -> Result<Bool, VaultError>
+  intent "保管庫の KEK 検証欄と全項目について DEK と暗号文の GCM タグを検証する（平文は破棄し外に出さない）"
+  requires none
+  ensures none
+  effects none
+{
+  if v.has_kek_check {
+    let u_ck = verify_kek_check(&v.kek, &v.kek_check_nonce, &v.kek_check_sealed)?;
+  }
   let mut i = 0;
   while i < v.items.len() {
     match v.items.get(i) {
@@ -289,7 +329,7 @@ impl Vault {
     effects none
   {
     let key = Aes256GcmKey.from_secret(kek).map_err(|e| VaultError.Crypto)?;
-    return Ok(Vault { kek: key, items: List.new() });
+    return Ok(Vault { kek: key, items: List.new(), has_kek_check: false, kek_check_nonce: Bytes.new(), kek_check_sealed: Bytes.new() });
   }
 
   // 範囲: 秘密を名前で保管する（書き込み）。同じ名前なら版を進め、新しい DEK とノンスで作り直す。版を返す。
@@ -339,6 +379,46 @@ impl Vault {
     return Ok(version);
   }
 
+  // 範囲: 保管中の秘密の暗号文には触れず、各項目の DEK だけを新 KEK と新しい 96 ビット乱数ノンスで包み直す（ADR 0004）。
+  // 秘密が 0 件でも旧 KEK での復元を拒否できるよう、新 KEK の検証欄（KURA2）も作る。失敗時は元の鍵と項目を変えない。
+  pub fn rotate_kek(self: &mut Vault, new_kek: Secret) -> Result<Int, VaultError>
+    intent "KEK を新しい鍵へ更新する（全項目の DEK を新 KEK で包み直し、検証欄を更新する）"
+    requires none
+    ensures none
+    effects random
+  {
+    let new_key = Aes256GcmKey.from_secret(new_kek).map_err(|e| VaultError.Crypto)?;
+    if self.has_kek_check {
+      let u_ck = verify_kek_check(&self.kek, &self.kek_check_nonce, &self.kek_check_sealed)?;
+    }
+    let mut rotated = List.new();
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(it) => {
+          let old_n = Nonce96.from_slice(&it.dek_nonce).map_err(|e| VaultError.Tampered)?;
+          let dek_secret = aes256_gcm_open(&self.kek, &old_n, &aad(&it.name, it.version), &it.wrapped_dek).map_err(|e| VaultError.Tampered)?;
+          let new_dek_nonce = fresh(12)?;
+          let wrap_n = Nonce96.from_slice(&new_dek_nonce).map_err(|e| VaultError.Crypto)?;
+          let new_wrapped = aes256_gcm_seal(&new_key, wrap_n, &aad(&it.name, it.version), &dek_secret).map_err(|e| VaultError.Crypto)?;
+          rotated.push(Sealed { name: it.name.clone(), version: it.version, dek_nonce: new_dek_nonce, wrapped_dek: new_wrapped, nonce: it.nonce.clone(), sealed: it.sealed.clone() });
+        }
+        None => {
+          return Err(VaultError.BadImage);
+        }
+      }
+      i = i + 1;
+    }
+    let check_nonce = fresh(12)?;
+    let check_sealed = make_kek_check(&new_key, &check_nonce)?;
+    self.kek = new_key;
+    self.items = rotated;
+    self.has_kek_check = true;
+    self.kek_check_nonce = check_nonce;
+    self.kek_check_sealed = check_sealed;
+    return Ok(self.items.len());
+  }
+
   // 範囲: 保管庫の暗号化済みの像を返す（平文・KEK・DEK は含まない）。
   pub fn to_bytes(self: &Vault) -> Bytes
     intent "暗号化済みの保管庫の像を返す（平文は含まれない）"
@@ -347,7 +427,13 @@ impl Vault {
     effects none
   {
     let mut out = Bytes.new();
-    out.extend(&"KURA1".as_bytes());
+    if self.has_kek_check {
+      out.extend(&"KURA2".as_bytes());
+      put_field(&mut out, &self.kek_check_nonce);
+      put_field(&mut out, &self.kek_check_sealed);
+    } else {
+      out.extend(&"KURA1".as_bytes());
+    }
     out.push_u32_be(self.items.len());
     let mut i = 0;
     while i < self.items.len() {
@@ -371,7 +457,7 @@ impl Vault {
     return out;
   }
 
-  // 範囲: 像から保管庫を復元する。形式の誤りは拒否する（改変の検出は使用時の GCM 検証）。
+  // 範囲: 像から保管庫を復元する。形式の誤りは拒否する（KURA2 は KEK 検証欄の GCM タグも即時検証する。項目の改変検出は使用時の GCM 検証）。
   pub fn from_bytes(kek: Secret, img: &Bytes) -> Result<Vault, VaultError>
     intent "像から保管庫を復元する（不正な像は拒否する）"
     requires none
@@ -380,11 +466,22 @@ impl Vault {
   {
     let mut v = Vault.new(kek)?;
     let magic = img.slice(0, 5).map_err(|e| VaultError.BadImage)?;
-    if magic != "KURA1".as_bytes() {
-      return Err(VaultError.BadImage);
+    let mut count_off = 5;
+    if magic == "KURA2".as_bytes() {
+      let f_cn = get_field(&img, 5)?;
+      let f_cs = get_field(&img, f_cn.next)?;
+      let u_ck = verify_kek_check(&v.kek, &f_cn.data, &f_cs.data)?;
+      v.has_kek_check = true;
+      v.kek_check_nonce = f_cn.data;
+      v.kek_check_sealed = f_cs.data;
+      count_off = f_cs.next;
+    } else {
+      if magic != "KURA1".as_bytes() {
+        return Err(VaultError.BadImage);
+      }
     }
-    let count = img.read_u32_be(5).ok_or(VaultError.BadImage)?;
-    let mut off = 9;
+    let count = img.read_u32_be(count_off).ok_or(VaultError.BadImage)?;
+    let mut off = count_off + 4;
     let mut k = 0;
     while k < count {
       let f_name = get_field(&img, off)?;

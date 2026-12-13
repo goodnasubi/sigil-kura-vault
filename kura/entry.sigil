@@ -160,6 +160,35 @@ fn count_denied(log: &AuditLog) -> Int
   return n;
 }
 
+fn count_admin_rotate(log: &AuditLog) -> Int
+  intent "承認の監査ログにある KEK 更新（admin:rotate_kek）の記録件数"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  let mut i = 0;
+  while i < log.len() {
+    match log.approval_at(i) {
+      Some(tag) => {
+        if tag == "admin:rotate_kek" {
+          match log.op_at(i) {
+            Some(op) => {
+              if op == "rotate_kek" {
+                n = n + 1;
+              }
+            }
+            None => {}
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
 pub struct KuraEntry {
   vault: Vault,
   gate: Gate,
@@ -702,6 +731,25 @@ impl KuraEntry {
     }
   }
 
+  // 範囲: 保管庫の KEK を新しい鍵へ更新し、更新の事実を承認の監査ログへ 1 件記録する（ADR 0004）。
+  // 監査ログへ追記できない場合は更新を成立させない。鍵の値・鍵のハッシュ・秘密の値は記録しない。
+  pub fn rotate_kek(self: &mut KuraEntry, new_kek: Secret) -> Result<Int, EntryError>
+    intent "保管庫の KEK を新しい鍵へ更新し、更新の事実を承認の監査ログへ記録する"
+    requires none
+    ensures none
+    effects random
+  {
+    let tag = "admin:rotate_kek";
+    let digest = sha256(&tag.as_bytes());
+    if !self.log.is_intact() {
+      return Err(EntryError.AuditFailed);
+    }
+    let u_can = self.log.can_append(&"operator", &"rotate_kek", 0, &tag, &digest).map_err(|e| EntryError.AuditFailed)?;
+    let n = self.vault.rotate_kek(new_kek).map_err(|e| EntryError.VaultFailed)?;
+    let u_seq = self.log.append_digest(&"operator", &"rotate_kek", 0, &tag, &digest).map_err(|e| EntryError.AuditFailed)?;
+    return Ok(n);
+  }
+
   // 範囲: 入口の全状態の像（版つき）を返す。保管庫は暗号化済み、承認簿はトークンを含まず、要求簿・監査ログは引数の SHA-256 だけ。承認トークンは含めない。
   pub fn to_bytes(self: &KuraEntry) -> Bytes
     intent "入口の全状態の像を返す（秘密の平文・トークン・生の引数は含まれない）"
@@ -773,12 +821,13 @@ impl KuraEntry {
       }
       k = k + 1;
     }
-    // 資格なし試みの記録（K9a）は要求簿に対応しない。件数は上限 + suppressed の 1 件まで。
+    // 資格なし試みの記録（K9a）と KEK 更新の記録（K11a）は要求簿に対応しない。
     let denied_n = count_denied(&log);
     if denied_n > denied_limit() + 1 {
       return Err(EntryError.Inconsistent);
     }
-    if log.len() != want_n + denied_n {
+    let admin_n = count_admin_rotate(&log);
+    if log.len() != want_n + denied_n + admin_n {
       return Err(EntryError.Inconsistent);
     }
     return Ok(KuraEntry { vault: vault, gate: gate, book: book, queue: queue, log: log, held: List.new(), ttl: ttl });

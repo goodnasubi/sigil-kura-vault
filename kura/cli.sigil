@@ -946,6 +946,108 @@ fn cmd_checkpoint(args: &List<String>) -> Result<CliResult, CliResult>
   return Err(usage());
 }
 
+fn cmd_rotate_kek_locked(state_path: &String, old_kek: Secret, new_kek: Secret) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で旧 KEK による復元・新 KEK への更新・監査記録・0600 原子的保存を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let mut entry = KuraEntry.load_file(old_kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  let u_n = entry.rotate_kek(new_kek).map_err(|e| rejected(&reason_of(&e)))?;
+  entry.save_file(&Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_rotate_kek(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "rotate-kek: 鍵の権限・長さ・分離を検査し、排他ロック下で KEK を更新して原子的に保存する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let n = args.len();
+  if n != 4 && n != 6 && n != 7 {
+    return Err(usage());
+  }
+  let state_path = arg_at(&args, 1);
+  let old_key_path = arg_at(&args, 2);
+  let new_key_path = arg_at(&args, 3);
+  if state_path.byte_len() == 0 || old_key_path.byte_len() == 0 || new_key_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  if old_key_path == state_path {
+    return Err(rejected(&"bad_old_key_file"));
+  }
+  if new_key_path == state_path || new_key_path == old_key_path {
+    return Err(rejected(&"same_key"));
+  }
+  let mut reg_path = "".clone();
+  let mut app_path = "".clone();
+  let mut signing_path = "".clone();
+  if n >= 6 {
+    reg_path = arg_at(&args, 4);
+    app_path = arg_at(&args, 5);
+    if reg_path.byte_len() == 0 || app_path.byte_len() == 0 {
+      return Err(usage());
+    }
+    if reg_path == state_path {
+      return Err(rejected(&"bad_registration_file"));
+    }
+    if app_path == state_path {
+      return Err(rejected(&"bad_approval_file"));
+    }
+    if reg_path == app_path {
+      return Err(rejected(&"same_credentials"));
+    }
+    if new_key_path == reg_path || new_key_path == app_path {
+      return Err(rejected(&"same_key"));
+    }
+  }
+  if n == 7 {
+    signing_path = arg_at(&args, 6);
+    if signing_path.byte_len() == 0 {
+      return Err(usage());
+    }
+    if signing_path == state_path || signing_path == reg_path || signing_path == app_path {
+      return Err(rejected(&"same_signing_key"));
+    }
+    if new_key_path == signing_path {
+      return Err(rejected(&"same_key"));
+    }
+  }
+  let old_buf = load_secret_32_0600(&old_key_path, &"bad_old_key_file")?;
+  let new_buf = load_secret_32_0600(&new_key_path, &"bad_new_key_file")?;
+  let old_hash = sha256(&old_buf);
+  let new_hash = sha256(&new_buf);
+  if ct_eq(&new_hash, &old_hash) {
+    return Err(rejected(&"same_key"));
+  }
+  if n >= 6 {
+    let reg_hash = load_credential_hash(&reg_path, &"bad_registration_file")?;
+    let app_hash = load_credential_hash(&app_path, &"bad_approval_file")?;
+    if ct_eq(&reg_hash, &app_hash) {
+      return Err(rejected(&"same_credentials"));
+    }
+    if ct_eq(&new_hash, &reg_hash) || ct_eq(&new_hash, &app_hash) {
+      return Err(rejected(&"same_key"));
+    }
+    if n == 7 {
+      let sk = load_signing_key(&signing_path)?;
+      if ct_eq(&new_hash, &sk.hash) {
+        return Err(rejected(&"same_key"));
+      }
+      if ct_eq(&sk.hash, &reg_hash) || ct_eq(&sk.hash, &app_hash) {
+        return Err(rejected(&"same_signing_key"));
+      }
+    }
+  }
+  let old_kek = Secret.from_bytes(old_buf);
+  let new_kek = Secret.from_bytes(new_buf);
+  let lock = acquire_state_lock(&state_path)?;
+  let res = cmd_rotate_kek_locked(&state_path, old_kek, new_kek);
+  release_state_lock(lock);
+  return res;
+}
+
 pub fn needs_input(args: &List<String>) -> Bool
   intent "このコマンドが標準入力（秘密・仕様・依頼の引数）を読むか"
   requires none
@@ -989,6 +1091,9 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
   }
   if cmd == "checkpoint" {
     return cmd_checkpoint(&args);
+  }
+  if cmd == "rotate-kek" {
+    return cmd_rotate_kek(&args);
   }
   return Err(usage());
 }
