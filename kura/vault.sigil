@@ -100,15 +100,20 @@ fn censor_all(data: &Bytes, needles: &List<Bytes>, mark: &Bytes) -> Bytes
       Some(nd) => {
         let n = nd.byte_len();
         let mut i = 0;
+        let mut done = 0;
         while n > 0 && i + n <= len {
           match data.slice(i, i + n) {
             Ok(s) => {
               if s == nd {
-                let mut j = 0;
-                while j < n {
-                  covered.set(i + j, 1);
+                let mut j = i;
+                if done > j {
+                  j = done;
+                }
+                while j < i + n {
+                  covered.set(j, 1);
                   j = j + 1;
                 }
+                done = i + n;
               }
             }
             Err(e) => {}
