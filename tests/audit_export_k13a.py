@@ -1,4 +1,6 @@
 """K12a のダミー状態像のコピーを使う実バイナリ試験。"""
+from export_readers_k15a import audit_show, audit_invalid
+
 import io
 import os
 import resource
@@ -86,6 +88,11 @@ with TemporaryDirectory() as folder:
             subprocess.check_call([cli, "checkpoint", "verify", state, key,
                                    root / "pub", side, root / (side + ".cp")])
 
+    subprocess.check_call([cli, "init", d / "fresh", key, "600"])
+    subprocess.check_call([cli, "audit-export", d / "fresh", key, d / "empty"])
+    assert read_export((d / "empty").read_bytes()) == [bytes(4), bytes(4)]
+    audit_show(cli, d / "empty", [bytes(4), bytes(4)])
+
     before = state.read_bytes()
     verify()
     assert subprocess.check_output(export + [out]) == b"ok\n"
@@ -97,9 +104,13 @@ with TemporaryDirectory() as folder:
     # 件数から末尾ハッシュまで、長さ欄も含め全バイトを比較。
     assert read_export(data) == logs
     assert [number(io.BytesIO(log)) for log in logs] == [1, 2]
+    shown = audit_show(cli, out, logs)
+    audit_invalid(cli, out, logs)
+    assert state.read_bytes() == before
     for secret in [b"dummy-k12a-bin-secret-VAL", b"dummy-k12a-bin-arg1",
                    token_hash, *((root / f).read_bytes() for f in ("reg", "app", "kek", "sk"))]:
-        assert secret not in data
+        assert secret not in data + shown
+    assert all(sha256(shown[i:i+32]).digest() != token_hash for i in range(len(shown)-31))
     # 承認簿は乱数トークンのハッシュだけを保持。全 32 バイト窓で原本の混入も調べる。
     assert all(sha256(data[i:i+32]).digest() != token_hash for i in range(len(data)-31))
 
@@ -149,6 +160,7 @@ with TemporaryDirectory() as folder:
     assert read_export(race.read_bytes()) == [changed, logs][winner]
     subprocess.check_call(export + [d / "special"])
     special = (d / "special").read_bytes()
+    audit_show(cli, d / "special", changed)
     assert actor.encode() in special and read_export(special) == changed
 
     # 資格を実際に拘束した KENT2 でも、資格とそのハッシュは出力しない。

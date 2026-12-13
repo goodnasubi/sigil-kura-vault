@@ -1661,6 +1661,256 @@ fn cmd_restore(args: &List<String>) -> Result<CliResult, CliResult>
   return res;
 }
 
+fn read_export_fd(file: &File) -> Result<Bytes, CliResult>
+  intent "非追従で開いた記述子から storage と同じ 64 MiB 以内で読む"
+  requires none
+  ensures none
+  effects fs
+{
+  let size = file.byte_len().map_err(|e| rejected(&"bad_export_file"))?;
+  if size < 0 || size > 67108864 {
+    return Err(rejected(&"bad_export_file"));
+  }
+  let mut img = Bytes.with_capacity(size);
+  while img.byte_len() < size {
+    img.push(0);
+  }
+  if size > 0 {
+    file.read_exact_at(&mut img, 0).map_err(|e| rejected(&"bad_export_file"))?;
+  }
+  if file.byte_len().map_err(|e| rejected(&"bad_export_file"))? != size {
+    return Err(rejected(&"bad_export_file"));
+  }
+  return Ok(img);
+}
+
+fn export_word(img: &Bytes, off: Int) -> Result<Int, CliResult>
+  intent "書き出しの符号なし 4 バイト整数を読む"
+  requires none
+  ensures none
+  effects none
+{
+  return img.read_u32_be(off).ok_or(rejected(&"bad_export"));
+}
+
+fn export_text(img: &Bytes, off: Int) -> Result<Bytes, CliResult>
+  intent "要求簿・監査ログ共通の 1〜256 バイトの UTF-8 欄を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let n = export_word(&img, off)?;
+  if n < 1 || n > 256 {
+    return Err(rejected(&"bad_export"));
+  }
+  let b = img.slice(off + 4, off + 4 + n).map_err(|e| rejected(&"bad_export"))?;
+  let _ = b.to_string_utf8().map_err(|e| rejected(&"bad_export"))?;
+  return Ok(b);
+}
+
+fn display_text(b: &Bytes) -> Result<String, CliResult>
+  intent "表示用に ASCII 可視文字以外と % を %HH にし、改行や端末制御の混入を防ぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let hex = "0123456789ABCDEF".as_bytes();
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c < 33 || c > 126 || c == 37 {
+      out.push(37);
+      out.push(hex.get(c >> 4).unwrap_or(0));
+      out.push(hex.get(c & 15).unwrap_or(0));
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  return out.to_string_utf8().map_err(|e| rejected(&"bad_export"));
+}
+
+fn show_pending(img: &Bytes, now: Int) -> Result<CliResult, CliResult>
+  intent "KPEN1 全体の検証に成功したときだけ期限判定つき要約を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let count = export_word(&img, 5)?;
+  let mut out = List.new();
+  out.push(Out.Num(count));
+  let mut off = 9;
+  let mut last = 0;
+  let mut i = 0;
+  while i < count {
+    let id = export_word(&img, off)?;
+    let actor = export_text(&img, off + 4)?;
+    let op = export_text(&img, off + 8 + actor.byte_len())?;
+    off = off + 12 + actor.byte_len() + op.byte_len();
+    let version = export_word(&img, off)?;
+    let status = img.slice(off + 4, off + 11).map_err(|e| rejected(&"bad_export"))?;
+    let hi = export_word(&img, off + 11)?;
+    let lo = export_word(&img, off + 15)?;
+    if id <= last || status != "pending".as_bytes() || hi > 2147483647 {
+      return Err(rejected(&"bad_export"));
+    }
+    let expiry = hi << 32 | lo;
+    out.push(Out.Num(id));
+    out.push(Out.Word(display_text(&actor)?));
+    out.push(Out.Word(display_text(&op)?));
+    out.push(Out.Num(version));
+    out.push(Out.Word("pending".clone()));
+    out.push(Out.Num(expiry));
+    if now >= expiry {
+      out.push(Out.Word("expired".clone()));
+    } else {
+      out.push(Out.Word("unexpired".clone()));
+    }
+    last = id;
+    off = off + 19;
+    i = i + 1;
+  }
+  if off != img.byte_len() {
+    return Err(rejected(&"bad_export"));
+  }
+  return Ok(CliResult { code: 0, out: out });
+}
+
+fn audit_field(img: &Bytes, off: Int, size: Int) -> Result<Bytes, CliResult>
+  intent "監査の固定長欄は長さ表示と実データをともに確認する"
+  requires none
+  ensures none
+  effects none
+{
+  if export_word(&img, off)? != size {
+    return Err(rejected(&"bad_export"));
+  }
+  return img.slice(off + 4, off + 4 + size).map_err(|e| rejected(&"bad_export"));
+}
+
+fn verify_block(img: &Bytes, start: Int, count: Int) -> Result<Int, CliResult>
+  intent "ADR 0007 の 8 欄を検証し、長さ込みの先頭 7 欄からハッシュを再計算する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut prev = Bytes.new();
+  while prev.byte_len() < 32 {
+    prev.push(0);
+  }
+  let mut off = start;
+  let mut i = 0;
+  while i < count {
+    let begin = off;
+    let seq = audit_field(&img, off, 4)?;
+    let actor = export_text(&img, off + 8)?;
+    let op = export_text(&img, off + 12 + actor.byte_len())?;
+    off = off + 16 + actor.byte_len() + op.byte_len();
+    let _ = audit_field(&img, off, 4)?;
+    let approval = export_text(&img, off + 8)?;
+    off = off + 12 + approval.byte_len();
+    let _ = audit_field(&img, off, 32)?;
+    let link = audit_field(&img, off + 36, 32)?;
+    let hash = audit_field(&img, off + 72, 32)?;
+    let mut body = "kura-audit-v1:".as_bytes();
+    body.extend(&img.slice(begin, off + 72).map_err(|e| rejected(&"bad_export"))?);
+    if export_word(&seq, 0)? != i || link != prev || hash != sha256(&body) {
+      return Err(rejected(&"broken_chain"));
+    }
+    prev = hash;
+    off = off + 108;
+    i = i + 1;
+  }
+  return Ok(off);
+}
+
+fn show_audit(img: &Bytes) -> Result<CliResult, CliResult>
+  intent "gate・approval を独立に検証し、件数と結果だけを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let gate = export_word(&img, 5)?;
+  let off = verify_block(&img, 9, gate)?;
+  let approval = export_word(&img, off)?;
+  if verify_block(&img, off + 4, approval)? != img.byte_len() {
+    return Err(rejected(&"bad_export"));
+  }
+  let mut out = List.new();
+  out.push(Out.Word("gate".clone()));
+  out.push(Out.Num(gate));
+  out.push(Out.Word("intact".clone()));
+  out.push(Out.Word("approval".clone()));
+  out.push(Out.Num(approval));
+  out.push(Out.Word("intact".clone()));
+  return Ok(CliResult { code: 0, out: out });
+}
+
+fn open_export(dir: &Dir, name: &String) -> Result<File, CliResult>
+  intent "FIFO 等の open 待ちを避けるため通常ファイルを確認し、同じ親からリンク非追従で開く"
+  requires none
+  ensures none
+  effects fs
+{
+  while true {
+    let entries = dir.read_entries(64).map_err(|e| rejected(&"bad_export_file"))?;
+    if entries.len() == 0 {
+      return Err(rejected(&"bad_export_file"));
+    }
+    let mut i = 0;
+    while i < entries.len() {
+      match entries.get(i) {
+        Some(item) => {
+          if item.name() == name {
+            if !item.is_file() {
+              return Err(rejected(&"bad_export_file"));
+            }
+            let opts = OpenOptions.new().read(true).follow_symlinks(false);
+            return dir.open_file(&Path.new(&name), &opts).map_err(|e| rejected(&"bad_export_file"));
+          }
+        }
+        None => {}
+      }
+      i = i + 1;
+    }
+  }
+  return Err(rejected(&"bad_export_file"));
+}
+
+fn cmd_show(args: &List<String>, pending: Bool, now: Int) -> Result<CliResult, CliResult>
+  intent "人間側で書き出しだけを読み、状態・鍵・監査ログに触れず検証する"
+  requires none
+  ensures none
+  effects fs
+{
+  if args.len() != 2 {
+    return Err(usage());
+  }
+  let path_bytes = arg_at(&args, 1).as_bytes();
+  let path = Path.new(&arg_at(&args, 1));
+  let name = path.file_name().ok_or(rejected(&"bad_export_file"))?;
+  let tail = path_bytes.slice(path_bytes.byte_len() - name.byte_len(), path_bytes.byte_len()).map_err(|e| rejected(&"bad_export_file"))?;
+  if tail != name.as_bytes() {
+    return Err(rejected(&"bad_export_file"));
+  }
+  let dir = Dir.open(&lock_parent_dir(&path)).map_err(|e| rejected(&"bad_export_file"))?;
+  let opened = open_export(&dir, &name);
+  let _ = dir.close();
+  let file = opened?;
+  let loaded = read_export_fd(&file);
+  let _ = file.close();
+  let img = loaded?;
+  let magic = img.slice(0, 5).map_err(|e| rejected(&"bad_export"))?;
+  if pending && magic == "KPEN1".as_bytes() {
+    return show_pending(&img, now);
+  }
+  if !pending && magic == "KEXP1".as_bytes() {
+    return show_audit(&img);
+  }
+  return Err(rejected(&"unknown_export"));
+}
+
 pub fn needs_input(args: &List<String>) -> Bool
   intent "このコマンドが標準入力（秘密・仕様・依頼の引数）を読むか"
   requires none
@@ -1678,6 +1928,9 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
   effects clock, fs, net.client, random, task.spawn, task.suspend
 {
   let cmd = arg_at(&args, 0);
+  if cmd == "pending-show" || cmd == "audit-show" {
+    return cmd_show(&args, cmd == "pending-show", now);
+  }
   if cmd == "init" {
     return cmd_init(&args);
   }
