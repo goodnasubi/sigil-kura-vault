@@ -1,0 +1,515 @@
+module kura.http
+  targets server
+  trust none
+
+// Kura K3b-2: 実 API 呼び出しの最小 HTTP/1.1 実行器（ADR 0001 決定 2・決定 3）。
+// - 数値 IPv4 / IPv6（`host:port`、`[ipv6]:port`、`host`）へ HTTP/1.1 で接続し、
+//   `Authorization: Bearer <secret>` を付けて要求を送る。
+// - 秘密は要求バイト列の組み立てと送信の瞬間だけ使い、戻り値・エラー・応答ヘッダに出さない。
+// - 応答の本文は呼び出し側（`Vault.http_call`）が K3b-1 の検閲（`Vault.censor`）を通してから返す。
+// - 失敗は閉じる。接続失敗・時間切れ・サイズ上限超過・想定外の HTTP 応答・ヘッダ注入のおそれは、
+//   すべて秘密を含まない列挙子（`HttpError`）として拒否する。
+
+pub enum CallError {
+  BadTarget,
+  BadHeader,
+  ConnectFailed,
+  Network,
+  Timeout,
+  BadResponse,
+  TooLarge,
+  CensorFailed,
+  VaultError,
+}
+
+pub struct ApiReply {
+  code: Int,
+  payload: Bytes,
+}
+
+pub fn api_reply(status: Int, body: Bytes) -> ApiReply
+  intent "応答（ステータスと本文）を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return ApiReply { code: status, payload: body };
+}
+
+impl ApiReply {
+  pub fn status(self: &ApiReply) -> Int
+    intent "HTTP ステータスコードを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.code;
+  }
+
+  pub fn body(self: &ApiReply) -> Bytes
+    intent "検閲済みの応答本文の写しを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.payload.clone();
+  }
+}
+
+struct TargetAddr {
+  ip: String,
+  port: Int,
+}
+
+struct ParsedHead {
+  status: Int,
+  body_offset: Int,
+  has_length: Bool,
+  content_length: Int,
+}
+
+fn push_decimal(out: &mut Bytes, n: Int)
+  intent "非負の整数を 10 進 ASCII 文字列として out の末尾に追加する"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  if n == 0 {
+    out.push(48);
+    return;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+}
+
+fn parse_uint(b: &Bytes, start: Int, end: Int, max_val: Int) -> Option<Int>
+  intent "b[start..end] を 10 進非負整数として読む（空・非数字・上限超は None）"
+  requires none
+  ensures none
+  effects none
+{
+  if start < 0 || end <= start || end > b.byte_len() {
+    return None;
+  }
+  let mut val = 0;
+  let mut i = start;
+  while i < end {
+    let c = b.get(i).unwrap_or(0);
+    if c < 48 || c > 57 {
+      return None;
+    }
+    let d = c - 48;
+    if val > (max_val - d) / 10 {
+      return None;
+    }
+    val = val * 10 + d;
+    i = i + 1;
+  }
+  return Some(val);
+}
+
+fn has_ctl_or_space(b: &Bytes) -> Bool
+  intent "CR・LF・NUL・空白・制御文字を含むか（ヘッダ・要求行の注入を防ぐ）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c <= 32 || c == 127 {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn has_header_ctl(b: &Bytes) -> Bool
+  intent "秘密のヘッダ値に CR・LF・NUL が含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c == 0 || c == 10 || c == 13 {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn valid_method(method: &String) -> Bool
+  intent "HTTP メソッドが ASCII 英大文字 1〜16 文字か"
+  requires none
+  ensures none
+  effects none
+{
+  let b = method.as_bytes();
+  let n = b.byte_len();
+  if n < 1 || n > 16 {
+    return false;
+  }
+  let mut i = 0;
+  while i < n {
+    let c = b.get(i).unwrap_or(0);
+    if c < 65 || c > 90 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn valid_path(path: &String) -> Bool
+  intent "HTTP パスが '/' で始まり制御文字・空白を含まないか"
+  requires none
+  ensures none
+  effects none
+{
+  let b = path.as_bytes();
+  let n = b.byte_len();
+  if n < 1 || n > 2048 {
+    return false;
+  }
+  if b.get(0).unwrap_or(0) != 47 {
+    return false;
+  }
+  return !has_ctl_or_space(&b);
+}
+
+fn parse_host_port(host: &String) -> Result<TargetAddr, CallError>
+  intent "宛先文字列（ip:port / [ipv6]:port / ip）を接続先アドレスとポートへ分解する"
+  requires none
+  ensures none
+  effects none
+{
+  let b = host.as_bytes();
+  let n = b.byte_len();
+  if n < 1 || n > 256 || has_ctl_or_space(&b) {
+    return Err(CallError.BadTarget);
+  }
+  // IPv6 ブラケット形式: [::1]:8080 または [::1]
+  if b.get(0).unwrap_or(0) == 91 {
+    let mut close = -1;
+    let mut i = 1;
+    while i < n && close < 0 {
+      if b.get(i).unwrap_or(0) == 93 {
+        close = i;
+      }
+      i = i + 1;
+    }
+    if close <= 1 {
+      return Err(CallError.BadTarget);
+    }
+    let ip_bytes = b.slice(1, close).map_err(|e| CallError.BadTarget)?;
+    let ip = ip_bytes.to_string_utf8().map_err(|e| CallError.BadTarget)?;
+    if close + 1 == n {
+      return Ok(TargetAddr { ip: ip, port: 80 });
+    }
+    if b.get(close + 1).unwrap_or(0) != 58 {
+      return Err(CallError.BadTarget);
+    }
+    let port = parse_uint(&b, close + 2, n, 65535).ok_or(CallError.BadTarget)?;
+    if port < 1 || port > 65535 {
+      return Err(CallError.BadTarget);
+    }
+    return Ok(TargetAddr { ip: ip, port: port });
+  }
+  // IPv4 または裸のアドレス: コロンが 1 つだけなら ip:port、無ければ既定ポート 80
+  let mut colon = -1;
+  let mut colons = 0;
+  let mut j = 0;
+  while j < n {
+    if b.get(j).unwrap_or(0) == 58 {
+      colon = j;
+      colons = colons + 1;
+    }
+    j = j + 1;
+  }
+  if colons == 0 {
+    return Ok(TargetAddr { ip: host.clone(), port: 80 });
+  }
+  if colons == 1 {
+    if colon <= 0 {
+      return Err(CallError.BadTarget);
+    }
+    let ip_bytes = b.slice(0, colon).map_err(|e| CallError.BadTarget)?;
+    let ip = ip_bytes.to_string_utf8().map_err(|e| CallError.BadTarget)?;
+    let port = parse_uint(&b, colon + 1, n, 65535).ok_or(CallError.BadTarget)?;
+    if port < 1 || port > 65535 {
+      return Err(CallError.BadTarget);
+    }
+    return Ok(TargetAddr { ip: ip, port: port });
+  }
+  return Err(CallError.BadTarget);
+}
+
+fn find_crlf2(buf: &Bytes) -> Option<Int>
+  intent "buf の中で最初の CRLF CRLF の開始位置を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let n = buf.byte_len();
+  let mut i = 0;
+  while i + 3 < n {
+    if buf.get(i).unwrap_or(0) == 13 && buf.get(i + 1).unwrap_or(0) == 10 && buf.get(i + 2).unwrap_or(0) == 13 && buf.get(i + 3).unwrap_or(0) == 10 {
+      return Some(i);
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn ascii_lower(c: Int) -> Int
+  intent "ASCII 英大文字を小文字にする"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 65 && c <= 90 {
+    return c + 32;
+  }
+  return c;
+}
+
+fn eq_ci(buf: &Bytes, start: Int, end: Int, lower_lit: &Bytes) -> Bool
+  intent "buf[start..end] が小文字の ASCII リテラルと大文字小文字を無視して一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  let m = lower_lit.byte_len();
+  if end - start != m {
+    return false;
+  }
+  let mut i = 0;
+  while i < m {
+    if ascii_lower(buf.get(start + i).unwrap_or(0)) != lower_lit.get(i).unwrap_or(0) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn parse_head(buf: &Bytes, head_end: Int, max_response: Int) -> Result<ParsedHead, CallError>
+  intent "HTTP 応答のステータス行とヘッダを厳密に検査する（不正・非対応は閉じる）"
+  requires none
+  ensures none
+  effects none
+{
+  // ステータス行の終端（CRLF）を探す
+  let mut line_end = -1;
+  let mut i = 0;
+  while i + 1 < head_end && line_end < 0 {
+    if buf.get(i).unwrap_or(0) == 13 && buf.get(i + 1).unwrap_or(0) == 10 {
+      line_end = i;
+    }
+    i = i + 1;
+  }
+  if line_end < 0 {
+    line_end = head_end;
+  }
+  if line_end < 12 {
+    return Err(CallError.BadResponse);
+  }
+  let prefix = buf.slice(0, 9).map_err(|e| CallError.BadResponse)?;
+  if prefix != "HTTP/1.1 ".as_bytes() && prefix != "HTTP/1.0 ".as_bytes() {
+    return Err(CallError.BadResponse);
+  }
+  let status = parse_uint(&buf, 9, 12, 599).ok_or(CallError.BadResponse)?;
+  if status < 100 || status > 599 {
+    return Err(CallError.BadResponse);
+  }
+  if line_end > 12 {
+    let sep = buf.get(12).unwrap_or(0);
+    if sep != 32 {
+      return Err(CallError.BadResponse);
+    }
+  }
+  // ヘッダ行を走査し、Content-Length と Transfer-Encoding を検査する
+  let cl_name = "content-length".as_bytes();
+  let te_name = "transfer-encoding".as_bytes();
+  let mut has_length = false;
+  let mut content_length = 0;
+  let mut pos = line_end + 2;
+  while pos < head_end {
+    let mut eol = head_end;
+    let mut k = pos;
+    while k + 1 < head_end && eol == head_end {
+      if buf.get(k).unwrap_or(0) == 13 && buf.get(k + 1).unwrap_or(0) == 10 {
+        eol = k;
+      }
+      k = k + 1;
+    }
+    // コロンを探す
+    let mut colon = -1;
+    let mut c = pos;
+    while c < eol && colon < 0 {
+      if buf.get(c).unwrap_or(0) == 58 {
+        colon = c;
+      }
+      c = c + 1;
+    }
+    if colon <= pos {
+      return Err(CallError.BadResponse);
+    }
+    if eq_ci(&buf, pos, colon, &te_name) {
+      // chunked 等は K3b-2 最小実装では非対応のため閉じる
+      return Err(CallError.BadResponse);
+    }
+    if eq_ci(&buf, pos, colon, &cl_name) {
+      let mut vs = colon + 1;
+      while vs < eol && (buf.get(vs).unwrap_or(0) == 32 || buf.get(vs).unwrap_or(0) == 9) {
+        vs = vs + 1;
+      }
+      let mut ve = eol;
+      while ve > vs && (buf.get(ve - 1).unwrap_or(0) == 32 || buf.get(ve - 1).unwrap_or(0) == 9) {
+        ve = ve - 1;
+      }
+      let len = parse_uint(&buf, vs, ve, max_response).ok_or(CallError.TooLarge)?;
+      if has_length && content_length != len {
+        return Err(CallError.BadResponse);
+      }
+      has_length = true;
+      content_length = len;
+    }
+    pos = eol + 2;
+  }
+  return Ok(ParsedHead { status: status, body_offset: head_end + 4, has_length: has_length, content_length: content_length });
+}
+
+fn build_request(host: &String, method: &String, path: &String, bearer: &Secret, body: &Bytes) -> Result<Bytes, CallError>
+  intent "Bearer 認証ヘッダ付きの HTTP/1.1 要求バイト列を組み立てる（秘密は外へ返さず送信直前だけ使う）"
+  requires none
+  ensures none
+  effects none
+{
+  let token = bearer.expose();
+  if token.byte_len() == 0 || has_header_ctl(&token) {
+    return Err(CallError.BadHeader);
+  }
+  let mut req = Bytes.new();
+  req.extend(&method.as_bytes());
+  req.push(32);
+  req.extend(&path.as_bytes());
+  req.extend(&" HTTP/1.1\r\nHost: ".as_bytes());
+  req.extend(&host.as_bytes());
+  req.extend(&"\r\nAuthorization: Bearer ".as_bytes());
+  req.extend(&token);
+  req.extend(&"\r\nContent-Length: ".as_bytes());
+  push_decimal(&mut req, body.byte_len());
+  req.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  req.extend(&body);
+  return Ok(req);
+}
+
+fn send_once(ep: &TargetAddr, req_bytes: &Bytes, max_response: Int) -> Result<ApiReply, CallError>
+  intent "接続して要求を送り、応答を受信してステータスと本文を返す（未検閲。呼び出し側が必ず検閲する）"
+  requires 1 <= ep.port && ep.port <= 65535 && 1 <= max_response && max_response <= 1048576
+  ensures none
+  effects net.client, task.suspend
+{
+  let mut conn = net.connect(&ep.ip, ep.port).map_err(|e| CallError.ConnectFailed)?;
+  conn.write_all(&req_bytes).map_err(|e| CallError.Network)?;
+  let max_wire = max_response + 8192;
+  let mut buf = Bytes.new();
+  let mut parsed = false;
+  let mut head = ParsedHead { status: 0, body_offset: 0, has_length: false, content_length: 0 };
+  while true {
+    let mut want = 4096;
+    let rem = max_wire - buf.byte_len() + 1;
+    if rem < want {
+      want = rem;
+    }
+    if want < 1 {
+      return Err(CallError.TooLarge);
+    }
+    let chunk = conn.read(want).map_err(|e| CallError.Network)?;
+    if chunk.byte_len() == 0 {
+      if !parsed {
+        return Err(CallError.BadResponse);
+      }
+      let have = buf.byte_len() - head.body_offset;
+      if head.has_length && have < head.content_length {
+        return Err(CallError.BadResponse);
+      }
+      let mut end = buf.byte_len();
+      if head.has_length {
+        end = head.body_offset + head.content_length;
+      }
+      if end - head.body_offset > max_response {
+        return Err(CallError.TooLarge);
+      }
+      let body = buf.slice(head.body_offset, end).map_err(|e| CallError.BadResponse)?;
+      return Ok(api_reply(head.status, body));
+    }
+    buf.extend(&chunk);
+    if !parsed {
+      match find_crlf2(&buf) {
+        Some(h_end) => {
+          if h_end > 8192 {
+            return Err(CallError.TooLarge);
+          }
+          head = parse_head(&buf, h_end, max_response)?;
+          parsed = true;
+        }
+        None => {
+          if buf.byte_len() > 8192 {
+            return Err(CallError.TooLarge);
+          }
+        }
+      }
+    }
+    if parsed {
+      let have = buf.byte_len() - head.body_offset;
+      if head.has_length {
+        if have >= head.content_length {
+          let body = buf.slice(head.body_offset, head.body_offset + head.content_length).map_err(|e| CallError.BadResponse)?;
+          return Ok(api_reply(head.status, body));
+        }
+      } else if have > max_response {
+        return Err(CallError.TooLarge);
+      }
+    }
+  }
+  return Err(CallError.BadResponse);
+}
+
+// 範囲: 期限付きで HTTP/1.1 要求を送る。`Vault.http_call` からだけ呼ぶ想定（応答の検閲は `Vault.http_call` が必ず行う）。
+pub fn send_http_bearer(host: &String, method: &String, path: &String, bearer: &Secret, body: &Bytes, timeout_ms: Int, max_response: Int) -> Result<ApiReply, CallError>
+  intent "期限付きで Bearer 認証の HTTP/1.1 要求を送り、応答を返す（失敗は秘密を含まないエラーで閉じる）"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  if timeout_ms < 1 || timeout_ms > 60000 || max_response < 1 || max_response > 1048576 {
+    return Err(CallError.BadTarget);
+  }
+  if !valid_method(&method) || !valid_path(&path) {
+    return Err(CallError.BadTarget);
+  }
+  let ep = parse_host_port(&host)?;
+  if ep.port < 1 || ep.port > 65535 {
+    return Err(CallError.BadTarget);
+  }
+  let req_bytes = build_request(&host, &method, &path, &bearer, &body)?;
+  return match task.timeout(timeout_ms, || send_once(&ep, &req_bytes, max_response)) {
+    Some(r) => r,
+    None => Err(CallError.Timeout),
+  };
+}

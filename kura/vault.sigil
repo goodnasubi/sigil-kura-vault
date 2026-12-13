@@ -2,6 +2,11 @@ module kura.vault
   targets server
   trust none
 
+use kura.http.ApiReply;
+use kura.http.CallError;
+use kura.http.api_reply;
+use kura.http.send_http_bearer;
+
 // Kura K1: API キーの保管（ADR 0001 決定 2・決定 5）。
 // - 秘密を名前で保管し、値を読み出す関数は公開しない（書き込み `put` と使用 `hmac_sha256` だけ）。
 // - 秘密ごとのデータ鍵（DEK）で AES-256-GCM 暗号化し、DEK を鍵暗号鍵（KEK）で包む（封筒暗号化）。
@@ -452,5 +457,36 @@ impl Vault {
       i = i + 1;
     }
     return Ok(censor_all(&data, &needles, &mark));
+  }
+
+  // 範囲: 名前の秘密を実行の瞬間だけ取り出して Bearer 認証ヘッダに使い、HTTP/1.1 呼び出しを行い、
+  // 応答の本文を保管中のすべての秘密に対して検閲（`self.censor`）してから返す。
+  // 秘密の値は戻り値にもエラーにも出ない。検閲に失敗したら未検閲の応答は返さず閉じる。
+  pub fn http_call(self: &Vault, name: &String, host: &String, method: &String, path: &String, body: &Bytes, timeout_ms: Int, max_response: Int) -> Result<ApiReply, CallError>
+    intent "保管した秘密で Bearer 認証の HTTP 呼び出しを行い、応答を検閲して返す"
+    requires none
+    ensures none
+    effects clock, net.client, task.spawn, task.suspend
+  {
+    match find(&self.items, &name) {
+      None => {
+        return Err(CallError.VaultError);
+      }
+      Some(i) => {
+        match self.items.get(i) {
+          None => {
+            return Err(CallError.VaultError);
+          }
+          Some(it) => {
+            let dek = open_dek(&self.kek, &it).map_err(|e| CallError.VaultError)?;
+            let n = Nonce96.from_slice(&it.nonce).map_err(|e| CallError.VaultError)?;
+            let secret = aes256_gcm_open(&dek, &n, &aad(&it.name, it.version), &it.sealed).map_err(|e| CallError.VaultError)?;
+            let resp = send_http_bearer(&host, &method, &path, &secret, &body, timeout_ms, max_response)?;
+            let clean = self.censor(&resp.body()).map_err(|e| CallError.CensorFailed)?;
+            return Ok(api_reply(resp.status(), clean));
+          }
+        }
+      }
+    }
   }
 }

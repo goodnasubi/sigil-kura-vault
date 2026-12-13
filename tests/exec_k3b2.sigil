@@ -1,0 +1,532 @@
+module tests.exec_k3b2
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.audit.AuditLog;
+use kura.gate.Gate;
+use kura.gate.GateError;
+use kura.gate.op_spec;
+use kura.gate.request;
+use kura.http.ApiReply;
+use kura.vault.Vault;
+
+// Kura K3b-2: 実 API 呼び出し（ネットワーク実行器）の試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+// 試験では本物の秘密を使わず、ダミーの値とローカル（127.0.0.1）の受け口だけで一周する。
+
+fn kek() -> Secret
+  intent "試験用の KEK（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 11);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn secret_main() -> Bytes
+  intent "試験用のダミー API キー（本物ではない）。応答・エラー・監査に現れてはならない"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-throwaway-key-K3B2-9876543210".as_bytes();
+}
+
+fn secret_other() -> Bytes
+  intent "保管庫内の別ダミー秘密。応答に反射されても検閲で伏せられること"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-other-secret-XYZ-5555".as_bytes();
+}
+
+fn arg_body() -> Bytes
+  intent "試験用のダミー要求本文。監査ログの像に平文のまま現れてはならない"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-request-payload-K3B2-0001".as_bytes();
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn decimal_bytes(n: Int) -> Bytes
+  intent "非負整数を 10 進 ASCII バイト列にする"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  if n == 0 {
+    out.push(48);
+    return out;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out;
+}
+
+fn host_port(port: Int) -> String
+  intent "127.0.0.1:<port> の宛先文字列を作る"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects none
+{
+  let mut b = "127.0.0.1:".as_bytes();
+  b.extend(&decimal_bytes(port));
+  return b.to_string_utf8().unwrap_or("127.0.0.1:1");
+}
+
+fn http_200(body: &Bytes) -> Bytes
+  intent "HTTP/1.1 200 OK の応答バイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "HTTP/1.1 200 OK\r\nContent-Length: ".as_bytes();
+  out.extend(&decimal_bytes(body.byte_len()));
+  out.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  out.extend(&body);
+  return out;
+}
+
+fn rkind(r: &Result<ApiReply, GateError>) -> Int
+  intent "call_http の結果の種類（0=Ok, 1=BadRequest, 2=UnknownOp, 3=Destination, 4=NeedsApproval, 5=OverLimit, 6=NoSecret, 7=AuditFailed, 8=ExecFailed, 9=ConnectFailed, 10=Timeout, 11=BadResponse）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(rep) => 0,
+    Err(e) => match e {
+      GateError.BadRequest => 1,
+      GateError.UnknownOp => 2,
+      GateError.Destination => 3,
+      GateError.NeedsApproval => 4,
+      GateError.OverLimit => 5,
+      GateError.NoSecret => 6,
+      GateError.AuditFailed => 7,
+      GateError.ExecFailed => 8,
+      GateError.ConnectFailed => 9,
+      GateError.Timeout => 10,
+      GateError.BadResponse => 11,
+    },
+  };
+}
+
+fn pick_closed_port() -> Result<Int, Int>
+  intent "一時的に bind して即座に閉じることで、誰も待っていないローカルポート番号を得る"
+  requires none
+  ensures none
+  effects net.server
+{
+  let l = net.listen(&"127.0.0.1", 0, 1).map_err(|e| 90)?;
+  let p = l.local_port();
+  return Ok(p);
+}
+
+fn serve_local(port_out: &Atomic<Int>, hits: &Atomic<Int>, auth_ok: &Atomic<Int>, stop: &Atomic<Int>) -> Int
+  intent "試験用のローカル HTTP 受け口。接続を受け、認証ヘッダを確認し、パスごとの応答を返す"
+  requires none
+  ensures none
+  effects clock, net.server, task.share, task.suspend
+{
+  match net.listen(&"127.0.0.1", 0, 16) {
+    Ok(listener) => {
+      port_out.store(listener.local_port());
+      let want_auth = "Authorization: Bearer dummy-throwaway-key-K3B2-9876543210".as_bytes();
+      let echo_body = "ok:key=dummy-throwaway-key-K3B2-9876543210;other=dummy-other-secret-XYZ-5555".as_bytes();
+      let mut served = 0;
+      while served < 32 {
+        match listener.accept() {
+          Ok(stream) => {
+            if stop.load() != 0 {
+              let _ = stream.shutdown();
+              return served;
+            }
+            hits.store(hits.load() + 1);
+            served = served + 1;
+            match stream.read(4096) {
+              Ok(req) => {
+                if contains_sub(&req, &want_auth) {
+                  auth_ok.store(auth_ok.load() + 1);
+                }
+                if contains_sub(&req, &"GET /v1/slow ".as_bytes()) {
+                  task.sleep(400);
+                  let _ = stream.shutdown();
+                } else if contains_sub(&req, &"GET /v1/garbage ".as_bytes()) {
+                  let _ = stream.write_all(&"NOT-AN-HTTP-RESPONSE\r\n\r\n".as_bytes());
+                  let _ = stream.shutdown();
+                } else if contains_sub(&req, &"POST /v1/approve-op ".as_bytes()) {
+                  let _ = stream.write_all(&http_200(&"approved-done".as_bytes()));
+                  let _ = stream.shutdown();
+                } else {
+                  let _ = stream.write_all(&http_200(&echo_body));
+                  let _ = stream.shutdown();
+                }
+              }
+              Err(e) => {
+                let _ = stream.shutdown();
+              }
+            }
+          }
+          Err(e) => {
+            return served;
+          }
+        }
+      }
+      return served;
+    }
+    Err(e) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn wake_stop(port: Int, stop: &Atomic<Int>)
+  intent "ローカル受け口の停止フラグを立てて 1 回接続し、accept から抜けさせる"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects net.client, task.share, task.suspend
+{
+  stop.store(1);
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c) => {}
+    Err(e) => {}
+  }
+}
+
+pub fn main() -> Int
+  intent "Kura K3b-2 の実 API 呼び出しの試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects clock, net, random, task
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
+
+fn run() -> Result<Int, Int>
+  intent "検査を順に実行し、最初に失敗した検査の番号を Err で返す"
+  requires none
+  ensures none
+  effects clock, net, random, task
+{
+  let closed_port = pick_closed_port()?;
+  let closed_target = host_port(closed_port);
+
+  return task.scope(|s| {
+    let port_atom = Atomic.new(0);
+    let hits = Atomic.new(0);
+    let auth_ok = Atomic.new(0);
+    let stop = Atomic.new(0);
+    let s_port = port_atom.clone();
+    let s_hits = hits.clone();
+    let s_auth = auth_ok.clone();
+    let s_stop = stop.clone();
+    let server = s.spawn(move || serve_local(&s_port, &s_hits, &s_auth, &s_stop));
+
+    while port_atom.load() == 0 {
+      task.yield();
+    }
+    let port = port_atom.load();
+    if port < 1 || port > 65535 {
+      let _ = server.join();
+      return Err(2);
+    }
+    let target = host_port(port);
+    let mut wrong_port = port + 1;
+    if port == 65535 {
+      wrong_port = 65534;
+    }
+    let wrong_target = host_port(wrong_port);
+
+    let res = run_client(&target, &closed_target, &wrong_target, &hits, &auth_ok);
+    wake_stop(port, &stop);
+    let _ = server.join();
+    return res;
+  });
+}
+
+fn run_client(target: &String, closed_target: &String, wrong_target: &String, hits: &Atomic<Int>, auth_ok: &Atomic<Int>) -> Result<Int, Int>
+  intent "ローカル受け口に対する K3b-2 の全検査を実行する"
+  requires none
+  ensures none
+  effects clock, net.client, random, task
+{
+  let mut v = Vault.new(kek()).map_err(|e| 3)?;
+  v.put(&"api/demo", Secret.from_bytes(secret_main())).map_err(|e| 4)?;
+  v.put(&"api/other", Secret.from_bytes(secret_other())).map_err(|e| 5)?;
+
+  let args = arg_body();
+  let mut g = Gate.new();
+  if !g.add_op(op_spec(&"echo", 1, &target, &"POST", &"/v1/echo", &"api/demo", 2, false)) {
+    return Err(6);
+  }
+  if !g.add_op(op_spec(&"approve_op", 1, &target, &"POST", &"/v1/approve-op", &"api/demo", 2, true)) {
+    return Err(7);
+  }
+  if !g.add_op(op_spec(&"missing_key", 1, &target, &"POST", &"/v1/echo", &"api/missing", 2, false)) {
+    return Err(8);
+  }
+  if !g.add_op(op_spec(&"hugever", 4294967296, &target, &"POST", &"/v1/echo", &"api/demo", 2, false)) {
+    return Err(9);
+  }
+  if !g.add_op(op_spec(&"slow", 1, &target, &"GET", &"/v1/slow", &"api/demo", 2, false)) {
+    return Err(10);
+  }
+  if !g.add_op(op_spec(&"garbage", 1, &target, &"GET", &"/v1/garbage", &"api/demo", 2, false)) {
+    return Err(11);
+  }
+  if !g.add_op(op_spec(&"dead", 1, &closed_target, &"GET", &"/v1/dead", &"api/demo", 2, false)) {
+    return Err(12);
+  }
+
+  // 1. 拒否される操作はネットワークへ一切出ない（hits == 0 のまま）
+  if rkind(&g.call_http(&v, &request(&"", &"echo", &target, &"POST", &"/v1/echo", &args), 1000)) != 1 {
+    return Err(13);
+  }
+  if rkind(&g.call_http(&v, &request(&"agent-1", &"unknown", &target, &"POST", &"/v1/echo", &args), 1000)) != 2 {
+    return Err(14);
+  }
+  if rkind(&g.call_http(&v, &request(&"agent-1", &"echo", &"127.0.0.2:80", &"POST", &"/v1/echo", &args), 1000)) != 3 {
+    return Err(15);
+  }
+  if rkind(&g.call_http(&v, &request(&"agent-1", &"echo", &wrong_target, &"POST", &"/v1/echo", &args), 1000)) != 3 {
+    return Err(16);
+  }
+  if rkind(&g.call_http(&v, &request(&"agent-1", &"echo", &target, &"GET", &"/v1/echo", &args), 1000)) != 3 {
+    return Err(17);
+  }
+  if rkind(&g.call_http(&v, &request(&"agent-1", &"echo", &target, &"POST", &"/v1/other", &args), 1000)) != 3 {
+    return Err(18);
+  }
+  if rkind(&g.call_http(&v, &request(&"agent-1", &"approve_op", &target, &"POST", &"/v1/approve-op", &args), 1000)) != 4 {
+    return Err(19);
+  }
+  if rkind(&g.call_http(&v, &request(&"agent-1", &"missing_key", &target, &"POST", &"/v1/echo", &args), 1000)) != 6 {
+    return Err(20);
+  }
+  if rkind(&g.call_http(&v, &request(&"agent-1", &"hugever", &target, &"POST", &"/v1/echo", &args), 1000)) != 7 {
+    return Err(21);
+  }
+  if hits.load() != 0 {
+    return Err(22);
+  }
+
+  // 2. 許可された実 HTTP 呼び出し: 認証ヘッダが相手に届き、応答に反射された秘密は K3b-1 で伏せられる
+  let before_audit = g.audit_len();
+  let r1 = g.call_http(&v, &request(&"agent-1", &"echo", &target, &"POST", &"/v1/echo", &args), 2000);
+  if rkind(&r1) != 0 {
+    return Err(23);
+  }
+  match r1 {
+    Ok(rep) => {
+      if rep.status() != 200 {
+        return Err(24);
+      }
+      let body = rep.body();
+      if body != "ok:key=[REDACTED];other=[REDACTED]".as_bytes() {
+        return Err(25);
+      }
+      if contains_sub(&body, &secret_main()) || contains_sub(&body, &secret_other()) {
+        return Err(26);
+      }
+    }
+    Err(e) => {
+      return Err(27);
+    }
+  }
+  if hits.load() != 1 || auth_ok.load() != 1 {
+    return Err(28);
+  }
+  // 実行前 + 実行後の 2 件が監査に追記される
+  if g.audit_len() != before_audit + 2 {
+    return Err(29);
+  }
+
+  // 3. 上限（max_calls = 2）: 2 回目は通り、3 回目は OverLimit でネットワークへ出ない
+  let r2 = g.call_http(&v, &request(&"agent-1", &"echo", &target, &"POST", &"/v1/echo", &args), 2000);
+  if rkind(&r2) != 0 {
+    return Err(30);
+  }
+  if hits.load() != 2 {
+    return Err(31);
+  }
+  let r3 = g.call_http(&v, &request(&"agent-1", &"echo", &target, &"POST", &"/v1/echo", &args), 2000);
+  if rkind(&r3) != 5 {
+    return Err(32);
+  }
+  if hits.load() != 2 {
+    return Err(33);
+  }
+
+  // 4. K4a 承認が実呼び出しに効く: 期限切れ・内容違いはネットワークへ出ず、正当な単回承認だけ通る
+  let mut book = ApprovalBook.new();
+  let tok = book.issue(&"owner", &"agent-1", &"approve_op", 1, &args, 1000).map_err(|e| 34)?;
+  let req_app = request(&"agent-1", &"approve_op", &target, &"POST", &"/v1/approve-op", &args);
+  let req_other_args = request(&"agent-1", &"approve_op", &target, &"POST", &"/v1/approve-op", &"other".as_bytes());
+
+  // 期限切れは拒否されネットワークへ出ない
+  if rkind(&g.call_http_approved(&v, &req_app, &mut book, &tok, 1000, 2000)) != 4 {
+    return Err(35);
+  }
+  if hits.load() != 2 {
+    return Err(36);
+  }
+  // 引数すり替えも拒否されネットワークへ出ない（トークンは消費されない）
+  if rkind(&g.call_http_approved(&v, &req_other_args, &mut book, &tok, 500, 2000)) != 4 {
+    return Err(37);
+  }
+  if hits.load() != 2 {
+    return Err(38);
+  }
+  // 正しい内容と期限内なら実行される
+  let r_app = g.call_http_approved(&v, &req_app, &mut book, &tok, 500, 2000);
+  if rkind(&r_app) != 0 {
+    return Err(39);
+  }
+  match r_app {
+    Ok(rep) => {
+      if rep.status() != 200 || rep.body() != "approved-done".as_bytes() {
+        return Err(40);
+      }
+    }
+    Err(e) => {
+      return Err(41);
+    }
+  }
+  if hits.load() != 3 || auth_ok.load() != 3 {
+    return Err(42);
+  }
+  // 同じトークンの再利用は拒否されネットワークへ出ない
+  if rkind(&g.call_http_approved(&v, &req_app, &mut book, &tok, 501, 2000)) != 4 {
+    return Err(43);
+  }
+  if hits.load() != 3 {
+    return Err(44);
+  }
+
+  // 5. 失敗は閉じる: 接続失敗・時間切れ・想定外の応答が秘密を含まないエラーになり監査へ残る
+  let r_dead = g.call_http(&v, &request(&"agent-1", &"dead", &closed_target, &"GET", &"/v1/dead", &Bytes.new()), 1000);
+  if rkind(&r_dead) != 9 {
+    return Err(45);
+  }
+  let r_slow = g.call_http(&v, &request(&"agent-1", &"slow", &target, &"GET", &"/v1/slow", &Bytes.new()), 80);
+  if rkind(&r_slow) != 10 {
+    return Err(46);
+  }
+  let r_bad = g.call_http(&v, &request(&"agent-1", &"garbage", &target, &"GET", &"/v1/garbage", &Bytes.new()), 2000);
+  if rkind(&r_bad) != 11 {
+    return Err(47);
+  }
+
+  // 5b. ヘッダ注入防止: 改行を含む秘密は送信前に拒否され、ネットワークへ出ず監査へ残る
+  let hits_before_inj = hits.load();
+  v.put(&"api/badhdr", Secret.from_bytes("tok\r\nX-Evil: 1".as_bytes())).map_err(|e| 57)?;
+  if !g.add_op(op_spec(&"badhdr", 1, &target, &"POST", &"/v1/echo", &"api/badhdr", 2, false)) {
+    return Err(58);
+  }
+  let r_inj = g.call_http(&v, &request(&"agent-1", &"badhdr", &target, &"POST", &"/v1/echo", &args), 1000);
+  if rkind(&r_inj) != 8 {
+    return Err(59);
+  }
+  if hits.load() != hits_before_inj {
+    return Err(60);
+  }
+
+  // 5c. 検閲失敗時は閉じる: 保管庫内の別項目が改ざんされていると、未検閲応答を返さず閉じ、監査へ残る
+  let mut v_tamper = Vault.new(kek()).map_err(|e| 61)?;
+  v_tamper.put(&"api/demo", Secret.from_bytes(secret_main())).map_err(|e| 62)?;
+  v_tamper.put(&"api/other", Secret.from_bytes(secret_other())).map_err(|e| 63)?;
+  let mut raw_img = v_tamper.to_bytes();
+  let last = raw_img.byte_len() - 1;
+  let last_b = raw_img.get(last).unwrap_or(0);
+  raw_img.set(last, (last_b + 1) % 256);
+  let v_broken = Vault.from_bytes(kek(), &raw_img).map_err(|e| 64)?;
+  if !g.add_op(op_spec(&"censor_fail", 1, &target, &"POST", &"/v1/echo", &"api/demo", 2, false)) {
+    return Err(65);
+  }
+  let r_cen = g.call_http(&v_broken, &request(&"agent-1", &"censor_fail", &target, &"POST", &"/v1/echo", &args), 2000);
+  if rkind(&r_cen) != 8 {
+    return Err(66);
+  }
+
+  // 6. 監査ログの完全性検証と、秘密・認証ヘッダ・引数平文が一切現れないことの確認
+  let audit_img = g.audit_bytes();
+  let restored = AuditLog.from_bytes(&audit_img).map_err(|e| 48)?;
+  if !restored.is_intact() {
+    return Err(49);
+  }
+  if contains_sub(&audit_img, &secret_main()) || contains_sub(&audit_img, &secret_other()) {
+    return Err(50);
+  }
+  if contains_sub(&audit_img, &"Bearer ".as_bytes()) {
+    return Err(51);
+  }
+  if contains_sub(&audit_img, &args) {
+    return Err(52);
+  }
+  if !contains_sub(&audit_img, &"result:ok:200".as_bytes()) {
+    return Err(53);
+  }
+  if !contains_sub(&audit_img, &"result:err:connect".as_bytes()) {
+    return Err(54);
+  }
+  if !contains_sub(&audit_img, &"result:err:timeout".as_bytes()) {
+    return Err(55);
+  }
+  if !contains_sub(&audit_img, &"result:err:bad_response".as_bytes()) {
+    return Err(56);
+  }
+  if !contains_sub(&audit_img, &"result:err:bad_header".as_bytes()) {
+    return Err(67);
+  }
+  if !contains_sub(&audit_img, &"result:err:censor".as_bytes()) {
+    return Err(68);
+  }
+  return Ok(0);
+}
