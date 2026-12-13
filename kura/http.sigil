@@ -306,8 +306,8 @@ fn eq_ci(buf: &Bytes, start: Int, end: Int, lower_lit: &Bytes) -> Bool
   return true;
 }
 
-fn parse_head(buf: &Bytes, head_end: Int, max_response: Int) -> Result<ParsedHead, CallError>
-  intent "HTTP 応答のステータス行とヘッダを厳密に検査する（不正・非対応は閉じる）"
+fn parse_head(buf: &Bytes, head_end: Int, max_response: Int, is_head: Bool) -> Result<ParsedHead, CallError>
+  intent "HTTP 応答のステータス行とヘッダを厳密に検査する（不正・非対応は閉じる。HEAD/204/304 は本文長 0 扱い、101 は拒否）"
   requires none
   ensures none
   effects none
@@ -335,12 +335,18 @@ fn parse_head(buf: &Bytes, head_end: Int, max_response: Int) -> Result<ParsedHea
   if status < 100 || status > 599 {
     return Err(CallError.BadResponse);
   }
+  if status == 101 {
+    // 101 Switching Protocols は非対応のため明示的に拒否する
+    return Err(CallError.BadResponse);
+  }
   if line_end > 12 {
     let sep = buf.get(12).unwrap_or(0);
     if sep != 32 {
       return Err(CallError.BadResponse);
     }
   }
+  let is_1xx = status >= 100 && status <= 199;
+  let no_body = is_head || status == 204 || status == 304 || is_1xx;
   // ヘッダ行を走査し、Content-Length と Transfer-Encoding を検査する
   let cl_name = "content-length".as_bytes();
   let te_name = "transfer-encoding".as_bytes();
@@ -381,7 +387,10 @@ fn parse_head(buf: &Bytes, head_end: Int, max_response: Int) -> Result<ParsedHea
       while ve > vs && (buf.get(ve - 1).unwrap_or(0) == 32 || buf.get(ve - 1).unwrap_or(0) == 9) {
         ve = ve - 1;
       }
-      let len = parse_uint(&buf, vs, ve, max_response).ok_or(CallError.TooLarge)?;
+      let len = parse_uint(&buf, vs, ve, 2147483647).ok_or(CallError.BadResponse)?;
+      if !no_body && len > max_response {
+        return Err(CallError.TooLarge);
+      }
       if has_length && content_length != len {
         return Err(CallError.BadResponse);
       }
@@ -389,6 +398,9 @@ fn parse_head(buf: &Bytes, head_end: Int, max_response: Int) -> Result<ParsedHea
       content_length = len;
     }
     pos = eol + 2;
+  }
+  if no_body {
+    return Ok(ParsedHead { status: status, body_offset: head_end + 4, has_length: true, content_length: 0 });
   }
   return Ok(ParsedHead { status: status, body_offset: head_end + 4, has_length: has_length, content_length: content_length });
 }
@@ -418,8 +430,8 @@ fn build_request(host: &String, method: &String, path: &String, bearer: &Secret,
   return Ok(req);
 }
 
-fn send_once(ep: &TargetAddr, req_bytes: &Bytes, max_response: Int) -> Result<ApiReply, CallError>
-  intent "接続して要求を送り、応答を受信してステータスと本文を返す（未検閲。呼び出し側が必ず検閲する）"
+fn send_once(ep: &TargetAddr, req_bytes: &Bytes, max_response: Int, is_head: Bool) -> Result<ApiReply, CallError>
+  intent "接続して要求を送り、1xx 中間応答を読み飛ばして最終応答のステータスと本文を返す（未検閲。呼び出し側が必ず検閲する）"
   requires 1 <= ep.port && ep.port <= 65535 && 1 <= max_response && max_response <= 1048576
   ensures none
   effects net.client, task.suspend
@@ -429,6 +441,8 @@ fn send_once(ep: &TargetAddr, req_bytes: &Bytes, max_response: Int) -> Result<Ap
   let max_wire = max_response + 8192;
   let mut buf = Bytes.new();
   let mut parsed = false;
+  let mut info_count = 0;
+  let mut total_head_bytes = 0;
   let mut head = ParsedHead { status: 0, body_offset: 0, has_length: false, content_length: 0 };
   while true {
     let mut want = 4096;
@@ -459,19 +473,31 @@ fn send_once(ep: &TargetAddr, req_bytes: &Bytes, max_response: Int) -> Result<Ap
       return Ok(api_reply(head.status, body));
     }
     buf.extend(&chunk);
-    if !parsed {
+    let mut progress = true;
+    while !parsed && progress {
       match find_crlf2(&buf) {
         Some(h_end) => {
-          if h_end > 8192 {
+          total_head_bytes = total_head_bytes + h_end + 4;
+          if total_head_bytes > 8192 {
             return Err(CallError.TooLarge);
           }
-          head = parse_head(&buf, h_end, max_response)?;
-          parsed = true;
+          let h = parse_head(&buf, h_end, max_response, is_head)?;
+          if h.status >= 100 && h.status <= 199 {
+            info_count = info_count + 1;
+            if info_count > 8 {
+              return Err(CallError.BadResponse);
+            }
+            buf = buf.slice(h.body_offset, buf.byte_len()).map_err(|e| CallError.BadResponse)?;
+          } else {
+            head = h;
+            parsed = true;
+          }
         }
         None => {
-          if buf.byte_len() > 8192 {
+          if total_head_bytes + buf.byte_len() > 8192 {
             return Err(CallError.TooLarge);
           }
+          progress = false;
         }
       }
     }
@@ -507,8 +533,9 @@ pub fn send_http_bearer(host: &String, method: &String, path: &String, bearer: &
   if ep.port < 1 || ep.port > 65535 {
     return Err(CallError.BadTarget);
   }
+  let is_head = method == "HEAD";
   let req_bytes = build_request(&host, &method, &path, &bearer, &body)?;
-  return match task.timeout(timeout_ms, || send_once(&ep, &req_bytes, max_response)) {
+  return match task.timeout(timeout_ms, || send_once(&ep, &req_bytes, max_response, is_head)) {
     Some(r) => r,
     None => Err(CallError.Timeout),
   };

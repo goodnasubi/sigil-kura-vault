@@ -197,6 +197,20 @@ fn serve_local(port_out: &Atomic<Int>, hits: &Atomic<Int>, auth_ok: &Atomic<Int>
                 } else if contains_sub(&req, &"GET /v1/garbage ".as_bytes()) {
                   let _ = stream.write_all(&"NOT-AN-HTTP-RESPONSE\r\n\r\n".as_bytes());
                   let _ = stream.shutdown();
+                } else if contains_sub(&req, &"HEAD /v1/meta ".as_bytes()) {
+                  // 非ゼロ Content-Length で本文なし、かつ接続を開いたまま維持する HEAD 応答
+                  let _ = stream.write_all(&"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n".as_bytes());
+                  task.sleep(200);
+                  let _ = stream.shutdown();
+                } else if contains_sub(&req, &"GET /v1/hints ".as_bytes()) {
+                  // 103 Early Hints の後に最終応答 200 OK を送る
+                  let mut combined = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n".as_bytes();
+                  combined.extend(&http_200(&"hint-body:dummy-throwaway-key-K3B2-9876543210".as_bytes()));
+                  let _ = stream.write_all(&combined);
+                  let _ = stream.shutdown();
+                } else if contains_sub(&req, &"GET /v1/upgrade ".as_bytes()) {
+                  let _ = stream.write_all(&"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".as_bytes());
+                  let _ = stream.shutdown();
                 } else if contains_sub(&req, &"POST /v1/approve-op ".as_bytes()) {
                   let _ = stream.write_all(&http_200(&"approved-done".as_bytes()));
                   let _ = stream.shutdown();
@@ -495,6 +509,49 @@ fn run_client(target: &String, closed_target: &String, wrong_target: &String, hi
     return Err(66);
   }
 
+  // 5d. HEAD 応答（非ゼロ Content-Length・本文なし）・103 Early Hints スキップ・101 プロトコル切替拒否
+  if !g.add_op(op_spec(&"head_meta", 1, &target, &"HEAD", &"/v1/meta", &"api/demo", 2, false)) {
+    return Err(69);
+  }
+  let r_head = g.call_http(&v, &request(&"agent-1", &"head_meta", &target, &"HEAD", &"/v1/meta", &Bytes.new()), 150);
+  if rkind(&r_head) != 0 {
+    return Err(70);
+  }
+  match r_head {
+    Ok(rep) => {
+      if rep.status() != 200 || rep.body().byte_len() != 0 {
+        return Err(71);
+      }
+    }
+    Err(e) => {
+      return Err(72);
+    }
+  }
+  if !g.add_op(op_spec(&"hints", 1, &target, &"GET", &"/v1/hints", &"api/demo", 2, false)) {
+    return Err(73);
+  }
+  let r_hints = g.call_http(&v, &request(&"agent-1", &"hints", &target, &"GET", &"/v1/hints", &Bytes.new()), 2000);
+  if rkind(&r_hints) != 0 {
+    return Err(74);
+  }
+  match r_hints {
+    Ok(rep) => {
+      if rep.status() != 200 || rep.body() != "hint-body:[REDACTED]".as_bytes() {
+        return Err(75);
+      }
+    }
+    Err(e) => {
+      return Err(76);
+    }
+  }
+  if !g.add_op(op_spec(&"upgrade", 1, &target, &"GET", &"/v1/upgrade", &"api/demo", 2, false)) {
+    return Err(77);
+  }
+  let r_upg = g.call_http(&v, &request(&"agent-1", &"upgrade", &target, &"GET", &"/v1/upgrade", &Bytes.new()), 2000);
+  if rkind(&r_upg) != 11 {
+    return Err(78);
+  }
+
   // 6. 監査ログの完全性検証と、秘密・認証ヘッダ・引数平文が一切現れないことの確認
   let audit_img = g.audit_bytes();
   let restored = AuditLog.from_bytes(&audit_img).map_err(|e| 48)?;
@@ -527,6 +584,9 @@ fn run_client(target: &String, closed_target: &String, wrong_target: &String, hi
   }
   if !contains_sub(&audit_img, &"result:err:censor".as_bytes()) {
     return Err(68);
+  }
+  if contains_sub(&audit_img, &"result:ok:103".as_bytes()) || contains_sub(&audit_img, &"result:ok:101".as_bytes()) {
+    return Err(79);
   }
   return Ok(0);
 }
