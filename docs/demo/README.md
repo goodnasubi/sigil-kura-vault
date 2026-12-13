@@ -1,19 +1,18 @@
-# Kura デモ手順書（K1〜K12a の現状に対応）
+# Kura デモ手順書（K1〜K14a の現状に対応）
 
 この手順で、Kura に秘密を預け、AI エージェントに秘密の中身を見せないまま操作を代行させ、
 その記録を監査ログで確かめ、秘密を読み出す公開 API が無いことを確かめます。
 手順は 3 つに分かれます。
 
 - **A. 部品デモ（2・3 節）**: Sigil のプログラム `docs/demo/kura_demo.sigil` が Kura の部品（保管庫・操作ゲート・承認簿・監査ログ）を直接呼び、仕組みの核を一周します。
-- **B. 実物の一周（4 節）**: 実際にビルドした常駐サーバー（K7）とエージェント向けクライアント（K8a）を、ダミー秘密とローカルの受け口だけで動かします。人間用の資格つき登録 → クライアントで操作依頼 → 承認要求の要約確認 → 資格つき決定 → 単回実行 → 監査確認、そして資格なしの登録・決定が拒否されること、クライアントに登録・決定・秘密読み出しの経路が無いことを、その場で確かめます。
+- **B. 実物の一周（4 節）**: 実際にビルドした常駐サーバー（K7）とエージェント向けクライアント（K8a）を、ダミー秘密とローカルの受け口だけで動かします。人間用の資格つき登録 → クライアントで操作依頼 → 承認要求の要約確認 → 資格つき決定 → 単回実行 → 監査確認、そして資格なしの登録・決定が拒否されること、クライアントに登録・決定・秘密読み出しの経路が無いことを、その場で確かめます。停止後、人間が監査記録と承認待ちの要約を書き出し、機微な値が含まれないことを確認します（4-8）。
 - **C. 運用の一周（5 節）**: 4 節で作った実行ファイルで、資格の取り違え・誤った資格の拒否、署名つき確認点の発行と検証、登録資格・承認資格・署名鍵・KEK の更新と旧鍵の失効、バックアップの書き出しと確認点つきの復元（古い像の拒否を含む）、秘密を読み出す経路が無いことを確かめます（K9〜K12a）。
 
 使うのは、このリポジトリに今あるコード（`kura/`）と試験（`tests/`）、`docs/demo/kura_demo.sigil` だけです。
-追加で `python3`（ローカルの受け口用）と `curl` が要ります。
+追加で `python3`（ローカルの受け口と書き出しの検査用）と `curl` が要ります。
 
-所要時間の目安は 10 分です。部品デモ（2026-12-13 にクラウドの Linux 環境で新しいディレクトリから実行）は、
-コマンドの実行時間の合計が約 2 分 10 秒でした（内訳は各節の見出し）。実物の一周のビルドと実行は 1 分ほどです。
-残りは出力を読む時間です。いちばん長いのは Sigil 処理系のビルドです。
+所要時間の目安は、1 節の全量試験を CI に任せ、出力を読みながら進めて約 15 分です。
+クラウドの Linux 環境では、ソースの取得と Sigil のビルドに約 4 分、2〜5 節のコマンドの実行に約 15 秒かかりました。
 
 ## 先に知っておくこと
 
@@ -21,24 +20,25 @@
   `DUMMY-KEY-not-a-real-secret-0000` です。本物の鍵や秘密は入れないでください。
   ダミーの値を書き換えるときは 32 バイト以上にしてください。今の `Vault.hmac` は、32 バイト未満の秘密では
   標準ライブラリの契約違反でプロセスが異常停止します（PR #16 で報告済みの未修正の問題）。
-- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K12a まで実装済み）。
+- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K14a まで実装済み）。
   - 保管（K1）・監査ログ（K2）・操作ゲートと応答の検閲（K3）・承認フロー（K4）・ファイル保存（K5）
   - ローカル CLI（K6b）と、127.0.0.1 限定の常駐サーバー（K7a）。許可・却下（K7b）と、秘密・操作仕様の登録（K7c）にはそれぞれ別の資格が必要です（K9b）。資格なし・誤資格の試みは監査に残ります（K9a）。
   - エージェント向けクライアント（K8a）。操作依頼・承認要求の要約確認・監査確認の 4 コマンドだけで、ファイルを開かず、127.0.0.1 以外へは接続しません。
   - 署名つき確認点（K10a・K10b）。監査ログの切り詰め・巻き戻しを、状態像の外に置いた確認点と固定した公開鍵で検出します（`kura-cli checkpoint`）。
   - 鍵・資格・署名鍵の更新（K11a・K11b）。KEK・登録資格・承認資格・署名鍵を更新し、旧い鍵での状態読み込み・サーバー起動・確認点発行を拒否します（`kura-cli rotate-kek` / `rotate-credentials` / `rotate-signing-key`）。
   - バックアップと復元（K12a）。暗号化したままの像を書き出し、新しい状態像へだけ復元します。確認点を渡せば、古い像への巻き戻しを拒否します（`kura-cli backup` / `restore`）。
+  - 人間側 CLI によるローカル書き出し（K13a・K14a）。`audit-export` は検証済みの両監査ログ（KEXP1）を、`pending-export` は承認待ちの要約（KPEN1）を保存します。サーバーとクライアントには書き出し経路がありません。
   - 宛先への実際の呼び出し（K3b-2）。保管した秘密を Bearer 認証ヘッダに使う HTTP/1.1 呼び出しです。この手順ではローカルの受け口（`python3` の小さなサーバー）だけに送ります。
 
   次のものはまだ無いので、手順にも出てきません。
   - 外部公開・ネットワーク待ち受けの公開（0.0.0.0 等）・TLS 終端
-  - 承認の通知・画面（UI）、承認者・登録者の本人確認（rune-auth 連携）。資格が示すのは人間側の経路を通ったことだけで、個人の確認ではありません。
+  - 承認待ち要約の通知送信・承認画面（UI）、承認者・登録者の本人確認（rune-auth 連携）。資格が示すのは人間側の経路を通ったことだけで、個人の確認ではありません。
   - 実在サービスへの本番呼び出しとその運用
-  - バックアップの自動送信・定期実行、確認点や鍵の外部保管先への自動配布（人間の運用です）
+  - 監査記録・確認点・バックアップの自動送信、バックアップの定期実行、確認点や鍵の外部保管先への自動配布（人間の運用です）
 
   なお、2・3 節の部品デモは Kura の部品を直接呼ぶ版です。操作の実行は、保管した秘密を鍵にした HMAC-SHA256 で引数に署名し、認証子を返すところまでで、「宛先からの応答」は手で作ったバイト列で代用します。実際の呼び出しは 4 節で確かめます。
 
-## 0. セットアップ（約 2 分。実測はクローン 22 秒・ビルド 92 秒）
+## 0. セットアップ（約 4 分。実測はソース取得約 1 分・ビルド 3 分 3 秒）
 
 必要なもの: `git`、Rust のツールチェーン（`cargo`）、`python3`、`curl`、Linux。
 
@@ -62,13 +62,13 @@ cd ../kura
 以降はすべて `kura`（このリポジトリの根）で実行します。`ci.yml` の `SIGIL_COMMIT` が更新されていたら、
 上の `git fetch` のコミットもその値に合わせてください。
 
-## 1. 試験がすべて通ることを確かめる
+## 1. 試験がすべて通ることを確かめる（CI に任せる場合は 2 節へ）
 
 ```bash
 bash tests/run.sh
 ```
 
-K1〜K12a の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、K12a の `K12a 実バイナリの一周も通った` もここに含まれます）。
+K1〜K14a の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験 もここに含まれます）。
 途中で止まった場合は、直前に表示された節の見出しが失敗した箇所です。
 （root で実行すると、読めないファイルを作っても読めてしまうため、K6b の試験の 1 件が失敗します。非 root のアカウントで実行してください。CI は非 root です。）
 
@@ -240,7 +240,7 @@ read_try.sigil:15:7: 型エラー: 型 `Vault` にメソッド `get` がない
 公開の戻り値に `Secret` を含むものが現れたりすると、試験（と CI）が失敗します。
 なお、ここで確かめているのは公開 API の面です。サーバー・クライアントの面は 4 節で確かめます。
 
-## 4. 実物の一周: 常駐サーバーとエージェント向けクライアント（約 2 分）
+## 4. 実物の一周: 常駐サーバーとエージェント向けクライアント、停止後の書き出し（約 4 分）
 
 K7（常駐サーバー）と K8a（クライアント）を実際にビルドして動かします。登場人物は 3 つです。
 
@@ -255,7 +255,7 @@ K7（常駐サーバー）と K8a（クライアント）を実際にビルド�
 ### 4-1. 実行ファイルを作り、作業ディレクトリを用意する
 
 ```bash
-mkdir -p ../work && for t in main:kura-cli server_main:kura-server client_main:kura-client; do
+mkdir -m 700 ../work && for t in main:kura-cli server_main:kura-server client_main:kura-client; do
   "$SIGIL" build --raw-argv "kura/${t%%:*}.sigil" main -o "../work/${t##*:}"
 done
 cd ../work
@@ -294,14 +294,14 @@ head -c 32 /dev/urandom > kek.bin && chmod 600 kek.bin
 ```bash
 ./kura-server state.bin kek.bin registration.bin approval.bin 127.0.0.1 0 > srv.out 2> srv.err &
 SRV=$!
-until [ "$(wc -l < srv.out)" -ge 2 ]; do sleep 0.1; done
+until [ -f srv.out ] && [ "$(wc -l < srv.out)" -ge 2 ]; do sleep 0.1; done
 cat srv.out
 PORT="$(sed -n 2p srv.out)"
 ```
 
 ```text
 listening
-37219
+42761
 ```
 
 2 行目は空きポート番号です（実行ごとに変わります）。以降は `$PORT` を使います。
@@ -370,7 +370,7 @@ pay
 1
 pending
 
-1797167001
+1797196284
 ```
 
 ```bash
@@ -385,7 +385,7 @@ pay
 1
 pending
 
-1797167001
+1797196284
 ```
 
 `status` の出力は、先頭の `ok`、要求番号、行為者、操作名、仕様の版、状態（`pending`）、承認者（未決定なので空行）、期限（実行ごとに変わる値）です。`requests` は同じ並びの要求を、先頭の `ok` の次に件数（ここでは 1）をつけて一覧にします。どちらにも、依頼の引数の値や秘密は含まれません。
@@ -447,7 +447,7 @@ pay
 1
 approved
 alice
-1797167001
+1797196284
 
 HTTP 200
 ```
@@ -508,9 +508,118 @@ kill "$SRV" "$RCV"; wait 2>/dev/null
 
 サーバーを止めたあとに `./kura-client "$PORT" audit` を実行すると、接続できず `rejected` / `connect_failed`（終了コード 1）になります。成功を装うことはありません。
 
-### 4-8. 手順の中で知っておくこと
+### 4-8. 人間が監査記録と承認待ちの要約を書き出す（K13a・K14a）
 
-- ここまでの出力は、実際にビルドしたバイナリで 2026-12-13 にクラウドの Linux 環境で実行した結果です。ポート番号と、期限の値（`1797167001`）は実行ごとに変わります。
+4-7 でサーバーを止めたあと、人間専用の `work` で状態像と KEK を使います。
+どちらも新規ファイルにだけ原子的に保存し、状態像や監査ログを更新しません。
+状態像や出力先のロックが競合すると `busy` になります。
+
+```bash
+./kura-cli audit-export state.bin kek.bin audit.bin
+./kura-cli pending-export state.bin kek.bin pending.bin
+stat -c '%a %n' audit.bin pending.bin
+```
+
+```text
+ok
+ok
+600 audit.bin
+600 pending.bin
+```
+
+両方とも所有者だけが読み書きできます（0600）。同じ出力先で再実行し、拒否と内容の不変を確かめます。
+
+```bash
+before=$(sha256sum audit.bin pending.bin)
+for kind in audit pending; do
+  ./kura-cli "$kind-export" state.bin kek.bin "$kind.bin"
+  echo "終了コード: $?"
+done
+printf '%s\n' "$before" | sha256sum -c -
+```
+
+```text
+rejected
+already_exists
+終了コード: 1
+rejected
+already_exists
+終了コード: 1
+audit.bin: OK
+pending.bin: OK
+```
+
+[監査記録 KEXP1](../decisions/0007-kura-audit-export.md) は両方のハッシュ連鎖を検証してから、
+操作ゲート、承認の順に記録します。[承認待ち KPEN1](../decisions/0008-kura-pending-export.md) に残るのは
+4-6 の要求 2 番だけです。期限切れでも状態が `pending` なら含まれるので、期限（Unix 秒）も確認します。
+
+次はこのデモの状態専用の照合です。4-6 で発行した承認トークンは 32 バイトで、承認簿にはその SHA-256 だけが残ります。
+書き出した両ファイルを 1 バイトずつずらして 32 バイトごとにハッシュを取り、承認簿の値と一致する箇所がないことを確かめます。
+ダミー秘密と引数は生のバイト列で探します。Python の最適化は無効にしてください（検査に `assert` を使います）。
+
+```bash
+python3 - <<'PY'
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+
+def take(f, n):
+    data = f.read(n)
+    assert len(data) == n
+    return data
+
+def number(f, n=4):
+    return int.from_bytes(take(f, n), "big")
+
+def field(f):
+    return take(f, number(f))
+
+state = BytesIO(Path("state.bin").read_bytes())
+assert take(state, 5) in (b"KENT1", b"KENT2")
+_, _, gate, book, _, approval = [field(state) for _ in range(6)]
+b = BytesIO(book)
+assert take(b, 5) == b"KAPB1" and number(b) == 1
+token_hash = field(b)
+assert len(token_hash) == 32
+
+audit = Path("audit.bin").read_bytes()
+pending = Path("pending.bin").read_bytes()
+for data in (audit, pending):
+    assert b"DUMMY-demo-secret-0001" not in data and b"amount=100" not in data
+    assert all(sha256(data[i:i+32]).digest() != token_hash for i in range(len(data)-31))
+
+# 状態像の両監査ログから KAUD2 と上限値を除くと、件数以降がそのまま一致する
+g = BytesIO(gate)
+assert take(g, 5) == b"KGAT1"
+for _ in range(number(g) * 9):
+    field(g)
+logs = [field(g), approval]
+assert all(log.startswith(b"KAUD2") for log in logs)
+assert audit == b"KEXP1" + b"".join(log[13:] for log in logs)
+print("KEXP1 gate / approval:", *(int.from_bytes(log[13:17], "big") for log in logs))
+
+p = BytesIO(pending)
+assert take(p, 5) == b"KPEN1" and number(p) == 1
+row = number(p), field(p).decode(), field(p).decode(), number(p), take(p, 7).decode()
+assert row == (2, "agent-1", "pay", 1, "pending")
+print("KPEN1:", *row, number(p, 8))
+assert not p.read()
+print("両ファイルにダミー秘密・引数の生値・承認トークンなし")
+PY
+```
+
+```text
+KEXP1 gate / approval: 4 5
+KPEN1: 2 agent-1 pay 1 pending 1797196285
+両ファイルにダミー秘密・引数の生値・承認トークンなし
+```
+
+監査件数は 4-7 と一致します。期限は実行ごとに変わります。行為者名や推測可能な引数のハッシュも機微情報です。
+両ファイルは人間が管理し、エージェントには渡しません。書き出しによる通知・送信はありません。
+
+### 4-9. 手順の中で知っておくこと
+
+- ここまでの出力は、実際にビルドしたバイナリで 2026-12-14（JST）にクラウドの Linux 環境で実行した結果です。ポート番号と、期限の値（`1797196284`）は実行ごとに変わります。
 - 宛先の受け口が HTTP/1.0 で応答すると、Kura は応答を受け付けず、`call` が `rejected` / `connect_failed` を返します（受け口は HTTP/1.1 で応答してください。4-1 の受け口はそうしています）。理由の語が実態と合わない点は、この手順では直さず、PR 本文で報告しています。
 - 両資格はそれぞれ 0600・32 バイトで、鍵と異なる値が必要です。同一ファイルや同一値の指定は待ち受け前に `same_credentials` で拒否されます。役割の取り違えも誤資格です。資格なし・誤資格の試みは拒否され、承認の監査ログへ経路の種別だけが記録されます（4-5。K9a）。
 - 検証に使った値はすべてダミーです。秘密の実値・資格の値・鍵の値は、この文書にも記録にも含まれていません。
@@ -566,7 +675,7 @@ intact
 ```bash
 $SRV state.bin kek1.bin reg1.bin app1.bin 127.0.0.1 0 > srv.out 2> srv.err &
 SV=$!
-until [ "$(wc -l < srv.out)" -ge 2 ]; do sleep 0.1; done
+until [ -f srv.out ] && [ "$(wc -l < srv.out)" -ge 2 ]; do sleep 0.1; done
 PORT="$(sed -n 2p srv.out)"
 
 printf 'amount=100\n' | $CL "$PORT" call agent-1 pay 127.0.0.1:18080 POST /v1/pay; echo "終了コード: $?"
@@ -642,7 +751,7 @@ pay
 1
 approved
 alice
-1797191962
+1797196285
 
 HTTP 200
 ok
@@ -657,7 +766,7 @@ intact
 intact
 ```
 
-許可の期限（`1797191962`）は実行ごとに変わります。操作ゲートは 3 件、承認側は 5 件（登録 1・許可 1・拒否された試み 3）です。以降の人間側の操作は、サーバーを止めた状態（このあと 5-2 以降は `kura-cli` だけ）で行います。
+許可の期限（`1797196285`）は実行ごとに変わります。操作ゲートは 3 件、承認側は 5 件（登録 1・許可 1・拒否された試み 3）です。以降の人間側の操作は、サーバーを止めた状態（このあと 5-2 以降は `kura-cli` だけ）で行います。
 
 ### 5-2. 署名つき確認点を発行して検証する（K10a・K10b）
 
@@ -1008,7 +1117,7 @@ $CL 1 get api/demo </dev/null; echo "kura-client get: $?"
 # (3) サーバー: 新しい状態像で起動し、読み出し・バックアップ・復元・状態取得の経路を GET/POST で試す
 $SRV state.bin kek2.bin reg2.bin app2.bin 127.0.0.1 0 > srv2.out 2> srv2.err &
 SV2=$!
-until [ "$(wc -l < srv2.out)" -ge 2 ]; do sleep 0.1; done
+until [ -f srv2.out ] && [ "$(wc -l < srv2.out)" -ge 2 ]; do sleep 0.1; done
 PORT="$(sed -n 2p srv2.out)"
 for p in /v1/secrets /v1/ops /v1/backup /v1/restore /v1/state /v1/vault; do
   curl -sS --noproxy '*' -o /dev/null -w "GET $p %{http_code}\n" "http://127.0.0.1:$PORT$p"
@@ -1058,6 +1167,7 @@ ls: cannot access 'backup-busy.bin': No such file or directory
 メソッド KuraEntry.request_status（公開）
 メソッド KuraEntry.record_denied_attempt（公開）
 メソッド KuraEntry.denied_attempts（公開）
+メソッド KuraEntry.audit_export（公開）
 メソッド KuraEntry.audit_summary（公開）
 メソッド KuraEntry.matches_credentials（公開）
 メソッド KuraEntry.matches_signing_pubkey（公開）
@@ -1075,7 +1185,7 @@ ls: cannot access 'backup-busy.bin': No such file or directory
 メソッド KuraEntry.load_file（公開）
 ```
 
-`put_secret` は書き込みだけ、`call` は操作の結果（認証子・検閲後の応答）だけ、`to_bytes`・`save_file` は暗号化済みの像、`record_restore` は監査記録 1 件の追記で、秘密の値を返すものはありません。
+`put_secret` は書き込みだけ、`call` は操作の結果（認証子・検閲後の応答）だけ、`to_bytes`・`save_file` は暗号化済みの像、`audit_export` は検証済みの両監査ログ、`record_restore` は監査記録 1 件の追記で、秘密の値を返すものはありません。
 
 最後に、この節で作ったファイルのどこにも、ダミー秘密・KEK・資格・署名鍵の値が平文で現れないことを確かめます（鍵・資格・署名鍵の元のファイル自体は対象から除きます）。
 
@@ -1101,8 +1211,8 @@ cd ..    # 片付けのため work に戻る
 
 ### 5-8. この節の実行記録と、手順の中で知っておくこと
 
-- 実行環境: 2026-12-14（JST）にクラウドの Linux 環境（root）で、CI と同じ固定コミットの Sigil 処理系（`1815eb641f47b3ff53686b5d9b072cee8e20d88b`）をビルドし、新しいディレクトリで 5 節の `bash` ブロックを上から順に実行しました。コマンドの実行時間の合計は 4 秒ほどです（所要時間の大半は出力を読む時間です）。
-- 上の各出力は、その実行の結果と一致しました。ポート番号、許可の期限（`1797191962`）、バックアップの大きさは実行ごとに変わることがあります。`ls` の英語のメッセージは環境の言語で変わります。
+- 実行環境: 2026-12-14（JST）にクラウドの Linux 環境（非 root）で、CI と同じ固定コミットの Sigil 処理系（`1815eb641f47b3ff53686b5d9b072cee8e20d88b`）をビルドし、新しいディレクトリで 5 節の `bash` ブロックを上から順に実行しました。コマンドの実行時間の合計は 6 秒ほどです（所要時間の大半は出力を読む時間です）。
+- 上の各出力は、その実行の結果と一致しました。ポート番号、許可の期限（`1797196285`）、バックアップの大きさは実行ごとに変わることがあります。`ls` の英語のメッセージは環境の言語で変わります。
 - 各手順の終了コード（成功 0、拒否 1、使い方の誤り 2）、HTTP ステータス（拒否 403、読み出しの経路なし 405・404）、拒否の理由の語、監査の件数（操作ゲート 3 件（状態を進めたあとは 4 件）、承認側は 5 → 6 → 7 → 8 → 10 → 11 件と、資格更新・署名鍵更新・KEK 更新・状態の進行・復元のたびに伸びること）が、書かれたとおりであることを確かめています。
 - 復元の巻き戻し検出は、確認点を渡したときだけ働きます。確認点なしの復元は古い像も受理するため、運用では、固定した公開鍵と最新の確認点を状態像とは別の場所に保管してください。バックアップは状態像と別の保管先に置き、復元後の確認点の再発行と、古い像・旧い鍵・旧い資格の廃棄は人間の運用です（README の「バックアップ・復元の運用前提」を参照）。
 - 鍵違いと保管庫の改ざんは区別できないため、どちらも `key_mismatch` です。バックアップの書き出し自体は、元の状態像を変えないので監査には記録されません（ADR 0006）。
@@ -1113,10 +1223,10 @@ cd ..    # 片付けのため work に戻る
 cd ../.. && rm -rf kura-demo
 ```
 
-4 節の途中でやめた場合は、先に `kill "$SRV" "$RCV"` でサーバーと受け口を止めてください。
+4-7 で停止する前にやめた場合は、先に `kill "$SRV" "$RCV"` でサーバーと受け口を止めてください。
 
 ## 関連
 
 - 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)、[0002 失敗した資格の監査](../decisions/0002-kura-failed-credential-audit.md)、[0003 監査の確認点](../decisions/0003-kura-audit-checkpoint.md)、[0004 KEK 更新](../decisions/0004-kura-kek-rotation.md)、[0005 資格・署名鍵の更新](../decisions/0005-kura-credential-and-signing-key-rotation.md)、[0006 バックアップと復元](../decisions/0006-kura-backup-and-restore.md)
-- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K12a）
+- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K14a）
 - 試験: `tests/run.sh` と `tests/*.sigil`
