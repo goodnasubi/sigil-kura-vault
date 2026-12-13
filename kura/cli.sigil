@@ -1,0 +1,670 @@
+module kura.cli
+  targets server
+  trust none
+
+use kura.approval_request.RequestStatus;
+use kura.entry.CallOutcome;
+use kura.entry.EntryError;
+use kura.entry.KuraEntry;
+use kura.entry.RequestSummary;
+use kura.gate.OpSpec;
+use kura.gate.op_spec;
+use kura.gate.request;
+use kura.storage.read_bounded;
+
+// Kura K6b: ローカル CLI（ADR 0001 決定 2・決定 3・決定 5）。K6a の入口 `KuraEntry` を、1 回の起動で 1 つのコマンドを実行する形で束ねる。
+// - 常駐しない。ネットワークを待ち受けない。呼び出し 1 回ごとに状態ファイルを読み、必要なら保存して終わる（保存してから成功を報告する）。
+// - 状態ファイルのパス・鍵ファイルのパス・操作名などの「秘密でない値」だけを引数で受ける。秘密の値と依頼の引数は標準入力で受け、引数に残さない。
+// - 鍵（KEK）は 32 バイトの生バイト列の鍵ファイルで渡す（引数に鍵を書かない）。
+// - 値を読み出すコマンドは作らない（`put` は書き込みのみ）。承認トークンは入口の内部に保持し、出力しない。
+// - 失敗は閉じる。未知のコマンド・引数の過不足・不明な操作・上限超過・承認なし・期限切れ・使用済み・監査失敗・宛先の不一致・状態ファイルの欠落／破損は、
+//   理由の語（秘密・生の引数・内部の経路を含まない固定の語）を出して 0 以外で終わり、状態ファイルは変えない。`init` だけが新規の状態を作れる。
+// - 終了コード: 0 = 成功、1 = 拒否（理由の語つき）、2 = 使い方の誤り。
+// - 範囲外: 常駐サーバー、ネットワーク待ち受け、実サービスへの本番接続、承認の通知・画面、承認者の本人確認（--as の名前は自己申告）、KEK の運用。
+
+pub enum Out {
+  Word(String),
+  Num(Int),
+  Body(Bytes),
+}
+
+pub struct CliResult {
+  code: Int,
+  out: List<Out>,
+}
+
+fn timeout_ms() -> Int
+  intent "ローカル CLI の代行実行 1 回あたりの待ち時間（ミリ秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 5000;
+}
+
+fn word_result(code: Int, w: &String) -> CliResult
+  intent "語 1 つだけの結果を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  out.push(Out.Word(w.clone()));
+  return CliResult { code: code, out: out };
+}
+
+fn usage() -> CliResult
+  intent "使い方の誤りの結果（2）"
+  requires none
+  ensures none
+  effects none
+{
+  return word_result(2, &"usage");
+}
+
+fn rejected(reason: &String) -> CliResult
+  intent "拒否の結果（1）。語 rejected と理由の語を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  out.push(Out.Word("rejected".clone()));
+  out.push(Out.Word(reason.clone()));
+  return CliResult { code: 1, out: out };
+}
+
+fn reason_of(e: &EntryError) -> String
+  intent "入口のエラーを、秘密・生の引数・内部の経路を含まない固定の理由の語へ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EntryError.BadRequest => "bad_request",
+    EntryError.BadSpec => "bad_spec",
+    EntryError.UnknownOp => "unknown_op",
+    EntryError.Destination => "destination_mismatch",
+    EntryError.OverLimit => "over_limit",
+    EntryError.NoSecret => "no_secret",
+    EntryError.AuditFailed => "audit_failed",
+    EntryError.ExecFailed => "exec_failed",
+    EntryError.ConnectFailed => "connect_failed",
+    EntryError.Timeout => "timeout",
+    EntryError.BadResponse => "bad_response",
+    EntryError.NotFound => "not_found",
+    EntryError.AlreadyDecided => "already_decided",
+    EntryError.Expired => "expired",
+    EntryError.SelfApproval => "self_approval",
+    EntryError.IssueFailed => "issue_failed",
+    EntryError.QueueFailed => "queue_failed",
+    EntryError.VaultFailed => "vault_failed",
+    EntryError.Io => "io",
+    EntryError.BadImage => "bad_state_file",
+    EntryError.Truncated => "bad_state_file",
+    EntryError.TrailingData => "bad_state_file",
+    EntryError.BadVault => "bad_state_file",
+    EntryError.BadGate => "bad_state_file",
+    EntryError.BadApprovals => "bad_state_file",
+    EntryError.BadRequests => "bad_state_file",
+    EntryError.BadAudit => "bad_state_file",
+    EntryError.Inconsistent => "bad_state_file",
+  };
+}
+
+fn arg_at(args: &List<String>, i: Int) -> String
+  intent "i 番目の引数（無ければ空文字列）"
+  requires none
+  ensures none
+  effects none
+{
+  return match args.get(i) {
+    Some(v) => v.clone(),
+    None => "".clone(),
+  };
+}
+
+fn load_kek(path: &String) -> Result<Secret, CliResult>
+  intent "鍵ファイル（ちょうど 32 バイトの生バイト列）から KEK を読む。読めない・長さが違うときは拒否"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if path.byte_len() == 0 {
+    return Err(rejected(&"bad_key_file"));
+  }
+  let b = read_bounded(&Path.new(&path)).map_err(|e| rejected(&"bad_key_file"))?;
+  if b.byte_len() != 32 {
+    return Err(rejected(&"bad_key_file"));
+  }
+  return Ok(Secret.from_bytes(b));
+}
+
+fn load_entry(args: &List<String>) -> Result<KuraEntry, CliResult>
+  intent "引数の状態ファイルと鍵ファイルから入口を復元する（失敗は理由つきの拒否。空の状態にはしない）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let kek = load_kek(&arg_at(&args, 2))?;
+  let state_path = arg_at(&args, 1);
+  if state_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  return KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)));
+}
+
+fn save_entry(e: &KuraEntry, args: &List<String>) -> Result<Bool, CliResult>
+  intent "状態を保存する。失敗したときは拒否（成功の報告より前に必ず保存する）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  e.save_file(&Path.new(&arg_at(&args, 1))).map_err(|err| rejected(&reason_of(&err)))?;
+  return Ok(true);
+}
+
+fn status_word(s: &RequestStatus) -> String
+  intent "承認要求の状態の語"
+  requires none
+  ensures none
+  effects none
+{
+  return match s {
+    RequestStatus.Pending => "pending",
+    RequestStatus.Approved => "approved",
+    RequestStatus.Rejected => "rejected",
+  };
+}
+
+fn push_summary(out: &mut List<Out>, r: &RequestSummary)
+  intent "承認要求の要約（番号・行為者・操作・版・状態・決定者・期限）を出力へ足す。秘密・引数・トークンは含まれない"
+  requires none
+  ensures none
+  effects none
+{
+  out.push(Out.Num(r.id));
+  out.push(Out.Word(r.actor.clone()));
+  out.push(Out.Word(r.op.clone()));
+  out.push(Out.Num(r.spec_version));
+  out.push(Out.Word(status_word(&r.status)));
+  out.push(Out.Word(r.decided_by.clone()));
+  out.push(Out.Num(r.expires_at));
+}
+
+fn lock_parent_dir(path: &Path) -> Path
+  intent "ロックファイルを置く親ディレクトリを得る（無い・空のときはカレントディレクトリ '.'）"
+  requires none
+  ensures none
+  effects none
+{
+  match path.parent() {
+    Some(p) => {
+      if p.is_empty() {
+        return Path.new(&".");
+      }
+      return p;
+    }
+    None => {
+      return Path.new(&".");
+    }
+  }
+}
+
+fn state_lock_path(state_path: &String) -> Result<Path, CliResult>
+  intent "状態ファイルと同じ親ディレクトリに置く排他ロックファイルの経路を組み立てる"
+  requires none
+  ensures none
+  effects none
+{
+  if state_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  let pb = state_path.as_bytes();
+  if pb.byte_len() == 0 || pb.get(pb.byte_len() - 1).unwrap_or(0) == 47 {
+    return Err(rejected(&"io"));
+  }
+  let path = Path.new(&state_path);
+  let fname = path.file_name().ok_or(rejected(&"io"))?;
+  if fname.byte_len() == 0 {
+    return Err(rejected(&"io"));
+  }
+  let mut name_bytes = Bytes.new();
+  name_bytes.push(46);
+  name_bytes.extend(&fname.as_bytes());
+  name_bytes.extend(&".lock".as_bytes());
+  let lock_name = name_bytes.to_string_utf8().map_err(|e| rejected(&"io"))?;
+  return Ok(lock_parent_dir(&path).join(&lock_name));
+}
+
+// 状態ファイルは write_atomic_0600 で rename 置換され inode が入れ替わるため、状態ファイル自体ではなく
+// 同一親ディレクトリの固定ロックファイル（.<file_name>.lock）へ flock 排他ロックを取る。
+// 競合時（他起動が保持中）は待たずに busy で拒否して安全側へ倒す（無期限待機や重複実行・上書きを防ぎ、
+// 呼び出し側が必要に応じて再試行する。取得側の異常終了時は OS が fd 閉鎖に伴い自動解放する）。
+fn acquire_state_lock(state_path: &String) -> Result<File, CliResult>
+  intent "状態ファイル用の共通ロックファイルに起動間の排他ロック（flock）を取得する。他起動が保持中なら busy で拒否"
+  requires none
+  ensures none
+  effects fs
+{
+  let lock_path = state_lock_path(&state_path)?;
+  let opts = OpenOptions.new().read(true).write(true).create(true).follow_symlinks(false);
+  let f = opts.open(&lock_path).map_err(|e| rejected(&"io"))?;
+  match f.try_lock_exclusive() {
+    Ok(acquired) => {
+      if acquired {
+        match f.set_mode(384) {
+          Ok(u) => {
+            return Ok(f);
+          }
+          Err(e) => {
+            let u1 = f.unlock();
+            let u2 = f.close();
+            return Err(rejected(&"io"));
+          }
+        }
+      } else {
+        let u = f.close();
+        return Err(rejected(&"busy"));
+      }
+    }
+    Err(e) => {
+      let u = f.close();
+      return Err(rejected(&"io"));
+    }
+  }
+}
+
+fn release_state_lock(lock: File)
+  intent "排他ロックを解放してロックファイルを閉じる（unlink によるレースを避けるためファイル自体は削除しない）"
+  requires none
+  ensures none
+  effects fs
+{
+  let u1 = lock.unlock();
+  let u2 = lock.close();
+}
+
+fn cmd_init_locked(args: &List<String>, state_path: &String, kek: Secret, ttl: Int) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で init の存在確認・作成・保存を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let path = Path.new(&state_path);
+  let probe = OpenOptions.new().read(true).follow_symlinks(false);
+  match probe.open(&path) {
+    Ok(f) => {
+      let c = f.close();
+      return Err(rejected(&"already_exists"));
+    }
+    Err(e) => {
+      // 不存在（NotFound）を確認できたときだけ初期化へ進む。権限不足等は既存ファイルを上書きしないよう拒否する
+      match e {
+        IoError.NotFound(p) => {}
+        _ => {
+          return Err(rejected(&"io"));
+        }
+      }
+    }
+  }
+  let entry = KuraEntry.create(kek, ttl).map_err(|e| rejected(&reason_of(&e)))?;
+  save_entry(&entry, &args)?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_init(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "init: 新しい状態ファイルを作る（既にある、または鍵ファイルが不正なら拒否）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if args.len() != 4 {
+    return Err(usage());
+  }
+  let state_path = arg_at(&args, 1);
+  if state_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  let ttl = arg_at(&args, 3).parse_int().map_err(|e| usage())?;
+  let kek = load_kek(&arg_at(&args, 2))?;
+  let lock = acquire_state_lock(&state_path)?;
+  let res = cmd_init_locked(&args, &state_path, kek, ttl);
+  release_state_lock(lock);
+  return res;
+}
+
+fn cmd_put_locked(args: &List<String>, input: &List<String>) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で put の読み込み・書き込み・保存を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let mut entry = load_entry(&args)?;
+  let value = Secret.from_bytes(arg_at(&input, 0).as_bytes());
+  entry.put_secret(&arg_at(&args, 3), value).map_err(|e| rejected(&reason_of(&e)))?;
+  save_entry(&entry, &args)?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_put(args: &List<String>, input: &List<String>) -> Result<CliResult, CliResult>
+  intent "put: 秘密を標準入力の 1 行目から受けて保管庫へ書き込む（読み出しコマンドは無い）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if args.len() != 4 || input.len() != 1 {
+    return Err(usage());
+  }
+  let lock = acquire_state_lock(&arg_at(&args, 1))?;
+  let res = cmd_put_locked(&args, &input);
+  release_state_lock(lock);
+  return res;
+}
+
+fn cmd_register_locked(args: &List<String>, spec: OpSpec) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で register の読み込み・登録・保存を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let mut entry = load_entry(&args)?;
+  entry.register_op(spec).map_err(|e| rejected(&reason_of(&e)))?;
+  save_entry(&entry, &args)?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_register(args: &List<String>, input: &List<String>) -> Result<CliResult, CliResult>
+  intent "register: 標準入力の 8 行（名前・版・宛先ホスト・メソッド・パス・秘密名・上限・承認要否 yes/no）から操作の仕様を登録する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if args.len() != 3 || input.len() != 8 {
+    return Err(usage());
+  }
+  let version = arg_at(&input, 1).parse_int().map_err(|e| rejected(&"bad_spec"))?;
+  let max_calls = arg_at(&input, 6).parse_int().map_err(|e| rejected(&"bad_spec"))?;
+  let flag = arg_at(&input, 7);
+  let mut needs = false;
+  if flag == "yes" {
+    needs = true;
+  } else {
+    if flag != "no" {
+      return Err(rejected(&"bad_spec"));
+    }
+  }
+  let spec = op_spec(&arg_at(&input, 0), version, &arg_at(&input, 2), &arg_at(&input, 3), &arg_at(&input, 4), &arg_at(&input, 5), max_calls, needs);
+  let lock = acquire_state_lock(&arg_at(&args, 1))?;
+  let res = cmd_register_locked(&args, spec);
+  release_state_lock(lock);
+  return res;
+}
+
+fn join_input(input: &List<String>) -> Bytes
+  intent "標準入力の行を改行でつないだ依頼の引数（空なら空のバイト列）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < input.len() {
+    if i > 0 {
+      out.push(10);
+    }
+    let line = arg_at(&input, i).as_bytes();
+    let mut j = 0;
+    while j < line.byte_len() {
+      out.push(line.get(j).unwrap_or(0));
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn attempted_exec(e: &EntryError) -> Bool
+  intent "実 HTTP 呼び出しを試みた後の失敗か（実行回数と監査記録を保存してから拒否を返す）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EntryError.ExecFailed => true,
+    EntryError.ConnectFailed => true,
+    EntryError.Timeout => true,
+    EntryError.BadResponse => true,
+    _ => false,
+  };
+}
+
+fn cmd_call_locked(args: &List<String>, input: &List<String>, now: Int) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で call の読み込み・実行・保存を行う"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let mut entry = load_entry(&args)?;
+  let req = request(&arg_at(&args, 3), &arg_at(&args, 4), &arg_at(&args, 5), &arg_at(&args, 6), &arg_at(&args, 7), &join_input(&input));
+  match entry.call(&req, now, timeout_ms()) {
+    Ok(outcome) => {
+      // 状態（実行回数・監査・承認要求）を保存できて初めて成功を報告する
+      save_entry(&entry, &args)?;
+      let mut out = List.new();
+      match outcome {
+        CallOutcome.Done(reply) => {
+          out.push(Out.Word("ok".clone()));
+          out.push(Out.Word("done".clone()));
+          out.push(Out.Num(reply.code));
+          out.push(Out.Body(reply.payload.clone()));
+        }
+        CallOutcome.Pending(id) => {
+          out.push(Out.Word("ok".clone()));
+          out.push(Out.Word("pending".clone()));
+          out.push(Out.Num(id));
+        }
+      }
+      return Ok(CliResult { code: 0, out: out });
+    }
+    Err(e) => {
+      // 実行を試みた後の失敗では、更新済みの実行回数と監査記録を保存してから拒否を返す
+      if attempted_exec(&e) {
+        save_entry(&entry, &args)?;
+      }
+      return Err(rejected(&reason_of(&e)));
+    }
+  }
+}
+
+fn cmd_call(args: &List<String>, input: &List<String>, now: Int) -> Result<CliResult, CliResult>
+  intent "call: 行為者として操作を依頼する。承認不要なら代行実行し、承認が要るなら承認要求として登録して番号を返す"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  if args.len() != 8 {
+    return Err(usage());
+  }
+  let lock = acquire_state_lock(&arg_at(&args, 1))?;
+  let res = cmd_call_locked(&args, &input, now);
+  release_state_lock(lock);
+  return res;
+}
+
+fn cmd_requests(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "requests: 承認要求の一覧を要約だけで返す（読み取りのみ）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if args.len() != 3 {
+    return Err(usage());
+  }
+  let entry = load_entry(&args)?;
+  let all = entry.requests();
+  let mut out = List.new();
+  out.push(Out.Word("ok".clone()));
+  out.push(Out.Num(all.len()));
+  let mut i = 0;
+  while i < all.len() {
+    match all.get(i) {
+      Some(r) => {
+        push_summary(&mut out, &r);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(CliResult { code: 0, out: out });
+}
+
+fn cmd_status(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "status: 承認要求 1 件の要約を返す（無ければ not_found）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if args.len() != 4 {
+    return Err(usage());
+  }
+  let id = arg_at(&args, 3).parse_int().map_err(|e| usage())?;
+  let entry = load_entry(&args)?;
+  let r = entry.request_status(id).ok_or(rejected(&"not_found"))?;
+  let mut out = List.new();
+  out.push(Out.Word("ok".clone()));
+  push_summary(&mut out, &r);
+  return Ok(CliResult { code: 0, out: out });
+}
+
+fn cmd_decide_locked(args: &List<String>, id: Int, approve: Bool, now: Int) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で decide の読み込み・決定・保存を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let mut entry = load_entry(&args)?;
+  let summary = entry.decide(id, &arg_at(&args, 5), approve, now).map_err(|e| rejected(&reason_of(&e)))?;
+  save_entry(&entry, &args)?;
+  let mut out = List.new();
+  out.push(Out.Word("ok".clone()));
+  push_summary(&mut out, &summary);
+  return Ok(CliResult { code: 0, out: out });
+}
+
+fn cmd_decide(args: &List<String>, now: Int) -> Result<CliResult, CliResult>
+  intent "decide: 承認者として許可（allow）または却下（reject）する。行為者本人は決定できない。決定は監査ログに記録される"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if args.len() != 6 {
+    return Err(usage());
+  }
+  let id = arg_at(&args, 3).parse_int().map_err(|e| usage())?;
+  let verdict = arg_at(&args, 4);
+  let mut approve = false;
+  if verdict == "allow" {
+    approve = true;
+  } else {
+    if verdict != "reject" {
+      return Err(usage());
+    }
+  }
+  let lock = acquire_state_lock(&arg_at(&args, 1))?;
+  let res = cmd_decide_locked(&args, id, approve, now);
+  release_state_lock(lock);
+  return res;
+}
+
+fn intact_word(b: Bool) -> String
+  intent "監査ログの完全性の語"
+  requires none
+  ensures none
+  effects none
+{
+  return match b {
+    true => "intact",
+    false => "broken",
+  };
+}
+
+fn cmd_audit(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "audit: 監査ログの完全性・件数だけを返す（ハッシュの値は出さない）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if args.len() != 3 {
+    return Err(usage());
+  }
+  let entry = load_entry(&args)?;
+  let s = entry.audit_summary();
+  let mut out = List.new();
+  out.push(Out.Word("ok".clone()));
+  out.push(Out.Num(s.gate_len));
+  out.push(Out.Word(intact_word(s.gate_intact)));
+  out.push(Out.Num(s.approval_len));
+  out.push(Out.Word(intact_word(s.approval_intact)));
+  let mut code = 0;
+  if !s.gate_intact || !s.approval_intact {
+    code = 1;
+  }
+  return Ok(CliResult { code: code, out: out });
+}
+
+pub fn needs_input(args: &List<String>) -> Bool
+  intent "このコマンドが標準入力（秘密・仕様・依頼の引数）を読むか"
+  requires none
+  ensures none
+  effects none
+{
+  let c = arg_at(&args, 0);
+  return c == "put" || c == "register" || c == "call";
+}
+
+fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliResult, CliResult>
+  intent "コマンド名で各コマンドへ振り分ける（未知のコマンドは使い方の誤り）"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let cmd = arg_at(&args, 0);
+  if cmd == "init" {
+    return cmd_init(&args);
+  }
+  if cmd == "put" {
+    return cmd_put(&args, &input);
+  }
+  if cmd == "register" {
+    return cmd_register(&args, &input);
+  }
+  if cmd == "call" {
+    return cmd_call(&args, &input, now);
+  }
+  if cmd == "requests" {
+    return cmd_requests(&args);
+  }
+  if cmd == "status" {
+    return cmd_status(&args);
+  }
+  if cmd == "decide" {
+    return cmd_decide(&args, now);
+  }
+  if cmd == "audit" {
+    return cmd_audit(&args);
+  }
+  return Err(usage());
+}
+
+pub fn run_cli(args: &List<String>, input: &List<String>, now: Int) -> CliResult
+  intent "コマンドを 1 つ実行して結果を返す（未知のコマンド・引数の過不足は使い方の誤り。失敗は閉じる）"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  return match dispatch(&args, &input, now) {
+    Ok(r) => r,
+    Err(r) => r,
+  };
+}

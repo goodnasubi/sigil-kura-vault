@@ -1,0 +1,1273 @@
+module tests.cli_k6b
+  targets server
+  trust none
+
+use kura.cli.CliResult;
+use kura.cli.Out;
+use kura.cli.needs_input;
+use kura.cli.run_cli;
+use kura.storage.read_bounded;
+
+// Kura K6b: ローカル CLI（kura/cli.sigil の run_cli）の試験。
+// 戻り値 0 = 全検査が通った。0 以外は最初に失敗した検査の番号。
+// 本物の秘密は使わず、ダミーの値とローカル（127.0.0.1）の受け口だけで一周する。
+
+fn secret_main() -> String
+  intent "試験用のダミー API キー。出力・状態ファイル・監査に現れてはならない"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-throwaway-key-K6B-1234567890";
+}
+
+fn arg_plain() -> String
+  intent "試験用のダミー依頼引数。状態ファイル・出力に平文で現れてはならない"
+  requires none
+  ensures none
+  effects none
+{
+  return "dummy-K6B-ARG-AAAA-0001";
+}
+
+fn s(x: &String) -> String
+  intent "文字列の複製"
+  requires none
+  ensures none
+  effects none
+{
+  return x.clone();
+}
+
+fn l1(a: &String) -> List<String>
+  intent "要素 1 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = List.new();
+  v.push(s(&a));
+  return v;
+}
+
+fn l2(a: &String, b: &String) -> List<String>
+  intent "要素 2 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l1(&a);
+  v.push(s(&b));
+  return v;
+}
+
+fn l3(a: &String, b: &String, c: &String) -> List<String>
+  intent "要素 3 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l2(&a, &b);
+  v.push(s(&c));
+  return v;
+}
+
+fn l4(a: &String, b: &String, c: &String, d: &String) -> List<String>
+  intent "要素 4 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l3(&a, &b, &c);
+  v.push(s(&d));
+  return v;
+}
+
+fn l5(a: &String, b: &String, c: &String, d: &String, e: &String) -> List<String>
+  intent "要素 5 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l4(&a, &b, &c, &d);
+  v.push(s(&e));
+  return v;
+}
+
+fn l6(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String) -> List<String>
+  intent "要素 6 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l5(&a, &b, &c, &d, &e);
+  v.push(s(&f));
+  return v;
+}
+
+fn l8(a: &String, b: &String, c: &String, d: &String, e: &String, f: &String, g: &String, h: &String) -> List<String>
+  intent "要素 8 つの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = l6(&a, &b, &c, &d, &e, &f);
+  v.push(s(&g));
+  v.push(s(&h));
+  return v;
+}
+
+fn none_in() -> List<String>
+  intent "標準入力なし"
+  requires none
+  ensures none
+  effects none
+{
+  return List.new();
+}
+
+fn word_is(r: &CliResult, i: Int, want: &String) -> Bool
+  intent "出力の i 番目が語 want か"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Word(w) => w == want.clone(),
+      Out.Num(n) => false,
+      Out.Body(b) => false,
+    },
+    None => false,
+  };
+}
+
+fn num_at(r: &CliResult, i: Int) -> Int
+  intent "出力の i 番目の数（数でなければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r.out.get(i) {
+    Some(o) => match o {
+      Out.Word(w) => -1,
+      Out.Num(n) => n,
+      Out.Body(b) => -1,
+    },
+    None => -1,
+  };
+}
+
+fn out_contains(r: &CliResult, needle: &Bytes) -> Bool
+  intent "出力のどこかに needle が含まれるか（語・本体のバイト列を見る）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < r.out.len() {
+    match r.out.get(i) {
+      Some(o) => {
+        match o {
+          Out.Word(w) => {
+            if contains_sub(&w.as_bytes(), &needle) {
+              return true;
+            }
+          }
+          Out.Num(n) => {}
+          Out.Body(b) => {
+            if contains_sub(&b, &needle) {
+              return true;
+            }
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn rej(r: &CliResult, reason: &String) -> Bool
+  intent "拒否（終了コード 1、語 rejected と理由の語）か"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 1 && r.out.len() == 2 && word_is(&r, 0, &"rejected") && word_is(&r, 1, &reason);
+}
+
+fn ok_word(r: &CliResult, second: &String) -> Bool
+  intent "成功（終了コード 0、先頭が ok、2 番目が second）か"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 0 && word_is(&r, 0, &"ok") && word_is(&r, 1, &second);
+}
+
+fn is_usage(r: &CliResult) -> Bool
+  intent "使い方の誤り（終了コード 2、語 usage）か"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 2 && r.out.len() == 1 && word_is(&r, 0, &"usage");
+}
+
+fn read_file(p: &String) -> Bytes
+  intent "状態ファイルのバイト列（読めなければ空）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  return match read_bounded(&Path.new(&p)) {
+    Ok(b) => b,
+    Err(e) => Bytes.new(),
+  };
+}
+
+fn join_path(dir: &String, name: &String) -> String
+  intent "dir/name のパス文字列"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = dir.as_bytes();
+  b.push(47);
+  b.extend(&name.as_bytes());
+  return b.to_string_utf8().unwrap_or("/");
+}
+
+fn key_bytes(seed: Int, n: Int) -> Bytes
+  intent "試験用の鍵ファイルの中身（n バイト。本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(i + seed);
+    i = i + 1;
+  }
+  return b;
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn decimal_bytes(n: Int) -> Bytes
+  intent "非負整数を 10 進 ASCII バイト列にする"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  if n == 0 {
+    out.push(48);
+    return out;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out;
+}
+
+fn host_port(port: Int) -> String
+  intent "127.0.0.1:<port> の宛先文字列を作る"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects none
+{
+  let mut b = "127.0.0.1:".as_bytes();
+  b.extend(&decimal_bytes(port));
+  return b.to_string_utf8().unwrap_or("127.0.0.1:1");
+}
+
+fn http_200(body: &Bytes) -> Bytes
+  intent "HTTP/1.1 200 OK の応答バイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "HTTP/1.1 200 OK\r\nContent-Length: ".as_bytes();
+  out.extend(&decimal_bytes(body.byte_len()));
+  out.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  out.extend(&body);
+  return out;
+}
+
+fn file_mode_of(p: &Path) -> Result<Int, Int>
+  intent "ファイルの権限ビットを取得する"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(true).write(false).follow_symlinks(false);
+  let f = opts.open(&p).map_err(|e| 900)?;
+  match f.mode() {
+    Ok(v) => {
+      let u = f.close().map_err(|e| 902)?;
+      return Ok(v);
+    }
+    Err(e) => {
+      let u = f.close();
+      return Err(901);
+    }
+  }
+}
+
+fn write_bytes(p: &Path, data: &Bytes) -> Result<Bool, Int>
+  intent "試験用に生のバイト列をファイルへ書く"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = OpenOptions.new().read(false).write(true).create_new(true).follow_symlinks(false);
+  let mut f = opts.open(&p).map_err(|e| 920)?;
+  f.write_all(&data).map_err(|e| 921)?;
+  f.close().map_err(|e| 922)?;
+  return Ok(true);
+}
+
+fn serve_local(port_out: &Atomic<Int>, hits: &Atomic<Int>, stop: &Atomic<Int>, slow_in: &Atomic<Int>, slow_release: &Atomic<Int>) -> Int
+  intent "試験用のローカル HTTP 受け口。応答に秘密を反射する（検閲の確認用）。/v1/pay には固定の応答を返し、/v1/slow は解放まで待つ"
+  requires none
+  ensures none
+  effects net.server, task.share, task.suspend
+{
+  match net.listen(&"127.0.0.1", 0, 16) {
+    Ok(listener) => {
+      port_out.store(listener.local_port());
+      let echo_body = "ok:key=dummy-throwaway-key-K6B-1234567890;other=dummy-other-secret-K6B-ABCDE".as_bytes();
+      let mut served = 0;
+      while served < 32 {
+        match listener.accept() {
+          Ok(stream) => {
+            if stop.load() != 0 {
+              let _ = stream.shutdown();
+              return served;
+            }
+            hits.store(hits.load() + 1);
+            served = served + 1;
+            match stream.read(4096) {
+              Ok(req) => {
+                if contains_sub(&req, &"POST /v1/pay ".as_bytes()) {
+                  let _ = stream.write_all(&http_200(&"pay-done".as_bytes()));
+                  let _ = stream.shutdown();
+                } else {
+                  if contains_sub(&req, &"GET /v1/bad ".as_bytes()) {
+                    let _ = stream.write_all(&"not-http-response\r\n".as_bytes());
+                    let _ = stream.shutdown();
+                  } else {
+                    if contains_sub(&req, &"GET /v1/slow ".as_bytes()) {
+                      slow_in.store(1);
+                      while slow_release.load() == 0 {
+                        task.yield();
+                      }
+                      let _ = stream.write_all(&http_200(&"slow-done".as_bytes()));
+                      let _ = stream.shutdown();
+                    } else {
+                      let _ = stream.write_all(&http_200(&echo_body));
+                      let _ = stream.shutdown();
+                    }
+                  }
+                }
+              }
+              Err(e) => {
+                let _ = stream.shutdown();
+              }
+            }
+          }
+          Err(e) => {
+            return served;
+          }
+        }
+      }
+      return served;
+    }
+    Err(e) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn wake_stop(port: Int, stop: &Atomic<Int>)
+  intent "ローカル受け口の停止フラグを立てて 1 回接続し、accept から抜けさせる"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects net.client, task.share, task.suspend
+{
+  stop.store(1);
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c) => {}
+    Err(e) => {}
+  }
+}
+
+fn snap(p: &String) -> Bytes
+  intent "状態ファイルの現在のバイト列"
+  requires none
+  ensures none
+  effects fs.read
+{
+  return read_file(&p);
+}
+
+fn is_rej_any(r: &CliResult) -> Bool
+  intent "理由を問わず拒否（終了コード 1、先頭が rejected）か"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 1 && word_is(&r, 0, &"rejected");
+}
+
+fn leaks(r: &CliResult) -> Bool
+  intent "出力に秘密・依頼の引数・状態ファイルの経路が現れるか"
+  requires none
+  ensures none
+  effects none
+{
+  return out_contains(&r, &secret_main().as_bytes()) || out_contains(&r, &"dummy-other-secret-K6B-ABCDE".as_bytes()) || out_contains(&r, &arg_plain().as_bytes()) || out_contains(&r, &"/state".as_bytes());
+}
+
+fn ok_plain(r: &CliResult) -> Bool
+  intent "語 ok だけの成功（終了コード 0）か"
+  requires none
+  ensures none
+  effects none
+{
+  return r.code == 0 && r.out.len() == 1 && word_is(&r, 0, &"ok");
+}
+
+fn spec_lines(name: &String, target: &String, method: &String, path: &String, max: &String, needs: &String) -> List<String>
+  intent "register 用の標準入力 8 行（名前・版・宛先・メソッド・パス・秘密名・上限・承認要否）"
+  requires none
+  ensures none
+  effects none
+{
+  return l8(&name, &"1", &target, &method, &path, &"api/demo", &max, &needs);
+}
+
+fn t_missing_state(kek: &String, st: &String, target: &String) -> Result<Bool, Int>
+  intent "状態ファイルが無いとき、init 以外は理由つきで拒否し、ファイルを作らない"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  let one = l1(&secret_main());
+  if !rej(&run_cli(&l3(&"requests", &st, &kek), &nothing, 1000), &"io") {
+    return Err(1);
+  }
+  if !rej(&run_cli(&l3(&"audit", &st, &kek), &nothing, 1000), &"io") {
+    return Err(2);
+  }
+  if !rej(&run_cli(&l4(&"status", &st, &kek, &"1"), &nothing, 1000), &"io") {
+    return Err(3);
+  }
+  if !rej(&run_cli(&l6(&"decide", &st, &kek, &"1", &"allow", &"alice"), &nothing, 1000), &"io") {
+    return Err(4);
+  }
+  if !rej(&run_cli(&l4(&"put", &st, &kek, &"api/demo"), &one, 1000), &"io") {
+    return Err(5);
+  }
+  if !rej(&run_cli(&l3(&"register", &st, &kek), &spec_lines(&"op", &target, &"GET", &"/v1/status", &"1", &"no"), 1000), &"io") {
+    return Err(6);
+  }
+  if !rej(&run_cli(&l8(&"call", &st, &kek, &"agent-1", &"op", &target, &"GET", &"/v1/status"), &nothing, 1000), &"io") {
+    return Err(7);
+  }
+  if snap(&st).byte_len() != 0 {
+    return Err(8);
+  }
+  return Ok(true);
+}
+
+fn t_init(dir: &String, kek: &String, kek_short: &String, st: &String) -> Result<Bool, Int>
+  intent "init: 新規作成だけを許し、上書き・不正な鍵・不正な有効期間・書けない場所を拒否する。状態ファイルは 0600"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  if !rej(&run_cli(&l4(&"init", &st, &kek_short, &"3600"), &nothing, 1000), &"bad_key_file") {
+    return Err(10);
+  }
+  if !rej(&run_cli(&l4(&"init", &st, &join_path(&dir, &"no-such-key"), &"3600"), &nothing, 1000), &"bad_key_file") {
+    return Err(11);
+  }
+  if !rej(&run_cli(&l4(&"init", &st, &kek, &"0"), &nothing, 1000), &"bad_request") {
+    return Err(12);
+  }
+  if !is_usage(&run_cli(&l4(&"init", &st, &kek, &"abc"), &nothing, 1000)) {
+    return Err(13);
+  }
+  if !is_usage(&run_cli(&l3(&"init", &st, &kek), &nothing, 1000)) {
+    return Err(14);
+  }
+  if !rej(&run_cli(&l4(&"init", &join_path(&dir, &"no-such-dir/state"), &kek, &"3600"), &nothing, 1000), &"io") {
+    return Err(15);
+  }
+  if snap(&st).byte_len() != 0 {
+    return Err(16);
+  }
+  if !ok_plain(&run_cli(&l4(&"init", &st, &kek, &"3600"), &nothing, 1000)) {
+    return Err(17);
+  }
+  let mode = file_mode_of(&Path.new(&st))?;
+  if (mode & 511) != 384 {
+    return Err(18);
+  }
+  let before = snap(&st);
+  if before.byte_len() == 0 {
+    return Err(19);
+  }
+  // 既にある状態ファイルは上書きしない
+  if !rej(&run_cli(&l4(&"init", &st, &kek, &"3600"), &nothing, 1000), &"already_exists") {
+    return Err(20);
+  }
+  if snap(&st) != before {
+    return Err(21);
+  }
+  return Ok(true);
+}
+
+fn t_put_register(kek: &String, st: &String, target: &String) -> Result<Bool, Int>
+  intent "put（標準入力・書き込みのみ）と register（標準入力の仕様）。読み出しコマンドは無い"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  let before0 = snap(&st);
+  // 引数・入力の過不足は使い方の誤り（状態は変わらない）
+  if !is_usage(&run_cli(&l4(&"put", &st, &kek, &"api/demo"), &nothing, 1000)) {
+    return Err(30);
+  }
+  if !is_usage(&run_cli(&l4(&"put", &st, &kek, &"api/demo"), &l2(&secret_main(), &"extra"), 1000)) {
+    return Err(31);
+  }
+  if !is_usage(&run_cli(&l3(&"put", &st, &kek), &l1(&secret_main()), 1000)) {
+    return Err(32);
+  }
+  if snap(&st) != before0 {
+    return Err(33);
+  }
+  // 秘密は標準入力で渡す。引数列には値が現れない
+  let args = l4(&"put", &st, &kek, &"api/demo");
+  let mut k = 0;
+  while k < args.len() {
+    match args.get(k) {
+      Some(v) => {
+        if v == secret_main() {
+          return Err(34);
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  let r1 = run_cli(&args, &l1(&secret_main()), 1000);
+  if !ok_plain(&r1) || leaks(&r1) {
+    return Err(35);
+  }
+  let r2 = run_cli(&l4(&"put", &st, &kek, &"api/other"), &l1(&"dummy-other-secret-K6B-ABCDE"), 1000);
+  if !ok_plain(&r2) {
+    return Err(36);
+  }
+  // 値を読み出すコマンドは無い（どの名前でも使い方の誤り）
+  let before = snap(&st);
+  let names = l6(&"get", &"read", &"show", &"export", &"dump", &"cat");
+  let mut i = 0;
+  while i < names.len() {
+    let c = match names.get(i) {
+      Some(v) => v.clone(),
+      None => "".clone(),
+    };
+    let rr = run_cli(&l4(&c, &st, &kek, &"api/demo"), &nothing, 1000);
+    if !is_usage(&rr) {
+      return Err(37);
+    }
+    i = i + 1;
+  }
+  if snap(&st) != before {
+    return Err(38);
+  }
+  // 保存済みの状態ファイルに秘密の平文が無い
+  if contains_sub(&before, &secret_main().as_bytes()) || contains_sub(&before, &"dummy-other-secret-K6B-ABCDE".as_bytes()) {
+    return Err(39);
+  }
+  // 仕様の登録
+  let open_spec = spec_lines(&"read_status", &target, &"GET", &"/v1/status", &"2", &"no");
+  let appr_spec = spec_lines(&"deploy", &target, &"POST", &"/v1/pay", &"5", &"yes");
+  if !ok_plain(&run_cli(&l3(&"register", &st, &kek), &open_spec, 1000)) {
+    return Err(40);
+  }
+  if !ok_plain(&run_cli(&l3(&"register", &st, &kek), &appr_spec, 1000)) {
+    return Err(41);
+  }
+  let before_dup = snap(&st);
+  if !is_rej_any(&run_cli(&l3(&"register", &st, &kek), &open_spec, 1000)) {
+    return Err(42);
+  }
+  if !rej(&run_cli(&l3(&"register", &st, &kek), &spec_lines(&"x1", &target, &"GET", &"/v1/status", &"2", &"maybe"), 1000), &"bad_spec") {
+    return Err(43);
+  }
+  if !rej(&run_cli(&l3(&"register", &st, &kek), &l8(&"x2", &"v", &target, &"GET", &"/v1/status", &"api/demo", &"2", &"no"), 1000), &"bad_spec") {
+    return Err(44);
+  }
+  if !rej(&run_cli(&l3(&"register", &st, &kek), &spec_lines(&"", &target, &"GET", &"/v1/status", &"2", &"no"), 1000), &"bad_spec") {
+    return Err(45);
+  }
+  if !is_usage(&run_cli(&l3(&"register", &st, &kek), &l2(&"only", &"two"), 1000)) {
+    return Err(46);
+  }
+  if snap(&st) != before_dup {
+    return Err(47);
+  }
+  return Ok(true);
+}
+
+fn t_call(kek: &String, st: &String, target: &String, hits: &Atomic<Int>) -> Result<Bool, Int>
+  intent "call: 承認不要は代行実行して検閲済みの応答、承認が要る操作は承認要求。拒否では状態もネットワークも動かない"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let nothing = none_in();
+  let h0 = hits.load();
+  let r1 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"read_status", &target, &"GET", &"/v1/status"), &nothing, 1000);
+  if r1.code != 0 || !word_is(&r1, 0, &"ok") || !word_is(&r1, 1, &"done") || num_at(&r1, 2) != 200 {
+    return Err(60);
+  }
+  if hits.load() != h0 + 1 {
+    return Err(61);
+  }
+  // 応答に反射された秘密は検閲で伏せられている
+  if out_contains(&r1, &secret_main().as_bytes()) || out_contains(&r1, &"dummy-other-secret-K6B-ABCDE".as_bytes()) {
+    return Err(62);
+  }
+  if !out_contains(&r1, &"ok:key=".as_bytes()) {
+    return Err(63);
+  }
+  let r2 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"read_status", &target, &"GET", &"/v1/status"), &nothing, 1001);
+  if r2.code != 0 || hits.load() != h0 + 2 {
+    return Err(64);
+  }
+  // 上限（2 回）を超えたら拒否。ネットワークへ出ず、状態も変わらない
+  let before = snap(&st);
+  let r3 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"read_status", &target, &"GET", &"/v1/status"), &nothing, 1002);
+  if !rej(&r3, &"over_limit") || hits.load() != h0 + 2 || snap(&st) != before {
+    return Err(65);
+  }
+  // 不明な操作・宛先の不一致
+  let r4 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"no_such_op", &target, &"GET", &"/v1/status"), &nothing, 1003);
+  if !rej(&r4, &"unknown_op") || hits.load() != h0 + 2 || snap(&st) != before {
+    return Err(66);
+  }
+  let r5 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"read_status", &"127.0.0.1:1", &"GET", &"/v1/status"), &nothing, 1004);
+  if is_rej_any(&r5) == false || hits.load() != h0 + 2 || snap(&st) != before {
+    return Err(67);
+  }
+  let r6 = run_cli(&l8(&"call", &st, &kek, &"agent-1", &"read_status", &target, &"GET", &"/v1/other"), &nothing, 1005);
+  if is_rej_any(&r6) == false || hits.load() != h0 + 2 || snap(&st) != before {
+    return Err(68);
+  }
+  // 引数の過不足
+  if !is_usage(&run_cli(&l6(&"call", &st, &kek, &"agent-1", &"read_status", &target), &nothing, 1006)) {
+    return Err(69);
+  }
+  if leaks(&r3) || leaks(&r4) || leaks(&r5) || leaks(&r6) {
+    return Err(70);
+  }
+  return Ok(true);
+}
+
+fn t_approval(kek: &String, st: &String, target: &String, hits: &Atomic<Int>) -> Result<Bool, Int>
+  intent "承認が要る操作: 承認要求として登録（実行しない）→ 一覧・状況は要約だけ → 行為者本人は決定できない → 承認者の許可・却下（トークンは別の起動へ持ち越さない）"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let nothing = none_in();
+  let h0 = hits.load();
+  let call_args = l8(&"call", &st, &kek, &"agent-1", &"deploy", &target, &"POST", &"/v1/pay");
+  let req_args = l1(&arg_plain());
+  let p1 = run_cli(&call_args, &req_args, 2000);
+  if p1.code != 0 || !word_is(&p1, 0, &"ok") || !word_is(&p1, 1, &"pending") || num_at(&p1, 2) != 1 {
+    return Err(80);
+  }
+  if hits.load() != h0 {
+    return Err(81);
+  }
+  // 同じ内容の待ちがあれば再登録しない
+  let p2 = run_cli(&call_args, &req_args, 2001);
+  if num_at(&p2, 2) != 1 || hits.load() != h0 {
+    return Err(82);
+  }
+  // 状態ファイルに依頼の引数の平文は無い
+  if contains_sub(&snap(&st), &arg_plain().as_bytes()) {
+    return Err(83);
+  }
+  let lst = run_cli(&l3(&"requests", &st, &kek), &nothing, 2002);
+  if lst.code != 0 || !word_is(&lst, 0, &"ok") || num_at(&lst, 1) != 1 || num_at(&lst, 2) != 1 {
+    return Err(84);
+  }
+  if !word_is(&lst, 3, &"agent-1") || !word_is(&lst, 4, &"deploy") || !word_is(&lst, 6, &"pending") {
+    return Err(85);
+  }
+  if leaks(&lst) {
+    return Err(86);
+  }
+  let stt = run_cli(&l4(&"status", &st, &kek, &"1"), &nothing, 2002);
+  if stt.code != 0 || num_at(&stt, 1) != 1 || !word_is(&stt, 5, &"pending") || leaks(&stt) {
+    return Err(87);
+  }
+  if !rej(&run_cli(&l4(&"status", &st, &kek, &"99"), &nothing, 2002), &"not_found") {
+    return Err(88);
+  }
+  if !is_usage(&run_cli(&l4(&"status", &st, &kek, &"x"), &nothing, 2002)) {
+    return Err(89);
+  }
+  // 承認前は実行されない
+  let a0 = run_cli(&l3(&"audit", &st, &kek), &nothing, 2003);
+  let appr_before = num_at(&a0, 3);
+  if a0.code != 0 || !word_is(&a0, 2, &"intact") || !word_is(&a0, 4, &"intact") {
+    return Err(90);
+  }
+  // 行為者本人は決定できない。不明な要求・不正な語・引数の過不足
+  let before = snap(&st);
+  if !rej(&run_cli(&l6(&"decide", &st, &kek, &"1", &"allow", &"agent-1"), &nothing, 2004), &"self_approval") {
+    return Err(91);
+  }
+  if !rej(&run_cli(&l6(&"decide", &st, &kek, &"99", &"allow", &"alice"), &nothing, 2004), &"not_found") {
+    return Err(92);
+  }
+  if !is_usage(&run_cli(&l6(&"decide", &st, &kek, &"1", &"maybe", &"alice"), &nothing, 2004)) {
+    return Err(93);
+  }
+  if !is_usage(&run_cli(&l6(&"decide", &st, &kek, &"x", &"allow", &"alice"), &nothing, 2004)) {
+    return Err(94);
+  }
+  if !is_usage(&run_cli(&l5(&"decide", &st, &kek, &"1", &"allow"), &nothing, 2004)) {
+    return Err(95);
+  }
+  if snap(&st) != before || hits.load() != h0 {
+    return Err(96);
+  }
+  // 承認者の許可。決定は承認の監査ログへ追記される
+  let d1 = run_cli(&l6(&"decide", &st, &kek, &"1", &"allow", &"alice"), &nothing, 2005);
+  if d1.code != 0 || !word_is(&d1, 0, &"ok") || !word_is(&d1, 5, &"approved") || !word_is(&d1, 6, &"alice") || leaks(&d1) {
+    return Err(97);
+  }
+  let a1 = run_cli(&l3(&"audit", &st, &kek), &nothing, 2006);
+  if num_at(&a1, 3) != appr_before + 1 {
+    return Err(98);
+  }
+  // 再決定はできない
+  let before_re = snap(&st);
+  if !rej(&run_cli(&l6(&"decide", &st, &kek, &"1", &"allow", &"alice"), &nothing, 2007), &"already_decided") {
+    return Err(99);
+  }
+  if !rej(&run_cli(&l6(&"decide", &st, &kek, &"1", &"reject", &"bob"), &nothing, 2007), &"already_decided") {
+    return Err(100);
+  }
+  if snap(&st) != before_re {
+    return Err(101);
+  }
+  // 承認トークンは像に含めない（K5b）ので、別の起動では承認済みの要求を実行に使えない。失敗は閉じ、新しい承認要求になる（実行されない）
+  let e1 = run_cli(&call_args, &req_args, 2008);
+  if e1.code != 0 || !word_is(&e1, 1, &"pending") || num_at(&e1, 2) != 2 || hits.load() != h0 {
+    return Err(102);
+  }
+  if !out_contains(&e1, &"pay-done".as_bytes()) == false {
+    return Err(103);
+  }
+  let e2 = run_cli(&call_args, &req_args, 2009);
+  if !word_is(&e2, 1, &"pending") || num_at(&e2, 2) != 2 || hits.load() != h0 {
+    return Err(104);
+  }
+  // 却下
+  let d2 = run_cli(&l6(&"decide", &st, &kek, &"2", &"reject", &"bob"), &nothing, 2010);
+  if d2.code != 0 || !word_is(&d2, 5, &"rejected") {
+    return Err(105);
+  }
+  if contains_sub(&snap(&st), &arg_plain().as_bytes()) || contains_sub(&snap(&st), &secret_main().as_bytes()) {
+    return Err(106);
+  }
+  return Ok(true);
+}
+
+fn t_expiry(dir: &String, kek: &String, target: &String) -> Result<Bool, Int>
+  intent "期限切れの承認要求は許可できない（状態は変わらない）"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  let st2 = join_path(&dir, &"state2");
+  if !ok_plain(&run_cli(&l4(&"init", &st2, &kek, &"60"), &nothing, 3000)) {
+    return Err(110);
+  }
+  if !ok_plain(&run_cli(&l4(&"put", &st2, &kek, &"api/demo"), &l1(&secret_main()), 3000)) {
+    return Err(111);
+  }
+  if !ok_plain(&run_cli(&l3(&"register", &st2, &kek), &spec_lines(&"deploy", &target, &"POST", &"/v1/pay", &"5", &"yes"), 3000)) {
+    return Err(112);
+  }
+  let p = run_cli(&l8(&"call", &st2, &kek, &"agent-1", &"deploy", &target, &"POST", &"/v1/pay"), &l1(&arg_plain()), 3001);
+  if num_at(&p, 2) != 1 {
+    return Err(113);
+  }
+  let before = snap(&st2);
+  if !rej(&run_cli(&l6(&"decide", &st2, &kek, &"1", &"allow", &"alice"), &nothing, 3100), &"expired") {
+    return Err(114);
+  }
+  if snap(&st2) != before {
+    return Err(115);
+  }
+  return Ok(true);
+}
+
+fn t_broken(dir: &String, kek: &String, wrong_kek: &String, st: &String) -> Result<Bool, Int>
+  intent "壊れた・切り詰められた状態ファイル・誤った鍵は、どのコマンドも理由つきで拒否し、ファイルを変えない（空の状態にはしない）"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  let img = snap(&st);
+  if img.byte_len() < 64 {
+    return Err(120);
+  }
+  // 誤った鍵
+  let before = snap(&st);
+  if !rej(&run_cli(&l3(&"requests", &st, &wrong_kek), &nothing, 4000), &"bad_state_file") {
+    return Err(121);
+  }
+  if !rej(&run_cli(&l4(&"put", &st, &wrong_kek, &"api/demo"), &l1(&secret_main()), 4000), &"bad_state_file") {
+    return Err(122);
+  }
+  if snap(&st) != before {
+    return Err(123);
+  }
+  // 切り詰め・1 バイト改変
+  let mut c = 0;
+  while c < 6 {
+    let name = match c {
+      0 => "broken0",
+      1 => "broken1",
+      2 => "broken2",
+      3 => "broken3",
+      4 => "broken4",
+      _ => "broken5",
+    };
+    let p = join_path(&dir, &name);
+    let mut bad = img.clone();
+    if c == 0 {
+      match img.slice(0, img.byte_len() - 1) {
+        Ok(t) => {
+          bad = t;
+        }
+        Err(e) => {
+          return Err(124);
+        }
+      }
+    }
+    if c == 1 {
+      let v = bad.get(0).unwrap_or(0);
+      bad.set(0, (v + 1) % 256);
+    }
+    if c == 2 {
+      match img.slice(0, img.byte_len() / 2) {
+        Ok(t) => {
+          bad = t;
+        }
+        Err(e) => {
+          return Err(124);
+        }
+      }
+    }
+    if c == 3 {
+      bad.push(0);
+    }
+    if c == 4 {
+      bad = Bytes.new();
+    }
+    if c == 5 {
+      let last = img.byte_len() - 1;
+      let v = bad.get(last).unwrap_or(0);
+      bad.set(last, (v + 1) % 256);
+    }
+    let w = write_bytes(&Path.new(&p), &bad)?;
+    let r_req = run_cli(&l3(&"requests", &p, &kek), &nothing, 4000);
+    let r_aud = run_cli(&l3(&"audit", &p, &kek), &nothing, 4000);
+    let r_put = run_cli(&l4(&"put", &p, &kek, &"api/new"), &l1(&"dummy-new"), 4000);
+    let r_dec = run_cli(&l6(&"decide", &p, &kek, &"1", &"allow", &"alice"), &nothing, 4000);
+    if !is_rej_any(&r_req) || !is_rej_any(&r_aud) || !is_rej_any(&r_put) || !is_rej_any(&r_dec) {
+      return Err(125);
+    }
+    if snap(&p) != bad {
+      return Err(126);
+    }
+    if leaks(&r_req) || leaks(&r_put) {
+      return Err(127);
+    }
+    c = c + 1;
+  }
+  return Ok(true);
+}
+
+fn t_usage(kek: &String, st: &String) -> Result<Bool, Int>
+  intent "未知のコマンド・引数の過不足は使い方の誤り（終了コード 2）で、状態は変わらない"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  let before = snap(&st);
+  if !is_usage(&run_cli(&List.new(), &nothing, 5000)) {
+    return Err(130);
+  }
+  if !is_usage(&run_cli(&l1(&"bogus"), &nothing, 5000)) {
+    return Err(131);
+  }
+  if !is_usage(&run_cli(&l4(&"requests", &st, &kek, &"extra"), &nothing, 5000)) {
+    return Err(132);
+  }
+  if !is_usage(&run_cli(&l4(&"audit", &st, &kek, &"extra"), &nothing, 5000)) {
+    return Err(133);
+  }
+  if !is_usage(&run_cli(&l2(&"requests", &st), &nothing, 5000)) {
+    return Err(134);
+  }
+  if !is_usage(&run_cli(&l3(&"status", &st, &kek), &nothing, 5000)) {
+    return Err(135);
+  }
+  if snap(&st) != before {
+    return Err(136);
+  }
+  // 標準入力を読むのは put / register / call だけ
+  if !needs_input(&l1(&"put")) || !needs_input(&l1(&"register")) || !needs_input(&l1(&"call")) {
+    return Err(137);
+  }
+  if needs_input(&l1(&"init")) || needs_input(&l1(&"requests")) || needs_input(&l1(&"status")) || needs_input(&l1(&"decide")) || needs_input(&l1(&"audit")) || needs_input(&l1(&"bogus")) {
+    return Err(138);
+  }
+  return Ok(true);
+}
+
+fn t_final(kek: &String, st: &String) -> Result<Bool, Int>
+  intent "監査の完全性・状態ファイルの権限と非漏えい"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  let a = run_cli(&l3(&"audit", &st, &kek), &nothing, 6000);
+  if a.code != 0 || !word_is(&a, 0, &"ok") || !word_is(&a, 2, &"intact") || !word_is(&a, 4, &"intact") || num_at(&a, 1) < 1 || num_at(&a, 3) < 1 {
+    return Err(140);
+  }
+  let mode = file_mode_of(&Path.new(&st))?;
+  if (mode & 511) != 384 {
+    return Err(141);
+  }
+  let img = snap(&st);
+  if contains_sub(&img, &secret_main().as_bytes()) || contains_sub(&img, &"dummy-other-secret-K6B-ABCDE".as_bytes()) || contains_sub(&img, &arg_plain().as_bytes()) {
+    return Err(142);
+  }
+  return Ok(true);
+}
+
+fn t_init_unreadable(dir: &String, kek: &String) -> Result<Bool, Int>
+  intent "読み取り権限の無い既存ファイルに対し、init が不存在と誤認して上書きせず拒否する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task.spawn, task.suspend
+{
+  let nothing = none_in();
+  let p = join_path(&dir, &"unreadable_state");
+  let path = Path.new(&p);
+  let sentinel = "existing-protected-state".as_bytes();
+  let opts = OpenOptions.new().read(false).write(true).create_new(true).follow_symlinks(false);
+  let mut f = opts.open(&path).map_err(|e| 150)?;
+  f.write_all(&sentinel).map_err(|e| 151)?;
+  f.set_mode(0).map_err(|e| 152)?;
+  let r = run_cli(&l4(&"init", &p, &kek, &"3600"), &nothing, 1000);
+  if !rej(&r, &"io") {
+    let _ = f.set_mode(384);
+    let _ = f.close();
+    return Err(153);
+  }
+  // rename で 0600 の新規ファイルへ差し替えられていないことを確認する
+  match file_mode_of(&path) {
+    Ok(m) => {
+      let _ = f.set_mode(384);
+      let _ = f.close();
+      return Err(154);
+    }
+    Err(e) => {}
+  }
+  f.set_mode(384).map_err(|e| 155)?;
+  f.close().map_err(|e| 156)?;
+  if snap(&p) != sentinel {
+    return Err(157);
+  }
+  return Ok(true);
+}
+
+fn t_call_exec_error(dir: &String, kek: &String, target: &String, hits: &Atomic<Int>) -> Result<Bool, Int>
+  intent "HTTP 実行を試みた後の失敗（不正応答・接続失敗）でも実行回数と監査記録が保存される"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let nothing = none_in();
+  let st3 = join_path(&dir, &"state_exec_err");
+  if !ok_plain(&run_cli(&l4(&"init", &st3, &kek, &"3600"), &nothing, 3500)) {
+    return Err(160);
+  }
+  if !ok_plain(&run_cli(&l4(&"put", &st3, &kek, &"api/demo"), &l1(&secret_main()), 3500)) {
+    return Err(161);
+  }
+  if !ok_plain(&run_cli(&l3(&"register", &st3, &kek), &spec_lines(&"bad_op", &target, &"GET", &"/v1/bad", &"1", &"no"), 3500)) {
+    return Err(162);
+  }
+  if !ok_plain(&run_cli(&l3(&"register", &st3, &kek), &spec_lines(&"dead_op", &"127.0.0.1:1", &"GET", &"/v1/status", &"1", &"no"), 3500)) {
+    return Err(163);
+  }
+  let a0 = run_cli(&l3(&"audit", &st3, &kek), &nothing, 3500);
+  if a0.code != 0 || num_at(&a0, 1) != 0 {
+    return Err(164);
+  }
+  // 1. 不正な HTTP 応答: 要求送信後に bad_response で拒否されるが、実行回数と監査（実行前＋失敗結果の 2 件）が保存される
+  let h0 = hits.load();
+  let r_bad = run_cli(&l8(&"call", &st3, &kek, &"agent-1", &"bad_op", &target, &"GET", &"/v1/bad"), &nothing, 3501);
+  if !rej(&r_bad, &"bad_response") || hits.load() != h0 + 1 {
+    return Err(165);
+  }
+  let a1 = run_cli(&l3(&"audit", &st3, &kek), &nothing, 3502);
+  if a1.code != 0 || num_at(&a1, 1) != 2 || !word_is(&a1, 2, &"intact") {
+    return Err(166);
+  }
+  // 実行回数が保存されているため、上限 1 回の 2 回目はネットワークへ出ず over_limit で拒否される
+  let before_over = snap(&st3);
+  let r_over = run_cli(&l8(&"call", &st3, &kek, &"agent-1", &"bad_op", &target, &"GET", &"/v1/bad"), &nothing, 3503);
+  if !rej(&r_over, &"over_limit") || hits.load() != h0 + 1 || snap(&st3) != before_over {
+    return Err(167);
+  }
+  // 2. 接続失敗: connect_failed でも実行回数と監査（+2 件）が保存され、2 回目は over_limit になる
+  let r_conn = run_cli(&l8(&"call", &st3, &kek, &"agent-1", &"dead_op", &"127.0.0.1:1", &"GET", &"/v1/status"), &nothing, 3504);
+  if !rej(&r_conn, &"connect_failed") {
+    return Err(168);
+  }
+  let a2 = run_cli(&l3(&"audit", &st3, &kek), &nothing, 3505);
+  if a2.code != 0 || num_at(&a2, 1) != 4 || !word_is(&a2, 2, &"intact") {
+    return Err(169);
+  }
+  let before_over2 = snap(&st3);
+  let r_over2 = run_cli(&l8(&"call", &st3, &kek, &"agent-1", &"dead_op", &"127.0.0.1:1", &"GET", &"/v1/status"), &nothing, 3506);
+  if !rej(&r_over2, &"over_limit") || snap(&st3) != before_over2 {
+    return Err(170);
+  }
+  return Ok(true);
+}
+
+fn t_lock_exclusion(dir: &String, kek: &String, target: &String, hits: &Atomic<Int>, slow_in: &Atomic<Int>, slow_release: &Atomic<Int>) -> Result<Bool, Int>
+  intent "起動間の排他ロック: ロック保持中は更新系・call が busy で拒否され、HTTP 実行中の同時 call でも上限 1 回を超えず回数と監査が失われない"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let nothing = none_in();
+  let st4 = join_path(&dir, &"state_lock_test");
+  let lock_file = join_path(&dir, &".state_lock_test.lock");
+  if !ok_plain(&run_cli(&l4(&"init", &st4, &kek, &"3600"), &nothing, 3600)) {
+    return Err(180);
+  }
+  if !ok_plain(&run_cli(&l4(&"put", &st4, &kek, &"api/demo"), &l1(&secret_main()), 3600)) {
+    return Err(181);
+  }
+  if !ok_plain(&run_cli(&l3(&"register", &st4, &kek), &spec_lines(&"slow_op", &target, &"GET", &"/v1/slow", &"1", &"no"), 3600)) {
+    return Err(182);
+  }
+  let lock_mode = file_mode_of(&Path.new(&lock_file))?;
+  if (lock_mode & 511) != 384 {
+    return Err(183);
+  }
+  // 1. 外部から排他ロックを保持した状態では、更新系コマンドと call が busy で拒否され、状態もネットワークも動かない
+  let before = snap(&st4);
+  let h0 = hits.load();
+  let lopts = OpenOptions.new().read(true).write(true).create(true).follow_symlinks(false);
+  let held = lopts.open(&Path.new(&lock_file)).map_err(|e| 184)?;
+  match held.try_lock_exclusive() {
+    Ok(ok_lock) => {
+      if !ok_lock {
+        let _ = held.close();
+        return Err(185);
+      }
+    }
+    Err(e) => {
+      let _ = held.close();
+      return Err(186);
+    }
+  }
+  let r_init = run_cli(&l4(&"init", &st4, &kek, &"3600"), &nothing, 3601);
+  let r_put = run_cli(&l4(&"put", &st4, &kek, &"api/other"), &l1(&"dummy-val"), 3601);
+  let r_reg = run_cli(&l3(&"register", &st4, &kek), &spec_lines(&"op2", &target, &"GET", &"/v1/status", &"1", &"no"), 3601);
+  let r_dec = run_cli(&l6(&"decide", &st4, &kek, &"1", &"allow", &"alice"), &nothing, 3601);
+  let r_call_busy = run_cli(&l8(&"call", &st4, &kek, &"agent-1", &"slow_op", &target, &"GET", &"/v1/slow"), &nothing, 3601);
+  let _ = held.unlock();
+  let _ = held.close();
+  if !rej(&r_init, &"busy") || !rej(&r_put, &"busy") || !rej(&r_reg, &"busy") || !rej(&r_dec, &"busy") || !rej(&r_call_busy, &"busy") {
+    return Err(187);
+  }
+  if hits.load() != h0 || snap(&st4) != before {
+    return Err(188);
+  }
+  // 2. HTTP 実行中を跨ぐ同時 call: 1 つ目が実行中（ロック保持中）に 2 つ目を起動すると busy で拒否され、上限 1 回を超えない
+  slow_in.store(0);
+  slow_release.store(0);
+  let conc_res = task.scope(|sc| {
+    let call_args_1 = l8(&"call", &st4, &kek, &"agent-1", &"slow_op", &target, &"GET", &"/v1/slow");
+    let t1 = sc.spawn(move || run_cli(&call_args_1, &none_in(), 3602));
+    while slow_in.load() == 0 {
+      task.yield();
+    }
+    let call_args_2 = l8(&"call", &st4, &kek, &"agent-1", &"slow_op", &target, &"GET", &"/v1/slow");
+    let r2 = run_cli(&call_args_2, &none_in(), 3602);
+    slow_release.store(1);
+    let r1 = t1.join();
+    if r1.code != 0 || !word_is(&r1, 0, &"ok") || !word_is(&r1, 1, &"done") || num_at(&r1, 2) != 200 {
+      return Err(189);
+    }
+    if !rej(&r2, &"busy") {
+      return Err(190);
+    }
+    return Ok(true);
+  });
+  let _ = conc_res?;
+  if hits.load() != h0 + 1 {
+    return Err(191);
+  }
+  let a = run_cli(&l3(&"audit", &st4, &kek), &nothing, 3603);
+  if a.code != 0 || num_at(&a, 1) != 2 || !word_is(&a, 2, &"intact") {
+    return Err(192);
+  }
+  // ロック解放後の再試行は保存済みの回数（1 回）を読み、over_limit で拒否される
+  let before_over = snap(&st4);
+  let r3 = run_cli(&l8(&"call", &st4, &kek, &"agent-1", &"slow_op", &target, &"GET", &"/v1/slow"), &nothing, 3604);
+  if !rej(&r3, &"over_limit") || hits.load() != h0 + 1 || snap(&st4) != before_over {
+    return Err(193);
+  }
+  return Ok(true);
+}
+
+fn run_client(target: &String, hits: &Atomic<Int>, dir: &String, slow_in: &Atomic<Int>, slow_release: &Atomic<Int>) -> Result<Int, Int>
+  intent "ローカル受け口に対する K6b の全検査を順に実行する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let kek = join_path(&dir, &"kek");
+  let kek_short = join_path(&dir, &"kek_short");
+  let kek_wrong = join_path(&dir, &"kek_wrong");
+  write_bytes(&Path.new(&kek), &key_bytes(21, 32))?;
+  write_bytes(&Path.new(&kek_short), &key_bytes(21, 31))?;
+  write_bytes(&Path.new(&kek_wrong), &key_bytes(99, 32))?;
+  let st = join_path(&dir, &"state");
+  t_missing_state(&kek, &st, &target)?;
+  t_init(&dir, &kek, &kek_short, &st)?;
+  t_init_unreadable(&dir, &kek)?;
+  t_put_register(&kek, &st, &target)?;
+  t_call(&kek, &st, &target, &hits)?;
+  t_call_exec_error(&dir, &kek, &target, &hits)?;
+  t_lock_exclusion(&dir, &kek, &target, &hits, &slow_in, &slow_release)?;
+  t_approval(&kek, &st, &target, &hits)?;
+  t_expiry(&dir, &kek, &target)?;
+  t_broken(&dir, &kek, &kek_wrong, &st)?;
+  t_usage(&kek, &st)?;
+  t_final(&kek, &st)?;
+  return Ok(0);
+}
+
+fn run() -> Result<Int, Int>
+  intent "ローカル受け口を立てて検査を実行し、最初に失敗した検査の番号を Err で返す"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  let dir = env.get(&"KURA_TEST_DIR").ok_or(10)?;
+  return task.scope(|sc| {
+    let port_atom = Atomic.new(0);
+    let hits = Atomic.new(0);
+    let stop = Atomic.new(0);
+    let slow_in = Atomic.new(0);
+    let slow_release = Atomic.new(0);
+    let s_port = port_atom.clone();
+    let s_hits = hits.clone();
+    let s_stop = stop.clone();
+    let s_slow_in = slow_in.clone();
+    let s_slow_release = slow_release.clone();
+    let server = sc.spawn(move || serve_local(&s_port, &s_hits, &s_stop, &s_slow_in, &s_slow_release));
+    while port_atom.load() == 0 {
+      task.yield();
+    }
+    let port = port_atom.load();
+    if port < 1 || port > 65535 {
+      let _ = server.join();
+      return Err(2);
+    }
+    let target = host_port(port);
+    let res = run_client(&target, &hits, &dir, &slow_in, &slow_release);
+    wake_stop(port, &stop);
+    let _ = server.join();
+    return res;
+  });
+}
+
+pub fn main() -> Int
+  intent "Kura K6b ローカル CLI の試験（0 なら全部通った）"
+  requires none
+  ensures none
+  effects clock, env, fs, net, random, task
+{
+  return match run() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
