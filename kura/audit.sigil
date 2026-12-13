@@ -283,6 +283,19 @@ impl AuditLog {
   }
 
   // 範囲: 記録の操作名を位置で読む（監査の閲覧用。秘密・引数の値は元から持たない）。
+  // 範囲: 位置の記録の承認欄（要求の記録は req:<番号>:…、資格なし試みの記録は denied:…）を返す。
+  pub fn approval_at(self: &AuditLog, i: Int) -> Option<String>
+    intent "位置の記録の承認欄"
+    requires none
+    ensures none
+    effects none
+  {
+    return match self.entries.get(i) {
+      Some(e) => Some(e.approval.clone()),
+      None => None,
+    };
+  }
+
   pub fn op_at(self: &AuditLog, i: Int) -> Option<String>
     intent "位置の記録の操作名"
     requires none

@@ -1,8 +1,33 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
+
+# 状態像（KENT1）の部品を分けて比べる補助（K9a）。引数: 前の状態 後の状態 audit_changed|audit_same
+# 部品 0〜4（ttl・保管庫・ゲート・承認簿・要求簿）は常に同じで、5（承認の監査ログ）が変わる／変わらないことを確かめる。
+kura_state_parts() {
+  python3 - "$1" "$2" "$3" <<'PYEOF2'
+import sys
+def parts(path):
+    data = open(path, "rb").read()
+    assert data[:5] == b"KENT1", "bad magic"
+    off, out = 5, []
+    for _ in range(6):
+        n = int.from_bytes(data[off:off + 4], "big")
+        out.append(data[off + 4:off + 4 + n])
+        off += 4 + n
+    assert off == len(data), "trailing data"
+    return out
+a, b = parts(sys.argv[1]), parts(sys.argv[2])
+for i in range(5):
+    if a[i] != b[i]:
+        sys.exit("部品 %d が変わった" % i)
+changed = a[5] != b[5]
+if (sys.argv[3] == "audit_changed") != changed:
+    sys.exit("承認の監査ログの変化が想定と違う: changed=%s" % changed)
+PYEOF2
+}
 
 echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . kura/storage.sigil
@@ -34,6 +59,7 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . kura/client.sigil
 "$SIGIL" check --root . kura/client_main.sigil
 "$SIGIL" check --root . tests/client_k8a.sigil
+"$SIGIL" check --root . tests/denied_k9a.sigil
 "$SIGIL" check --root . docs/demo/kura_demo.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
@@ -58,7 +84,7 @@ echo "全て通った"
 echo "== 4. K2 監査ログ: 公開 API の面（ADR 0001 決定 5）"
 aspec="$("$SIGIL" spec --root . kura/audit.sigil)"
 amethods="$(printf '%s\n' "$aspec" | sed -n 's/^メソッド \(AuditLog\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-awant="AuditLog.append AuditLog.append_digest AuditLog.can_append AuditLog.first_broken AuditLog.from_bytes AuditLog.head AuditLog.is_intact AuditLog.len AuditLog.load_file AuditLog.matches_head AuditLog.new AuditLog.new_bounded AuditLog.op_at AuditLog.save_file AuditLog.to_bytes "
+awant="AuditLog.append AuditLog.append_digest AuditLog.approval_at AuditLog.can_append AuditLog.first_broken AuditLog.from_bytes AuditLog.head AuditLog.is_intact AuditLog.len AuditLog.load_file AuditLog.matches_head AuditLog.new AuditLog.new_bounded AuditLog.op_at AuditLog.save_file AuditLog.to_bytes "
 if [ "$amethods" != "$awant" ]; then
   echo "監査ログの公開メソッドの集合が想定と違う: [$amethods] (想定 [$awant])" >&2
   echo "追記・削除・書き換えの入口を足すときは、追記のみ・連鎖の規則を壊さないことを確認して想定を更新すること" >&2
@@ -163,7 +189,7 @@ echo "K5b も全て通った"
 echo "== 16. K6a 入口の核: 公開 API の面（秘密を読み出す入口が無い。ADR 0001 決定 2）"
 espec="$("$SIGIL" spec --root . kura/entry.sigil)"
 emethods="$(printf '%s\n' "$espec" | sed -n 's/^メソッド \(KuraEntry\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.from_bytes KuraEntry.load_file KuraEntry.put_secret KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.save_file KuraEntry.to_bytes "
+ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.save_file KuraEntry.to_bytes "
 if [ "$emethods" != "$ewant" ]; then
   echo "入口の公開メソッドの集合が想定と違う: [$emethods] (想定 [$ewant])" >&2
   echo "新しい公開メソッドを足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
@@ -308,7 +334,9 @@ for route in secrets ops; do
       printf '%s' "$payload"
     } | curl -sS -o "$response" -w '%{http_code}\n' --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/$route" | grep -qx 403
     grep -qx approval_required "$response"
-    cmp "$SST" "$KURA_TMP_F/before_registration"
+    # K9a: 試みは承認の監査ログへ 1 件記録される。保管庫・仕様・要求・承認簿は変わらない
+    kura_state_parts "$KURA_TMP_F/before_registration" "$SST" audit_changed
+    cp "$SST" "$KURA_TMP_F/before_registration"
   done
 done
 { cat "$APPROVAL"; printf '\n%s' "$ops_body"; } | curl -sS -f --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/ops" >"$KURA_TMP_F/r2"
@@ -323,7 +351,8 @@ for verdict in allow reject; do
       printf '%s\nalice\n' "$verdict"
     } | curl -sS -o "$KURA_TMP_F/r_${kind}_${verdict}" -w '%{http_code}\n' --data-binary @- "http://127.0.0.1:${SRV_PORT}/v1/requests/1/decide" | grep -qx 403
     grep -qx approval_required "$KURA_TMP_F/r_${kind}_${verdict}"
-    cmp "$SST" "$KURA_TMP_F/before"
+    kura_state_parts "$KURA_TMP_F/before" "$SST" audit_changed
+    cp "$SST" "$KURA_TMP_F/before"
   done
 done
 curl -fsS "http://127.0.0.1:${SRV_PORT}/v1/requests/1" >"$KURA_TMP_F/r_pending"
@@ -448,3 +477,87 @@ echo "== 27. K8b デモ手順書の部品デモ（docs/demo/kura_demo.sigil）�
 "$SIGIL" --root . --allow console --allow random docs/demo/kura_demo.sigil >"$KURA_TMP_G/demo.out"
 tail -n 1 "$KURA_TMP_G/demo.out" | grep -qx 'デモは最後まで期待どおりに動いた'
 echo "K8b デモも通った"
+
+echo "== 28. K9a 資格なし・誤資格の試みの監査記録: 入口の核（経路の種別だけを記録・上限と suppressed・復元・正規の決定は妨げない。0 = 全部通る）"
+"$SIGIL" --root . --allow random --allow clock --allow net.client=127.0.0.1:9 tests/denied_k9a.sigil
+echo "K9a 入口の核も全て通った"
+
+echo "== 29. K9a 実バイナリでの一周（403 の維持・記録・資格の値を残さない・連続試みの上限・再起動後の復元）"
+KD="$KURA_TMP_G/k9a"; mkdir -p "$KD"
+KST="$KD/state"; KKEK="$KD/kek"; KAPP="$KD/approval"
+head -c 32 /dev/urandom > "$KKEK"
+(umask 077; printf 'dummy-k9a-approval-%013d' 1 > "$KAPP")
+"$K" init "$KST" "$KKEK" 600 >/dev/null
+start_k9a() {
+  : > "$KD/srv.out"
+  "$SRV" "$KST" "$KKEK" "$KAPP" 127.0.0.1 0 >"$KD/srv.out" 2>"$KD/srv.err" &
+  SRV_PID=$!
+  KPORT=""
+  for _ in $(seq 1 50); do
+    if [ "$(wc -l < "$KD/srv.out")" -ge 2 ]; then KPORT="$(sed -n '2p' "$KD/srv.out")"; break; fi
+    sleep 0.1
+  done
+  [ -n "$KPORT" ] || { echo "サーバーの待ち受けポートが取得できない" >&2; exit 1; }
+}
+audit_len() { "$CL" "$KPORT" audit | sed -n '4p'; }
+start_k9a
+{ cat "$KAPP"; printf '\napi/demo\ndummy-k9a-secret-K9A-SMOKE\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${KPORT}/v1/secrets" >/dev/null
+{ cat "$KAPP"; printf '\npay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${KPORT}/v1/ops" >/dev/null
+printf 'dummy-k9a-arg-K9A-SMOKE\n' | "$CL" "$KPORT" call agent-1 pay 127.0.0.1:9 POST /v1/pay >"$KD/c1"
+grep -qx pending "$KD/c1"
+BASE_LEN="$(audit_len)"
+cp "$KST" "$KD/snap"
+# 資格なし・誤資格の登録／決定: 従来どおり 403 approval_required。1 件ずつ記録され、他の状態は変わらない
+n=0
+for route in secrets ops requests/1/decide; do
+  for kind in missing wrong; do
+    {
+      if [ "$kind" = wrong ]; then printf 'dummy-k9a-wrong-cred-%011d\n' 7; fi
+      printf 'allow\nalice\n'
+    } | curl -sS -o "$KD/r_deny" -w '%{http_code}\n' --data-binary @- "http://127.0.0.1:${KPORT}/v1/$route" | grep -qx 403
+    grep -qx approval_required "$KD/r_deny"
+    n=$((n + 1))
+    [ "$(audit_len)" = "$((BASE_LEN + n))" ] || { echo "試みの記録が 1 件ずつ増えていない: $route $kind" >&2; exit 1; }
+    kura_state_parts "$KD/snap" "$KST" audit_changed
+    cp "$KST" "$KD/snap"
+  done
+done
+"$CL" "$KPORT" requests >"$KD/c2"
+"$CL" "$KPORT" status 1 | grep -qx pending
+"$CL" "$KPORT" audit | sed -n '5p' | grep -qx intact
+# 連続試み: 記録は上限（64）+ suppressed の 65 件で止まり、以降は状態ファイルも変わらない
+for i in $(seq 1 90); do
+  { printf 'dummy-k9a-wrong-cred-%011d\n' "$i"; printf 'allow\nalice\n'; } | curl -sS -o /dev/null -w '%{http_code}\n' --data-binary @- "http://127.0.0.1:${KPORT}/v1/requests/1/decide" | grep -qx 403
+done
+[ "$(audit_len)" = "$((BASE_LEN + 65))" ] || { echo "上限後の記録件数が 65 でない: $(audit_len) (基準 $BASE_LEN)" >&2; exit 1; }
+cp "$KST" "$KD/full"
+for i in $(seq 1 10); do
+  { printf 'dummy-k9a-wrong-cred-%011d\n' 99; printf 'allow\nalice\n'; } | curl -sS -o /dev/null -w '%{http_code}\n' --data-binary @- "http://127.0.0.1:${KPORT}/v1/requests/1/decide" | grep -qx 403
+done
+cmp "$KST" "$KD/full"
+# 上限後も、資格つきの正規の決定は従来どおり成立し、単回実行まで進める
+{ cat "$KAPP"; printf '\nallow\nalice\n'; } | curl -sS -f --data-binary @- "http://127.0.0.1:${KPORT}/v1/requests/1/decide" >"$KD/r_ok"
+grep -qx approved "$KD/r_ok"
+"$CL" "$KPORT" audit | sed -n '5p' | grep -qx intact
+# 資格の値・秘密の値・依頼の引数は、状態ファイル・サーバーの出力・応答のどこにも現れない
+python3 - "$KST" "$KAPP" "$KD" <<'PYEOF3'
+import glob, sys
+state = open(sys.argv[1], "rb").read()
+cred = open(sys.argv[2], "rb").read()
+assert cred not in state, "資格の値が状態ファイルにある"
+blobs = [state] + [open(f, "rb").read() for f in glob.glob(sys.argv[3] + "/r_*") + glob.glob(sys.argv[3] + "/srv.*") + glob.glob(sys.argv[3] + "/c*")]
+for needle in (b"dummy-k9a-wrong-cred", b"dummy-k9a-secret", b"dummy-k9a-arg", b"dummy-k9a-approval"):
+    for blob in blobs:
+        assert needle not in blob, needle
+PYEOF3
+# 再起動後の復元: 記録つきの状態を読み込め、件数・完全性が保たれる
+FINAL_LEN="$(audit_len)"
+kill "$SRV_PID" 2>/dev/null || true
+wait "$SRV_PID" 2>/dev/null || true
+start_k9a
+[ "$(audit_len)" = "$FINAL_LEN" ] || { echo "再起動後の監査件数が変わった" >&2; exit 1; }
+"$CL" "$KPORT" audit | sed -n '5p' | grep -qx intact
+"$CL" "$KPORT" status 1 | grep -qx approved
+kill "$SRV_PID" 2>/dev/null || true
+wait "$SRV_PID" 2>/dev/null || true
+echo "K9a 実バイナリの一周も通った"

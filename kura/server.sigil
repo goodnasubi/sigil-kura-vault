@@ -1115,13 +1115,46 @@ fn authenticated_body(body: &Bytes, approval_hash: &Bytes) -> Result<Bytes, Hand
   return body.slice(33, body.byte_len()).map_err(|e| fail_reply(400, &"bad_request"));
 }
 
+fn authenticated_or_record(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &Path, body: &Bytes, route: &String) -> Result<Bytes, HandlerFail>
+  intent "資格を検証する。資格なし・誤資格（403）の試みは経路の種別だけを監査ログへ記録して保存する（記録できなくても拒否は維持）"
+  requires none
+  ensures none
+  effects fs, random
+{
+  match authenticated_body(&body, &approval_hash) {
+    Ok(b) => {
+      return Ok(b);
+    }
+    Err(f) => {
+      match f {
+        HandlerFail.Reply(r) => {
+          if r.status == 403 {
+            match entry.record_denied_attempt(&route) {
+              Ok(recorded) => {
+                if recorded {
+                  save_state(&entry, &state_path)?;
+                }
+              }
+              Err(e) => {}
+            }
+          }
+          return Err(HandlerFail.Reply(r));
+        }
+        HandlerFail.SaveFailed(r) => {
+          return Err(HandlerFail.SaveFailed(r));
+        }
+      }
+    }
+  }
+}
+
 fn handle_decide(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &Path, id: Int, body: &Bytes, now: Int) -> Result<HttpReply, HandlerFail>
   intent "POST /v1/requests/<id>/decide: 承認者が許可・却下する（トークンはプロセス内保持で返さない）"
   requires none
   ensures none
   effects fs, random
 {
-  let decision = authenticated_body(&body, &approval_hash)?;
+  let decision = authenticated_or_record(&mut entry, &approval_hash, &state_path, &body, &"decide")?;
   let lines = split_lines_strict(&decision).map_err(|r| HandlerFail.Reply(r))?;
   if lines.len() != 2 {
     return Err(fail_reply(400, &"bad_request"));
@@ -1173,14 +1206,14 @@ fn dispatch_request(entry: &mut KuraEntry, approval_hash: &Bytes, state_path: &P
 {
   if req.path == "/v1/secrets" {
     if req.method == "POST" {
-      let registration = authenticated_body(&req.body, &approval_hash)?;
+      let registration = authenticated_or_record(&mut entry, &approval_hash, &state_path, &req.body, &"put_secret")?;
       return handle_put_secret(&mut entry, &state_path, &registration);
     }
     return Err(fail_reply(405, &"method_not_allowed"));
   }
   if req.path == "/v1/ops" {
     if req.method == "POST" {
-      let registration = authenticated_body(&req.body, &approval_hash)?;
+      let registration = authenticated_or_record(&mut entry, &approval_hash, &state_path, &req.body, &"register_op")?;
       return handle_register_op(&mut entry, &state_path, &registration);
     }
     return Err(fail_reply(405, &"method_not_allowed"));

@@ -25,6 +25,10 @@ use kura.vault.Vault;
 //   承認済みの要求と同じ内容（行為者・操作・仕様の版・引数）で `call` を呼び直すと、保持しているトークンで単回だけ実行する。
 // - `decide`: 承認者が許可・却下する。行為者本人は決定できない。決定は監査ログへ直接追記し、記録できなければ成立させない（K4c）。
 // - 監査は 2 本: 操作の実行と拒否はゲートの監査ログ、承認要求の登録・許可・却下は承認の監査ログ。`audit_summary` は両方の完全性と件数・先頭ハッシュだけを返す。
+// - 資格なし・誤資格の試み（K9a）: 常駐サーバーが登録・決定の資格検査で拒否した試みを、承認の監査ログへ 承認欄が `denied:<経路>` の記録（操作名は固定語 denied_attempt）として記録する（`record_denied_attempt`）。
+//   記録するのは経路の種別（put_secret / register_op / decide）と「拒否」だけで、資格の値・秘密の値・依頼本文・要求番号は記録しない（行為者は固定語 unauthenticated、引数の SHA-256 は承認欄の SHA-256 で固定）。要求の記録の承認欄は req:… で始まるので衝突しない。
+//   連続する試みによる肥大は、記録を `denied_limit()` 件までに制限し、超えたときは 1 件だけ `denied:suppressed` を残して以降は記録しない（拒否そのものは常に維持）。
+//   記録の有無にかかわらず保管庫・操作仕様・要求簿・承認簿・ゲートの監査ログは変わらない。
 // - 永続: 全状態を 1 つの像（`KENT1`）にまとめ、1 回の原子的書き込みで保存する（複数ファイル間の食い違いを作らない）。
 //   復元は全部品を検証し（保管庫は全項目の認証タグまで）、存在しないファイル・読めないパス・壊れた像は理由付きで拒否する（空の状態として黙って成立させない。新規作成は `create` だけ）。
 //   承認トークンは像に含めない。再起動で未使用の承認トークンは失われ、再度の承認要求が要る（失敗は閉じる）。
@@ -88,6 +92,67 @@ pub struct AuditSummary {
 pub struct Held {
   request_id: Int,
   token: Bytes,
+}
+
+fn denied_limit() -> Int
+  intent "資格なし・誤資格の試みを個別に記録する上限件数（超えたら suppressed を 1 件だけ残して以降は記録しない）"
+  requires none
+  ensures none
+  effects none
+{
+  return 64;
+}
+
+fn denied_route_known(route: &String) -> Bool
+  intent "記録できる経路の種別か（固定の 3 種だけ）"
+  requires none
+  ensures none
+  effects none
+{
+  return route == "put_secret" || route == "register_op" || route == "decide";
+}
+
+fn has_denied_prefix(tag: &String) -> Bool
+  intent "監査の承認欄が denied: で始まるか（要求の記録は req: で始まるので衝突しない）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = tag.as_bytes();
+  let p = "denied:".as_bytes();
+  if b.byte_len() < p.byte_len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < p.byte_len() {
+    if b.get(i).unwrap_or(0) != p.get(i).unwrap_or(1) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn count_denied(log: &AuditLog) -> Int
+  intent "承認の監査ログにある denied: の記録の件数"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  let mut i = 0;
+  while i < log.len() {
+    match log.approval_at(i) {
+      Some(tag) => {
+        if has_denied_prefix(&tag) {
+          n = n + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return n;
 }
 
 pub struct KuraEntry {
@@ -524,6 +589,45 @@ impl KuraEntry {
     };
   }
 
+  // 範囲: 資格検査で拒否した登録・決定の試みを承認の監査ログへ 1 件記録する。経路は put_secret / register_op / decide の固定 3 種だけ（それ以外は BadRequest で何も記録しない）。
+  // 上限（denied_limit）件までは `denied:<経路>`、上限に達したら `denied:suppressed` を 1 件だけ残し、以降は記録しない（Ok(false)）。保管庫・仕様・要求簿・承認簿・ゲートの監査ログは変えない。
+  // 資格の値・秘密の値・依頼本文・要求番号は引数に取らず、記録にも含めない。
+  pub fn record_denied_attempt(self: &mut KuraEntry, route: &String) -> Result<Bool, EntryError>
+    intent "資格なし・誤資格の試みを監査ログへ記録する（経路の種別と拒否だけ。上限あり）"
+    requires none
+    ensures none
+    effects none
+  {
+    if !denied_route_known(&route) {
+      return Err(EntryError.BadRequest);
+    }
+    let n = count_denied(&self.log);
+    if n > denied_limit() {
+      return Ok(false);
+    }
+    let mut tag = "denied:suppressed";
+    if n < denied_limit() {
+      let mut b = "denied:".as_bytes();
+      b.extend(&route.as_bytes());
+      tag = b.to_string_utf8().unwrap_or("denied:invalid");
+    }
+    let digest = sha256(&tag.as_bytes());
+    return match self.log.append_digest(&"unauthenticated", &"denied_attempt", 0, &tag, &digest) {
+      Ok(seq) => Ok(true),
+      Err(e) => Err(EntryError.AuditFailed),
+    };
+  }
+
+  // 範囲: 承認の監査ログにある資格なし試みの記録の件数（suppressed の 1 件を含む）。
+  pub fn denied_attempts(self: &KuraEntry) -> Int
+    intent "資格なし・誤資格の試みの記録件数を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return count_denied(&self.log);
+  }
+
   // 範囲: 2 本の監査ログの件数・連鎖の完全性・先頭ハッシュだけを返す（記録の中身は返さない）。
   pub fn audit_summary(self: &KuraEntry) -> AuditSummary
     intent "監査ログの完全性の要約を返す"
@@ -607,7 +711,12 @@ impl KuraEntry {
       }
       k = k + 1;
     }
-    if log.len() != want_n {
+    // 資格なし試みの記録（K9a）は要求簿に対応しない。件数は上限 + suppressed の 1 件まで。
+    let denied_n = count_denied(&log);
+    if denied_n > denied_limit() + 1 {
+      return Err(EntryError.Inconsistent);
+    }
+    if log.len() != want_n + denied_n {
       return Err(EntryError.Inconsistent);
     }
     return Ok(KuraEntry { vault: vault, gate: gate, book: book, queue: queue, log: log, held: List.new(), ttl: ttl });
