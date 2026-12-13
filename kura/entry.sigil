@@ -949,6 +949,9 @@ impl KuraEntry {
     let mut app_hash = Bytes.new();
     let mut signing_pub_hash = Bytes.new();
     if is_v2 {
+      if f_log.next == img.byte_len() {
+        return Err(EntryError.BadImage);
+      }
       let f_reg = get_field(&img, f_log.next)?;
       let f_app = get_field(&img, f_reg.next)?;
       let f_spub = get_field(&img, f_app.next)?;
