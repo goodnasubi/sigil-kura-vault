@@ -84,6 +84,9 @@ fn kind(r: &Result<Bytes, GateError>) -> Int
       GateError.NoSecret => 6,
       GateError.AuditFailed => 7,
       GateError.ExecFailed => 8,
+      GateError.ConnectFailed => 9,
+      GateError.Timeout => 10,
+      GateError.BadResponse => 11,
     },
   };
 }

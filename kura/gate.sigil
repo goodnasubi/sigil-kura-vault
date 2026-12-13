@@ -4,14 +4,15 @@ module kura.gate
 
 use kura.approval.ApprovalBook;
 use kura.audit.AuditLog;
+use kura.http.ApiReply;
+use kura.http.CallError;
 use kura.vault.Vault;
 
-// Kura K3a: 操作ゲート（判定の核。ADR 0001 決定 2・決定 3）。
+// Kura K3a・K3b-2: 操作ゲート（判定の核と実 API 呼び出しの代行実行。ADR 0001 決定 2・決定 3）。
 // - 操作は人間が書く仕様（OpSpec）で定義する。エージェントは仕様にある操作を引数つきで依頼するだけ。
-// - 判定は失敗を閉じる。仕様に無い操作・宛先の不一致・承認が要る操作・上限超過・秘密が無い・監査に記録できない、のいずれも実行しない。
-// - 実行の前に監査ログへ追記する（記録できなければ実行しない）。拒否も記録する。引数は SHA-256 だけが残る。
-// - 実行は、保管庫の `hmac`（秘密を出さず認証子だけ返す）で引数に署名する最小の形。実際のネットワーク呼び出しと応答の検閲は K3b 以降。
-// - 承認が要る操作は、K4（承認フロー）が入るまで常に拒否する。
+// - 判定は失敗を閉じる。仕様に無い操作・宛先の不一致・承認が要る操作・上限超過・秘密が無い・監査に記録できない、のいずれも実行しない（ネットワークへも一切出ない）。
+// - 実行の前に監査ログへ追記する（記録できなければ実行しない）。拒否も記録する。実 API 呼び出しでは実行後の結果も監査に残す。引数は SHA-256 だけが残る。
+// - K3a の `run` / `run_approved` は保管庫の `hmac` による最小実行。K3b-2 の `call_http` / `call_http_approved` は保管庫経由で実 HTTP 呼び出しを行い、応答を K3b-1 で検閲して返す。
 
 pub enum GateError {
   BadRequest,
@@ -22,6 +23,9 @@ pub enum GateError {
   NoSecret,
   AuditFailed,
   ExecFailed,
+  ConnectFailed,
+  Timeout,
+  BadResponse,
 }
 
 pub struct OpSpec {
@@ -162,6 +166,69 @@ fn deny(log: &mut AuditLog, req: &Request, version: Int, tag: &String)
   }
 }
 
+fn status_tag(status: Int) -> String
+  intent "実行後の監査に載せる成功の要約（result:ok:<status>）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "result:ok:".as_bytes();
+  if status < 0 {
+    out.extend(&"0".as_bytes());
+    return out.to_string_utf8().unwrap_or("result:ok:0");
+  }
+  if status == 0 {
+    out.push(48);
+    return out.to_string_utf8().unwrap_or("result:ok:0");
+  }
+  let mut rev = Bytes.new();
+  let mut x = status;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out.to_string_utf8().unwrap_or("result:ok:0");
+}
+
+fn http_err_tag(e: &CallError) -> String
+  intent "実行後の監査に載せる失敗の要約（秘密を含まない固定の識別子）"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    CallError.BadTarget => "result:err:bad_target",
+    CallError.BadHeader => "result:err:bad_header",
+    CallError.ConnectFailed => "result:err:connect",
+    CallError.Network => "result:err:network",
+    CallError.Timeout => "result:err:timeout",
+    CallError.BadResponse => "result:err:bad_response",
+    CallError.TooLarge => "result:err:too_large",
+    CallError.CensorFailed => "result:err:censor",
+    CallError.VaultError => "result:err:vault",
+  };
+}
+
+fn map_http_err(e: CallError) -> GateError
+  intent "HTTP 実行器の失敗を、秘密を含まない GateError へ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    CallError.ConnectFailed => GateError.ConnectFailed,
+    CallError.Timeout => GateError.Timeout,
+    CallError.BadResponse => GateError.BadResponse,
+    CallError.TooLarge => GateError.BadResponse,
+    _ => GateError.ExecFailed,
+  };
+}
+
 impl Gate {
   // 範囲: 空のゲート（操作なし）。何も登録しなければ、すべての依頼が UnknownOp で拒否される。
   pub fn new() -> Gate
@@ -264,6 +331,94 @@ impl Gate {
     }
     self.used = bump(&self.used, at);
     return vault.hmac(&spec.secret, &req.args).map_err(|e| GateError.ExecFailed);
+  }
+
+  // 範囲: 承認なしで実 API（HTTP/1.1）を代行呼び出しする。承認が要る操作は拒否し、ネットワークへ一切出ない。
+  pub fn call_http(self: &mut Gate, vault: &Vault, req: &Request, timeout_ms: Int) -> Result<ApiReply, GateError>
+    intent "承認なしで依頼を判定し、許可された操作だけ実 HTTP 呼び出しを実行する"
+    requires none
+    ensures none
+    effects clock, net.client, task.spawn, task.suspend
+  {
+    let mut empty = ApprovalBook.new();
+    return self.call_http_approved(&vault, &req, &mut empty, &Bytes.new(), 0, timeout_ms);
+  }
+
+  // 範囲: K3a の判定と K4a の承認を通った操作だけ実際にネットワークへ呼び出す（K3b-2）。
+  // 順序: 仕様・宛先 → 上限 → 秘密 → 承認 → 実行前の監査記録 → 回数 → 実 HTTP 呼び出し＋K3b-1 検閲 → 実行後の監査記録。
+  // 判定・承認・上限・実行前監査のいずれかで拒否された場合、ネットワークへは一切出ない。
+  // 実行後も成功（ステータス要約＋検閲済み本文の SHA-256）または失敗（秘密を含まない分類）を監査に残す。
+  pub fn call_http_approved(self: &mut Gate, vault: &Vault, req: &Request, book: &mut ApprovalBook, token: &Bytes, now: Int, timeout_ms: Int) -> Result<ApiReply, GateError>
+    intent "判定・承認・上限・実行前監査を通った操作だけ実 HTTP 呼び出しを行い、応答を検閲して結果も監査へ残す"
+    requires none
+    ensures none
+    effects clock, net.client, task.spawn, task.suspend
+  {
+    if req.actor.byte_len() == 0 || req.actor.byte_len() > 256 || req.op.byte_len() == 0 || req.op.byte_len() > 256 {
+      return Err(GateError.BadRequest);
+    }
+    let mut at = 0;
+    match find_op(&self.specs, &req.op) {
+      Some(i) => {
+        at = i;
+      }
+      None => {
+        deny(&mut self.log, &req, 0, &"denied:unknown_op");
+        return Err(GateError.UnknownOp);
+      }
+    }
+    let spec = spec_at(&self.specs, at);
+    if spec.name.byte_len() == 0 {
+      return Err(GateError.UnknownOp);
+    }
+    if spec.host != req.host || spec.method != req.method || spec.path != req.path {
+      deny(&mut self.log, &req, spec.version, &"denied:destination");
+      return Err(GateError.Destination);
+    }
+    let used = used_at(&self.used, at);
+    if used >= spec.max_calls {
+      deny(&mut self.log, &req, spec.version, &"denied:over_limit");
+      return Err(GateError.OverLimit);
+    }
+    if !vault.contains(&spec.secret) {
+      deny(&mut self.log, &req, spec.version, &"denied:no_secret");
+      return Err(GateError.NoSecret);
+    }
+    let mut approver = "none";
+    if spec.approval_required {
+      match book.redeem(&token, &req.actor, &req.op, spec.version, &req.args, now) {
+        Ok(who) => {
+          approver = who;
+        }
+        Err(e) => {
+          deny(&mut self.log, &req, spec.version, &"denied:needs_approval");
+          return Err(GateError.NeedsApproval);
+        }
+      }
+    }
+    match self.log.append(&req.actor, &req.op, spec.version, &approver, &req.args) {
+      Ok(n) => {}
+      Err(e) => {
+        return Err(GateError.AuditFailed);
+      }
+    }
+    self.used = bump(&self.used, at);
+    match vault.http_call(&spec.secret, &spec.host, &spec.method, &spec.path, &req.args, timeout_ms, 65536) {
+      Ok(resp) => {
+        return match self.log.append(&req.actor, &req.op, spec.version, &status_tag(resp.status()), &resp.body()) {
+          Ok(n) => Ok(resp),
+          Err(e) => Err(GateError.AuditFailed),
+        };
+      }
+      Err(err) => {
+        let tag = http_err_tag(&err);
+        match self.log.append(&req.actor, &req.op, spec.version, &tag, &Bytes.new()) {
+          Ok(n) => {}
+          Err(e) => {}
+        }
+        return Err(map_http_err(err));
+      }
+    }
   }
 
   // 範囲: 監査ログの記録の数。

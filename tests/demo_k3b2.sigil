@@ -1,0 +1,321 @@
+module tests.demo_k3b2
+  targets server
+  trust none
+
+use kura.approval.ApprovalBook;
+use kura.audit.AuditLog;
+use kura.gate.Gate;
+use kura.gate.GateError;
+use kura.gate.op_spec;
+use kura.gate.request;
+use kura.vault.Vault;
+
+// Kura K3b-2 最小デモ: 「キーを渡さず API を叩く一周」
+// 本物の秘密や外部本番サービスは一切使わず、ダミーの捨てキーとローカル受け口（127.0.0.1）だけで完結する。
+// 実行例:
+//   sigil --root . --allow console --allow random --allow clock \
+//     --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* tests/demo_k3b2.sigil
+
+fn demo_kek() -> Secret
+  intent "デモ用の仮 KEK（本物の鍵ではない）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    b.push(i + 21);
+    i = i + 1;
+  }
+  return Secret.from_bytes(b);
+}
+
+fn dummy_api_key() -> Bytes
+  intent "デモ用のダミー捨てキー（本物ではない）。画面・応答・監査には一切出ない"
+  requires none
+  ensures none
+  effects none
+{
+  return "demo-throwaway-api-key-0000-not-real".as_bytes();
+}
+
+fn contains_sub(hay: &Bytes, needle: &Bytes) -> Bool
+  intent "hay に needle が部分列として含まれるか"
+  requires none
+  ensures none
+  effects none
+{
+  let n = needle.byte_len();
+  let mut i = 0;
+  while i + n <= hay.byte_len() {
+    match hay.slice(i, i + n) {
+      Ok(s) => {
+        if s == needle {
+          return true;
+        }
+      }
+      Err(e) => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn decimal_bytes(n: Int) -> Bytes
+  intent "非負整数を 10 進 ASCII バイト列にする"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  if n == 0 {
+    out.push(48);
+    return out;
+  }
+  let mut rev = Bytes.new();
+  let mut x = n;
+  while x > 0 {
+    rev.push(48 + x % 10);
+    x = x / 10;
+  }
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out;
+}
+
+fn host_port(port: Int) -> String
+  intent "127.0.0.1:<port> の宛先文字列を作る"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects none
+{
+  let mut b = "127.0.0.1:".as_bytes();
+  b.extend(&decimal_bytes(port));
+  return b.to_string_utf8().unwrap_or("127.0.0.1:1");
+}
+
+fn http_200(body: &Bytes) -> Bytes
+  intent "HTTP/1.1 200 OK の応答を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "HTTP/1.1 200 OK\r\nContent-Length: ".as_bytes();
+  out.extend(&decimal_bytes(body.byte_len()));
+  out.extend(&"\r\nConnection: close\r\n\r\n".as_bytes());
+  out.extend(&body);
+  return out;
+}
+
+fn serve_demo_api(port_out: &Atomic<Int>, hits: &Atomic<Int>, auth_ok: &Atomic<Int>, stop: &Atomic<Int>) -> Int
+  intent "デモ用のローカル API 受け口。Bearer 認証を確認し、応答を返す（1 つ目の経路では意図的にキーを反射して検閲を見せる）"
+  requires none
+  ensures none
+  effects net.server, task.share, task.suspend
+{
+  match net.listen(&"127.0.0.1", 0, 8) {
+    Ok(listener) => {
+      port_out.store(listener.local_port());
+      let want_auth = "Authorization: Bearer demo-throwaway-api-key-0000-not-real".as_bytes();
+      let mut served = 0;
+      while served < 8 {
+        match listener.accept() {
+          Ok(stream) => {
+            if stop.load() != 0 {
+              let _ = stream.shutdown();
+              return served;
+            }
+            hits.store(hits.load() + 1);
+            served = served + 1;
+            match stream.read(4096) {
+              Ok(req) => {
+                if contains_sub(&req, &want_auth) {
+                  auth_ok.store(auth_ok.load() + 1);
+                }
+                if contains_sub(&req, &"POST /v1/deploy ".as_bytes()) {
+                  let _ = stream.write_all(&http_200(&"{\"deployed\":true}".as_bytes()));
+                } else {
+                  // 応答に認証キーが紛れ込んでも K3b-1 検閲で伏せられることを実演する
+                  let body = "{\"ok\":true,\"leaked\":\"demo-throwaway-api-key-0000-not-real\"}".as_bytes();
+                  let _ = stream.write_all(&http_200(&body));
+                }
+                let _ = stream.shutdown();
+              }
+              Err(e) => {
+                let _ = stream.shutdown();
+              }
+            }
+          }
+          Err(e) => {
+            return served;
+          }
+        }
+      }
+      return served;
+    }
+    Err(e) => {
+      port_out.store(-1);
+      return -1;
+    }
+  }
+}
+
+fn wake_stop(port: Int, stop: &Atomic<Int>)
+  intent "デモ用ローカル受け口を終了させる"
+  requires port >= 1 && port <= 65535
+  ensures none
+  effects net.client, task.share, task.suspend
+{
+  stop.store(1);
+  match net.connect(&"127.0.0.1", port) {
+    Ok(c) => {}
+    Err(e) => {}
+  }
+}
+
+pub fn main() -> Int
+  intent "Kura K3b-2 最小デモを実行する（0 なら一周が正常に完了）"
+  requires none
+  ensures none
+  effects clock, console, net, random, task
+{
+  return match run_demo() {
+    Ok(n) => n,
+    Err(c) => c,
+  };
+}
+
+fn run_demo() -> Result<Int, Int>
+  intent "キーを渡さず API を叩く一周をローカル受け口で実演する"
+  requires none
+  ensures none
+  effects clock, console, net, random, task
+{
+  console.log(&"[Kura K3b-2 最小デモ] 開始（ダミーの捨てキー + ローカル受け口）");
+  return task.scope(|s| {
+    let port_atom = Atomic.new(0);
+    let hits = Atomic.new(0);
+    let auth_ok = Atomic.new(0);
+    let stop = Atomic.new(0);
+    let s_port = port_atom.clone();
+    let s_hits = hits.clone();
+    let s_auth = auth_ok.clone();
+    let s_stop = stop.clone();
+
+    let server = s.spawn(move || serve_demo_api(&s_port, &s_hits, &s_auth, &s_stop));
+    while port_atom.load() == 0 {
+      task.yield();
+    }
+    let port = port_atom.load();
+    if port < 1 || port > 65535 {
+      let _ = server.join();
+      return Err(1);
+    }
+    let target = host_port(port);
+    let res = run_steps(&target, &hits, &auth_ok);
+    wake_stop(port, &stop);
+    let _ = server.join();
+    return res;
+  });
+}
+
+fn run_steps(target: &String, hits: &Atomic<Int>, auth_ok: &Atomic<Int>) -> Result<Int, Int>
+  intent "保管→拒否→承認不要呼び出し＋検閲→承認付き呼び出し→監査検証の一周を実行する"
+  requires none
+  ensures none
+  effects clock, console, net.client, random, task
+{
+  // 1. 人間が保管庫にダミーの捨てキーを保管し、操作仕様を登録する（AI にはキーを渡さない）
+  let mut vault = Vault.new(demo_kek()).map_err(|e| 2)?;
+  vault.put(&"api/demo", Secret.from_bytes(dummy_api_key())).map_err(|e| 3)?;
+  let mut gate = Gate.new();
+  if !gate.add_op(op_spec(&"read_status", 1, &target, &"GET", &"/v1/status", &"api/demo", 1, false)) {
+    return Err(4);
+  }
+  if !gate.add_op(op_spec(&"deploy", 1, &target, &"POST", &"/v1/deploy", &"api/demo", 1, true)) {
+    return Err(5);
+  }
+  console.log(&"1. 保管庫へダミーキーを保管し、操作仕様（read_status / deploy）を登録しました");
+
+  // 2. 拒否の確認: 承認なし deploy は拒否され、ネットワークへ一切出ない
+  let deploy_args = "{\"release\":\"v1\"}".as_bytes();
+  let denied = gate.call_http(&vault, &request(&"agent-1", &"deploy", &target, &"POST", &"/v1/deploy", &deploy_args), 2000);
+  match denied {
+    Ok(r) => {
+      return Err(6);
+    }
+    Err(e) => {
+      match e {
+        GateError.NeedsApproval => {}
+        _ => {
+          return Err(7);
+        }
+      }
+    }
+  }
+  if hits.load() != 0 {
+    return Err(8);
+  }
+  console.log(&"2. 承認なしの deploy を拒否しました（ネットワーク到達回数 = 0）");
+
+  // 3. 許可された操作: キーを持たないエージェントが実 API を呼び、反射されたキーは [REDACTED] に検閲される
+  let r1 = gate.call_http(&vault, &request(&"agent-1", &"read_status", &target, &"GET", &"/v1/status", &Bytes.new()), 2000);
+  match r1 {
+    Ok(rep) => {
+      let body = rep.body();
+      if rep.status() != 200 || body != "{\"ok\":true,\"leaked\":\"[REDACTED]\"}".as_bytes() {
+        return Err(9);
+      }
+      if contains_sub(&body, &dummy_api_key()) {
+        return Err(10);
+      }
+      let text = body.to_string_utf8().unwrap_or("");
+      console.log(&"3. read_status を実 HTTP 呼び出しで実行しました（HTTP 200、応答は検閲済み）:");
+      console.log(&text);
+    }
+    Err(e) => {
+      return Err(11);
+    }
+  }
+  if hits.load() != 1 || auth_ok.load() != 1 {
+    return Err(12);
+  }
+
+  // 4. 人間の単回承認（K4a）を付けて deploy を実 API 呼び出しする
+  let mut book = ApprovalBook.new();
+  let tok = book.issue(&"owner", &"agent-1", &"deploy", 1, &deploy_args, 2000).map_err(|e| 13)?;
+  let r2 = gate.call_http_approved(&vault, &request(&"agent-1", &"deploy", &target, &"POST", &"/v1/deploy", &deploy_args), &mut book, &tok, 1000, 2000);
+  match r2 {
+    Ok(rep) => {
+      if rep.status() != 200 || rep.body() != "{\"deployed\":true}".as_bytes() {
+        return Err(14);
+      }
+      console.log(&"4. 単回承認付きの deploy を実 HTTP 呼び出しで実行しました（HTTP 200）");
+    }
+    Err(e) => {
+      return Err(15);
+    }
+  }
+  if hits.load() != 2 || auth_ok.load() != 2 {
+    return Err(16);
+  }
+
+  // 5. 監査ログの完全性確認と秘密非漏えい確認
+  let audit_img = gate.audit_bytes();
+  let restored = AuditLog.from_bytes(&audit_img).map_err(|e| 17)?;
+  if !restored.is_intact() {
+    return Err(18);
+  }
+  if contains_sub(&audit_img, &dummy_api_key()) || contains_sub(&audit_img, &"Bearer ".as_bytes()) {
+    return Err(19);
+  }
+  console.log(&"5. 監査ログの連鎖を検証しました（改ざんなし・秘密と認証ヘッダの混入なし）");
+  console.log(&"[Kura K3b-2 最小デモ] 完了");
+  return Ok(0);
+}

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
 
 echo "== 1. 検査（型・意図・効果）"
+"$SIGIL" check --root . kura/http.sigil
 "$SIGIL" check --root . kura/vault.sigil
 "$SIGIL" check --root . tests/vault_k1.sigil
 "$SIGIL" check --root . kura/audit.sigil
@@ -14,11 +15,13 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/censor_k3b.sigil
 "$SIGIL" check --root . kura/approval.sigil
 "$SIGIL" check --root . tests/approval_k4a.sigil
+"$SIGIL" check --root . tests/exec_k3b2.sigil
+"$SIGIL" check --root . tests/demo_k3b2.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
 methods="$(printf '%s\n' "$spec" | sed -n 's/^メソッド \(Vault\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.new Vault.put Vault.to_bytes "
+want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.http_call Vault.new Vault.put Vault.to_bytes "
 if [ "$methods" != "$want" ]; then
   echo "公開メソッドの集合が想定と違う: [$methods] (想定 [$want])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さないことを確認して想定を更新すること" >&2
@@ -49,10 +52,10 @@ echo "== 5. K2 実行試験（0 = 全部通る。0 以外は失敗した検査�
 "$SIGIL" --root . tests/audit_k2.sigil
 echo "K2 も全て通った"
 
-echo "== 6. K3a 操作ゲート: 公開 API の面（ADR 0001 決定 2・決定 3）"
+echo "== 6. K3a・K3b-2 操作ゲート: 公開 API の面（ADR 0001 決定 2・決定 3）"
 gspec="$("$SIGIL" spec --root . kura/gate.sigil)"
 gmethods="$(printf '%s\n' "$gspec" | sed -n 's/^メソッド \(Gate\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-gwant="Gate.add_op Gate.audit_bytes Gate.audit_len Gate.audit_op_at Gate.calls Gate.new Gate.run Gate.run_approved "
+gwant="Gate.add_op Gate.audit_bytes Gate.audit_len Gate.audit_op_at Gate.call_http Gate.call_http_approved Gate.calls Gate.new Gate.run Gate.run_approved "
 if [ "$gmethods" != "$gwant" ]; then
   echo "操作ゲートの公開メソッドの集合が想定と違う: [$gmethods] (想定 [$gwant])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さず、監査に記録できない場合に実行しないことを確認して想定を更新すること" >&2
@@ -86,3 +89,20 @@ echo "ok: 承認簿の公開メソッド = $pmethods"
 echo "== 10. K4a 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
 "$SIGIL" --root . --allow random tests/approval_k4a.sigil
 echo "K4a も全て通った"
+
+echo "== 11. K3b-2 実 API 呼び出し: 公開 API の面と実行試験・最小デモ"
+hspec="$("$SIGIL" spec --root . kura/http.sigil)"
+hmethods="$(printf '%s\n' "$hspec" | sed -n 's/^メソッド \(ApiReply\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+hwant="ApiReply.body ApiReply.status "
+if [ "$hmethods" != "$hwant" ]; then
+  echo "ApiReply の公開メソッドの集合が想定と違う: [$hmethods] (想定 [$hwant])" >&2
+  exit 1
+fi
+if printf '%s\n' "$hspec" | awk '/^(メソッド|関数) .*（公開）/{p=1;next} /^(メソッド|関数|構造体|列挙型) /{p=0} p&&/戻り値:.*Secret/{bad=1} END{exit bad?0:1}'; then
+  echo "kura/http.sigil の公開の戻り値に Secret がある" >&2; exit 1
+fi
+echo "ok: ApiReply の公開メソッド = $hmethods"
+"$SIGIL" --root . --allow random --allow clock --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* tests/exec_k3b2.sigil
+echo "K3b-2 実行試験も全て通った"
+"$SIGIL" --root . --allow console --allow random --allow clock --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* tests/demo_k3b2.sigil
+echo "K3b-2 最小デモも通った"
