@@ -113,14 +113,14 @@ impl ApprovalBook {
     return self.items.len();
   }
 
-  // 範囲: 承認を 1 件発行し、トークンを返す（承認者の経路にだけ渡す）。承認者と行為者が同じ、欄が不正、期限が負なら発行しない。
-  pub fn issue(self: &mut ApprovalBook, approver: &String, actor: &String, op: &String, spec_version: Int, args: &Bytes, expires_at: Int) -> Result<Bytes, ApprovalError>
-    intent "操作の内容に結び付いた単回の承認を発行する（トークンは簿に残さない）"
+  // 範囲: 引数の SHA-256（32 バイト）から承認を 1 件発行し、トークンを返す（承認要求の経路 K4b など、生の引数を保持しない呼び出し元向け）。承認者と行為者が同じ、欄が不正、期限が負、または args_digest が 32 バイトでなければ発行しない。
+  pub fn issue_digest(self: &mut ApprovalBook, approver: &String, actor: &String, op: &String, spec_version: Int, args_digest: &Bytes, expires_at: Int) -> Result<Bytes, ApprovalError>
+    intent "引数の SHA-256 に結び付いた単回の承認を発行する（トークンは簿に残さない）"
     requires none
     ensures none
     effects random
   {
-    if !valid_text(&approver) || !valid_text(&actor) || !valid_text(&op) || spec_version < 0 || spec_version > 4294967295 || expires_at < 0 {
+    if !valid_text(&approver) || !valid_text(&actor) || !valid_text(&op) || spec_version < 0 || spec_version > 4294967295 || expires_at < 0 || args_digest.byte_len() != 32 {
       return Err(ApprovalError.BadField);
     }
     if approver == actor {
@@ -133,8 +133,18 @@ impl ApprovalBook {
     if token.byte_len() != 32 {
       return Err(ApprovalError.Random);
     }
-    self.items.push(Approval { token_hash: sha256(&token), approver: approver.clone(), actor: actor.clone(), op: op.clone(), spec_version: spec_version, args_digest: sha256(&args), expires_at: expires_at, used: false });
+    self.items.push(Approval { token_hash: sha256(&token), approver: approver.clone(), actor: actor.clone(), op: op.clone(), spec_version: spec_version, args_digest: args_digest.clone(), expires_at: expires_at, used: false });
     return Ok(token);
+  }
+
+  // 範囲: 承認を 1 件発行し、トークンを返す（承認者の経路にだけ渡す）。承認者と行為者が同じ、欄が不正、期限が負なら発行しない。
+  pub fn issue(self: &mut ApprovalBook, approver: &String, actor: &String, op: &String, spec_version: Int, args: &Bytes, expires_at: Int) -> Result<Bytes, ApprovalError>
+    intent "操作の内容に結び付いた単回の承認を発行する（トークンは簿に残さない）"
+    requires none
+    ensures none
+    effects random
+  {
+    return self.issue_digest(&approver, &actor, &op, spec_version, &sha256(&args), expires_at);
   }
 
   // 範囲: トークンを内容と照合し、合えば使用済みにして承認者の名前を返す。無い・使用済み・期限切れ・内容の不一致は使えない（不一致・期限切れ・不明では消費しない）。

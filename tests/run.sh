@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -15,6 +15,8 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/censor_k3b.sigil
 "$SIGIL" check --root . kura/approval.sigil
 "$SIGIL" check --root . tests/approval_k4a.sigil
+"$SIGIL" check --root . kura/approval_request.sigil
+"$SIGIL" check --root . tests/approval_request_k4b.sigil
 "$SIGIL" check --root . tests/exec_k3b2.sigil
 "$SIGIL" check --root . tests/demo_k3b2.sigil
 
@@ -78,7 +80,7 @@ echo "K3b-1 も全て通った"
 echo "== 9. K4a 承認: 公開 API の面（ADR 0001 決定 2）"
 pspec="$("$SIGIL" spec --root . kura/approval.sigil)"
 pmethods="$(printf '%s\n' "$pspec" | sed -n 's/^メソッド \(ApprovalBook\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-pwant="ApprovalBook.image ApprovalBook.issue ApprovalBook.len ApprovalBook.new ApprovalBook.redeem "
+pwant="ApprovalBook.image ApprovalBook.issue ApprovalBook.issue_digest ApprovalBook.len ApprovalBook.new ApprovalBook.redeem "
 if [ "$pmethods" != "$pwant" ]; then
   echo "承認簿の公開メソッドの集合が想定と違う: [$pmethods] (想定 [$pwant])" >&2
   echo "新しい公開メソッドを足すときは、トークンを返さず、単回使用・内容への結び付けを壊さないことを確認して想定を更新すること" >&2
@@ -106,3 +108,18 @@ echo "ok: ApiReply の公開メソッド = $hmethods"
 echo "K3b-2 実行試験も全て通った"
 "$SIGIL" --root . --allow console --allow random --allow clock --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* tests/demo_k3b2.sigil
 echo "K3b-2 最小デモも通った"
+
+echo "== 12. K4b 承認要求の経路の核: 公開 API の面と実行試験（ADR 0001 決定 2・決定 3）"
+qspec="$("$SIGIL" spec --root . kura/approval_request.sigil)"
+qmethods="$(printf '%s\n' "$qspec" | sed -n 's/^メソッド \(RequestQueue\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+qwant="RequestQueue.all RequestQueue.approve RequestQueue.get RequestQueue.image RequestQueue.len RequestQueue.new RequestQueue.pending RequestQueue.reject RequestQueue.submit "
+if [ "$qmethods" != "$qwant" ]; then
+  echo "承認要求待ち行列の公開メソッドの集合が想定と違う: [$qmethods] (想定 [$qwant])" >&2
+  exit 1
+fi
+if printf '%s\n' "$qspec" | awk '/^(メソッド|関数) .*（公開）/{p=1;next} /^(メソッド|関数|構造体|列挙型) /{p=0} p&&/戻り値:.*Secret/{bad=1} END{exit bad?0:1}'; then
+  echo "kura/approval_request.sigil の公開の戻り値に Secret がある" >&2; exit 1
+fi
+echo "ok: RequestQueue の公開メソッド = $qmethods"
+"$SIGIL" --root . --allow random tests/approval_request_k4b.sigil
+echo "K4b も全て通った"
