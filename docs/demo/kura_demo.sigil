@@ -12,7 +12,7 @@ use kura.vault.Vault;
 
 // Kura のデモ（docs/demo/README.md の手順で使う）。K1 保管・K3 操作代行・K2 監査を 1 回の実行で一周する。
 // 値はすべてダミー。本物の鍵や秘密を入れない。
-// 実際のネットワーク呼び出しは未実装なので、「宛先からの応答」は手で作ったバイト列で代用する。
+// この部品デモでは実際のネットワーク呼び出しをせず、「宛先からの応答」は手で作ったバイト列で代用する（実際の呼び出しは README の 4 節）。
 
 fn kek() -> Secret
   intent "デモ用の鍵暗号鍵（KEK）。本物の鍵ではない 32 バイト"
@@ -246,7 +246,7 @@ fn run() -> Result<Int, Int>
   }
 
   console.log(&"");
-  console.log(&"== 3. 承認つきの操作（K4a の核。承認の経路はまだ無いので、承認簿を直接使う）");
+  console.log(&"== 3. 承認つきの操作（K4a の核。この部品デモでは承認の経路を通さず、承認簿を直接使う）");
   let mut book = ApprovalBook.new();
   let token = book.issue(&"alice", &"agent-1", &"refund", 1, &args, 1000).map_err(|e| 10)?;
   console.log(&"人間 alice が、agent-1 の refund（この引数・期限 1000）を 1 回だけ承認した");
