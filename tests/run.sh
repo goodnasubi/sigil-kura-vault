@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a の試験。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -28,6 +28,9 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . kura/cli.sigil
 "$SIGIL" check --root . kura/main.sigil
 "$SIGIL" check --root . tests/cli_k6b.sigil
+"$SIGIL" check --root . kura/server.sigil
+"$SIGIL" check --root . kura/server_main.sigil
+"$SIGIL" check --root . tests/server_k7a.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
@@ -221,3 +224,75 @@ if grep -q 'dummy-cli-' "$ST" "$KURA_TMP_E"/out*; then echo "秘密・依頼の�
 [ "$(stat -c %a "$ST")" = "600" ] || { echo "状態ファイルの権限が 0600 でない" >&2; exit 1; }
 [ "$(stat -c %a "$KURA_TMP_E/.state.lock")" = "600" ] || { echo "ロックファイルの権限が 0600 でない" >&2; exit 1; }
 echo "K6b 実バイナリの一周も通った"
+
+echo "== 21. K7a ローカル常駐サーバー最小版: 公開 API の面（秘密・承認トークンを返す入口が無い。ADR 0001 決定 2）"
+sspec="$("$SIGIL" spec --root . kura/server.sigil)"
+sfuncs="$(printf '%s\n' "$sspec" | sed -n 's/^関数 \([a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+swant_f="parse_server_args server_config "
+if [ "$sfuncs" != "$swant_f" ]; then
+  echo "サーバーの公開関数の集合が想定と違う: [$sfuncs] (想定 [$swant_f])" >&2
+  exit 1
+fi
+smethods="$(printf '%s\n' "$sspec" | sed -n 's/^メソッド \(LocalServer\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
+swant_m="LocalServer.local_port LocalServer.open LocalServer.serve "
+if [ "$smethods" != "$swant_m" ]; then
+  echo "LocalServer の公開メソッドの集合が想定と違う: [$smethods] (想定 [$swant_m])" >&2
+  exit 1
+fi
+if printf '%s\n' "$sspec" | awk '/^(メソッド|関数) .*（公開）/{p=1;next} /^(メソッド|関数|構造体|列挙型) /{p=0} p&&/戻り値:.*(Secret|Held)/{bad=1} END{exit bad?0:1}'; then
+  echo "kura/server.sigil の公開の戻り値に Secret・承認トークンがある" >&2; exit 1
+fi
+echo "ok: サーバーの公開関数 = $sfuncs / メソッド = $smethods"
+
+echo "== 22. K7a ローカル常駐サーバー最小版: 境界検証の実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+KURA_TMP_F="$(mktemp -d)"
+trap 'rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C" "$KURA_TMP_D" "$KURA_TMP_E" "$KURA_TMP_F"' EXIT
+KURA_TEST_DIR="$KURA_TMP_F" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.server=127.0.0.1:* --allow net.client=127.0.0.1:* --allow fs.read="$KURA_TMP_F" --allow fs.write="$KURA_TMP_F" tests/server_k7a.sigil
+echo "K7a 境界検証も全て通った"
+
+echo "== 23. K7a ローカル常駐サーバー最小版: 実バイナリでの一周（127.0.0.1 限定・ロック競合拒否・秘密非漏えい）"
+"$SIGIL" build --raw-argv kura/server_main.sigil main -o "$KURA_TMP_F/kura-server" >/dev/null
+SRV="$KURA_TMP_F/kura-server"; SST="$KURA_TMP_F/srv.state"; SKEK="$KURA_TMP_F/srv.kek"
+head -c 32 /dev/urandom > "$SKEK"
+"$K" init "$SST" "$SKEK" 600 >/dev/null
+if "$SRV" "$SST" "$SKEK" 0.0.0.0 0 >"$KURA_TMP_F/err_host" 2>&1; then echo "0.0.0.0 待ち受けが成功した" >&2; exit 1; fi
+grep -qx host_not_loopback "$KURA_TMP_F/err_host"
+if "$SRV" "$KURA_TMP_F/missing.state" "$SKEK" 127.0.0.1 0 >"$KURA_TMP_F/err_miss" 2>&1; then echo "不存在状態ファイルで起動が成功した" >&2; exit 1; fi
+"$SRV" "$SST" "$SKEK" 127.0.0.1 0 >"$KURA_TMP_F/srv.out" 2>"$KURA_TMP_F/srv.err" &
+SRV_PID=$!
+trap 'kill "$SRV_PID" 2>/dev/null || true; rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C" "$KURA_TMP_D" "$KURA_TMP_E" "$KURA_TMP_F"' EXIT
+SRV_PORT=""
+for _ in $(seq 1 50); do
+  if [ "$(wc -l < "$KURA_TMP_F/srv.out")" -ge 2 ]; then
+    SRV_PORT="$(sed -n '2p' "$KURA_TMP_F/srv.out")"
+    break
+  fi
+  sleep 0.1
+done
+[ -n "$SRV_PORT" ] || { echo "サーバーの待ち受けポートが取得できない" >&2; exit 1; }
+grep -qx listening "$KURA_TMP_F/srv.out"
+# 常駐中は同じ状態ファイルへの CLI 書き込みが排他ロックで busy 拒否される
+if "$K" put "$SST" "$SKEK" api/conflict <<< "dummy-conflict" >"$KURA_TMP_F/err_busy" 2>&1; then echo "サーバー常駐中の CLI put が成功した" >&2; exit 1; fi
+grep -qx busy "$KURA_TMP_F/err_busy"
+# HTTP で秘密登録・読み出し拒否・仕様登録・依頼(pending)・自己承認拒否・許可・監査確認を一周
+curl -sS -f --data-binary $'api/demo\ndummy-srv-secret-K7A-SMOKE\n' "http://127.0.0.1:${SRV_PORT}/v1/secrets" >"$KURA_TMP_F/r1"
+grep -qx ok "$KURA_TMP_F/r1"
+CODE_GET="$(curl -sS -o "$KURA_TMP_F/r_get" -w '%{http_code}' "http://127.0.0.1:${SRV_PORT}/v1/secrets")"
+[ "$CODE_GET" = "405" ] || { echo "GET /v1/secrets が 405 でない: $CODE_GET" >&2; exit 1; }
+curl -sS -f --data-binary $'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n3\nyes\n' "http://127.0.0.1:${SRV_PORT}/v1/ops" >"$KURA_TMP_F/r2"
+grep -qx ok "$KURA_TMP_F/r2"
+curl -sS -f --data-binary $'agent-1\npay\n127.0.0.1:9\nPOST\n/v1/pay\ndummy-srv-arg-K7A-SMOKE' "http://127.0.0.1:${SRV_PORT}/v1/call" >"$KURA_TMP_F/r3"
+grep -qx pending "$KURA_TMP_F/r3"
+CODE_SELF="$(curl -sS -o "$KURA_TMP_F/r_self" -w '%{http_code}' --data-binary $'allow\nagent-1\n' "http://127.0.0.1:${SRV_PORT}/v1/requests/1/decide")"
+[ "$CODE_SELF" = "403" ] || { echo "自己承認が 403 でない: $CODE_SELF" >&2; exit 1; }
+grep -qx self_approval "$KURA_TMP_F/r_self"
+curl -sS -f --data-binary $'allow\nalice\n' "http://127.0.0.1:${SRV_PORT}/v1/requests/1/decide" >"$KURA_TMP_F/r4"
+grep -qx approved "$KURA_TMP_F/r4"
+curl -sS -f "http://127.0.0.1:${SRV_PORT}/v1/audit" >"$KURA_TMP_F/r5"
+grep -qx intact "$KURA_TMP_F/r5"
+kill "$SRV_PID" 2>/dev/null || true
+wait "$SRV_PID" 2>/dev/null || true
+if grep -q 'dummy-srv-' "$SST" "$KURA_TMP_F"/r* "$KURA_TMP_F/srv.out" "$KURA_TMP_F/srv.err"; then echo "秘密・依頼の引数が状態ファイルまたは出力に現れた" >&2; exit 1; fi
+[ "$(stat -c %a "$SST")" = "600" ] || { echo "状態ファイルの権限が 0600 でない" >&2; exit 1; }
+[ "$(stat -c %a "$KURA_TMP_F/.srv.state.lock")" = "600" ] || { echo "ロックファイルの権限が 0600 でない" >&2; exit 1; }
+echo "K7a 実バイナリの一周も通った"
