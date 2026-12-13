@@ -1,11 +1,12 @@
-# Kura デモ手順書（K1〜K8a の現状に対応）
+# Kura デモ手順書（K1〜K12a の現状に対応）
 
 この手順で、Kura に秘密を預け、AI エージェントに秘密の中身を見せないまま操作を代行させ、
 その記録を監査ログで確かめ、秘密を読み出す公開 API が無いことを確かめます。
-手順は 2 つに分かれます。
+手順は 3 つに分かれます。
 
 - **A. 部品デモ（2・3 節）**: Sigil のプログラム `docs/demo/kura_demo.sigil` が Kura の部品（保管庫・操作ゲート・承認簿・監査ログ）を直接呼び、仕組みの核を一周します。
 - **B. 実物の一周（4 節）**: 実際にビルドした常駐サーバー（K7）とエージェント向けクライアント（K8a）を、ダミー秘密とローカルの受け口だけで動かします。人間用の資格つき登録 → クライアントで操作依頼 → 承認要求の要約確認 → 資格つき決定 → 単回実行 → 監査確認、そして資格なしの登録・決定が拒否されること、クライアントに登録・決定・秘密読み出しの経路が無いことを、その場で確かめます。
+- **C. 運用の一周（5 節）**: 4 節で作った実行ファイルで、資格の取り違え・誤った資格の拒否、署名つき確認点の発行と検証、登録資格・承認資格・署名鍵・KEK の更新と旧鍵の失効、バックアップの書き出しと確認点つきの復元（古い像の拒否を含む）、秘密を読み出す経路が無いことを確かめます（K9〜K12a）。
 
 使うのは、このリポジトリに今あるコード（`kura/`）と試験（`tests/`）、`docs/demo/kura_demo.sigil` だけです。
 追加で `python3`（ローカルの受け口用）と `curl` が要ります。
@@ -20,16 +21,20 @@
   `DUMMY-KEY-not-a-real-secret-0000` です。本物の鍵や秘密は入れないでください。
   ダミーの値を書き換えるときは 32 バイト以上にしてください。今の `Vault.hmac` は、32 バイト未満の秘密では
   標準ライブラリの契約違反でプロセスが異常停止します（PR #16 で報告済みの未修正の問題）。
-- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K8a まで実装済み）。
+- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K12a まで実装済み）。
   - 保管（K1）・監査ログ（K2）・操作ゲートと応答の検閲（K3）・承認フロー（K4）・ファイル保存（K5）
   - ローカル CLI（K6b）と、127.0.0.1 限定の常駐サーバー（K7a）。許可・却下（K7b）と、秘密・操作仕様の登録（K7c）にはそれぞれ別の資格が必要です（K9b）。資格なし・誤資格の試みは監査に残ります（K9a）。
   - エージェント向けクライアント（K8a）。操作依頼・承認要求の要約確認・監査確認の 4 コマンドだけで、ファイルを開かず、127.0.0.1 以外へは接続しません。
+  - 署名つき確認点（K10a・K10b）。監査ログの切り詰め・巻き戻しを、状態像の外に置いた確認点と固定した公開鍵で検出します（`kura-cli checkpoint`）。
+  - 鍵・資格・署名鍵の更新（K11a・K11b）。KEK・登録資格・承認資格・署名鍵を更新し、旧い鍵での状態読み込み・サーバー起動・確認点発行を拒否します（`kura-cli rotate-kek` / `rotate-credentials` / `rotate-signing-key`）。
+  - バックアップと復元（K12a）。暗号化したままの像を書き出し、新しい状態像へだけ復元します。確認点を渡せば、古い像への巻き戻しを拒否します（`kura-cli backup` / `restore`）。
   - 宛先への実際の呼び出し（K3b-2）。保管した秘密を Bearer 認証ヘッダに使う HTTP/1.1 呼び出しです。この手順ではローカルの受け口（`python3` の小さなサーバー）だけに送ります。
 
   次のものはまだ無いので、手順にも出てきません。
   - 外部公開・ネットワーク待ち受けの公開（0.0.0.0 等）・TLS 終端
   - 承認の通知・画面（UI）、承認者・登録者の本人確認（rune-auth 連携）。資格が示すのは人間側の経路を通ったことだけで、個人の確認ではありません。
   - 実在サービスへの本番呼び出しとその運用
+  - バックアップの自動送信・定期実行、確認点や鍵の外部保管先への自動配布（人間の運用です）
 
   なお、2・3 節の部品デモは Kura の部品を直接呼ぶ版です。操作の実行は、保管した秘密を鍵にした HMAC-SHA256 で引数に署名し、認証子を返すところまでで、「宛先からの応答」は手で作ったバイト列で代用します。実際の呼び出しは 4 節で確かめます。
 
@@ -63,7 +68,7 @@ cd ../kura
 bash tests/run.sh
 ```
 
-K1〜K8a の検査と実行試験、実バイナリでの一周が順に流れ、最後に `K8b デモも通った` と出れば成功です（部品デモの検査・実行もここに含まれます）。
+K1〜K12a の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、K12a の `K12a 実バイナリの一周も通った` もここに含まれます）。
 途中で止まった場合は、直前に表示された節の見出しが失敗した箇所です。
 （root で実行すると、読めないファイルを作っても読めてしまうため、K6b の試験の 1 件が失敗します。非 root のアカウントで実行してください。CI は非 root です。）
 
@@ -180,6 +185,7 @@ charge を 3 回目: 拒否 OverLimit（回数の上限を超えた）
 ```text
 メソッド Vault.new（公開）
 メソッド Vault.put（公開）
+メソッド Vault.rotate_kek（公開）
 メソッド Vault.to_bytes（公開）
 メソッド Vault.from_bytes（公開）
 メソッド Vault.contains（公開）
@@ -191,7 +197,7 @@ charge を 3 回目: 拒否 OverLimit（回数の上限を超えた）
 メソッド Vault.load_file（公開）
 ```
 
-書き込み（`put`）と、使用した結果だけを返すもの（`hmac` は認証子、`censor` は検閲後のバイト列、`http_call` は検閲後の応答）、
+書き込み（`put`）、KEK の更新（`rotate_kek`。戻り値は件数 `Int` で、秘密は返しません）、使用した結果だけを返すもの（`hmac` は認証子、`censor` は検閲後のバイト列、`http_call` は検閲後の応答）、
 暗号化済みの像（`to_bytes`・`from_bytes`・`save_file`・`load_file`）、有無と数（`contains`・`count`）だけで、
 秘密の値を返すメソッドはありません。各メソッドの戻り値の型は、`grep` を外して全文を表示すると確かめられます。
 
@@ -509,6 +515,598 @@ kill "$SRV" "$RCV"; wait 2>/dev/null
 - 両資格はそれぞれ 0600・32 バイトで、鍵と異なる値が必要です。同一ファイルや同一値の指定は待ち受け前に `same_credentials` で拒否されます。役割の取り違えも誤資格です。資格なし・誤資格の試みは拒否され、承認の監査ログへ経路の種別だけが記録されます（4-5。K9a）。
 - 検証に使った値はすべてダミーです。秘密の実値・資格の値・鍵の値は、この文書にも記録にも含まれていません。
 
+## 5. 運用の一周: 資格の分離・確認点・鍵の更新・バックアップと復元（約 5 分）
+
+4 節で作った実行ファイル（`kura-cli`・`kura-server`・`kura-client`）と受け口（`receiver.py`）で、K9〜K12a の運用を一周します。
+4 節の続きとして、`work` ディレクトリで実行します（4 節でサーバーと受け口を止めてあること。4-1 を飛ばした場合は、先に 4-1 を実行してください）。
+状態像・鍵・資格・署名鍵・確認点・バックアップはすべて新しいディレクトリ `s5` の中に作ります。値はすべてダミーです。
+
+人間側の経路（`kura-cli`）は、状態像と鍵ファイルの両方を持つ人だけが実行できます。エージェントに渡すのは、4 節と同じく `kura-client` とポート番号だけです。
+
+### 5-0. 準備: 鍵・資格・署名鍵を作り、状態像を用意する
+
+```bash
+mkdir s5 && cd s5
+K=../kura-cli; SRV=../kura-server; CL=../kura-client
+
+python3 ../receiver.py 18080 &
+RCV=$!
+
+# 鍵（KEK）・登録資格・承認資格・署名鍵（新旧）は、互いに独立した 32 バイトの乱数を新しいファイルに作る（0600）
+for f in kek1 kek2 reg1 reg2 app1 app2 sk1 sk2; do (umask 077; set -C; head -c 32 /dev/urandom > "$f.bin"); done
+
+$K init state.bin kek1.bin 600; echo "終了コード: $?"
+printf 'DUMMY-demo-secret-0001\n' | $K put state.bin kek1.bin api/demo; echo "終了コード: $?"
+printf 'pay\n1\n127.0.0.1:18080\nPOST\n/v1/pay\napi/demo\n5\nyes\n' | $K register state.bin kek1.bin; echo "終了コード: $?"
+$K audit state.bin kek1.bin
+```
+
+```text
+ok
+終了コード: 0
+ok
+終了コード: 0
+ok
+終了コード: 0
+ok
+0
+intact
+0
+intact
+```
+
+`audit` の出力は、順に操作ゲートの監査の件数と完全性、承認の監査ログの件数と完全性です（ここまでは両方 0 件）。
+
+署名鍵は P-256 の秘密鍵として使える範囲の値が必要です。乱数が範囲外になる確率は無視できるほど小さいですが、あとの `checkpoint pubkey` が拒否したら `sk1.bin` を作り直してください。
+
+### 5-1. 資格の分離: 取り違え・誤った資格の試みが拒否され、監査に残る（K9a・K9b）
+
+登録資格 `reg1.bin` と承認資格 `app1.bin` で常駐サーバーを起動し、エージェントに承認が要る操作を依頼させます。
+
+```bash
+$SRV state.bin kek1.bin reg1.bin app1.bin 127.0.0.1 0 > srv.out 2> srv.err &
+SV=$!
+until [ "$(wc -l < srv.out)" -ge 2 ]; do sleep 0.1; done
+PORT="$(sed -n 2p srv.out)"
+
+printf 'amount=100\n' | $CL "$PORT" call agent-1 pay 127.0.0.1:18080 POST /v1/pay; echo "終了コード: $?"
+```
+
+```text
+ok
+pending
+1
+終了コード: 0
+```
+
+次の 3 つの試みは、いずれも拒否されます。
+
+```bash
+# 登録資格で承認の決定を試みる（資格の取り違え）
+{ cat reg1.bin; printf '\nallow\nalice\n'; } |
+  curl -sS --noproxy '*' -w '\nHTTP %{http_code}\n' --data-binary @- "http://127.0.0.1:$PORT/v1/requests/1/decide"
+# 承認資格で秘密の登録を試みる（資格の取り違え）
+{ cat app1.bin; printf '\napi/demo2\nDUMMY-demo-secret-0002\n'; } |
+  curl -sS --noproxy '*' -w '\nHTTP %{http_code}\n' --data-binary @- "http://127.0.0.1:$PORT/v1/secrets"
+# どのファイルとも無関係な乱数の資格で決定を試みる（誤った資格）
+{ head -c 32 /dev/urandom; printf '\nallow\nalice\n'; } |
+  curl -sS --noproxy '*' -w '\nHTTP %{http_code}\n' --data-binary @- "http://127.0.0.1:$PORT/v1/requests/1/decide"
+```
+
+```text
+rejected
+approval_required
+
+HTTP 403
+rejected
+approval_required
+
+HTTP 403
+rejected
+approval_required
+
+HTTP 403
+```
+
+拒否された試みは、承認の監査ログに経路の種別と「拒否」だけが 1 件ずつ記録されます（資格・秘密・依頼本文は記録されません）。
+
+```bash
+$CL "$PORT" audit
+```
+
+```text
+ok
+1
+intact
+4
+intact
+```
+
+操作ゲート側は依頼 1 件、承認側は承認要求の登録 1 件と拒否された試み 3 件の合計 4 件です。拒否の理由の語はどれも `approval_required` で、登録側の資格違いも同じ語になります（理由の語が経路を区別しない点は、この手順では直さず PR 本文で報告しています）。
+
+正しい承認資格で許可し、エージェントが単回実行します。
+
+```bash
+{ cat app1.bin; printf '\nallow\nalice\n'; } |
+  curl -sS --noproxy '*' -w '\nHTTP %{http_code}\n' --data-binary @- "http://127.0.0.1:$PORT/v1/requests/1/decide"
+printf 'amount=100\n' | $CL "$PORT" call agent-1 pay 127.0.0.1:18080 POST /v1/pay; echo "終了コード: $?"
+$CL "$PORT" audit
+kill "$SV"; wait "$SV" 2>/dev/null
+```
+
+```text
+ok
+1
+agent-1
+pay
+1
+approved
+alice
+1797191962
+
+HTTP 200
+ok
+done
+200
+{"status":"ok","note":"dummy receiver"}
+終了コード: 0
+ok
+3
+intact
+5
+intact
+```
+
+許可の期限（`1797191962`）は実行ごとに変わります。操作ゲートは 3 件、承認側は 5 件（登録 1・許可 1・拒否された試み 3）です。以降の人間側の操作は、サーバーを止めた状態（このあと 5-2 以降は `kura-cli` だけ）で行います。
+
+### 5-2. 署名つき確認点を発行して検証する（K10a・K10b）
+
+署名鍵 `sk1.bin` の公開鍵を書き出し、操作ゲート側（`gate`）と承認側（`approval`）の確認点を状態像とは別のファイルへ発行します。公開鍵は、信頼できる別の経路で検証する側へ渡して固定（pin）します。
+
+```bash
+$K checkpoint pubkey sk1.bin sk1.pub; echo "終了コード: $?"
+$K checkpoint issue state.bin kek1.bin sk1.bin gate gate.cp reg1.bin app1.bin; echo "終了コード: $?"
+$K checkpoint issue state.bin kek1.bin sk1.bin approval approval.cp reg1.bin app1.bin; echo "終了コード: $?"
+stat -c '%a %n' sk1.pub gate.cp approval.cp
+$K checkpoint verify state.bin kek1.bin sk1.pub gate gate.cp; echo "終了コード: $?"
+$K checkpoint verify state.bin kek1.bin sk1.pub approval approval.cp; echo "終了コード: $?"
+```
+
+```text
+ok
+終了コード: 0
+ok
+3
+終了コード: 0
+ok
+5
+終了コード: 0
+600 sk1.pub
+600 gate.cp
+600 approval.cp
+ok
+verified
+3
+終了コード: 0
+ok
+verified
+5
+終了コード: 0
+```
+
+発行の 2 行目の数は確認点が覆う記録の件数です。検証側が拒否するべき場合も確かめます（いずれも終了コード 1 で、`rejected` と理由の語を出します）。
+
+```bash
+# 種別の取り違え（承認側として gate の確認点を検証）
+$K checkpoint verify state.bin kek1.bin sk1.pub approval gate.cp; echo "終了コード: $?"
+# 別の署名鍵の公開鍵で検証
+(umask 077; set -C; head -c 32 /dev/urandom > skx.bin); $K checkpoint pubkey skx.bin skx.pub >/dev/null
+$K checkpoint verify state.bin kek1.bin skx.pub gate gate.cp; echo "終了コード: $?"
+# 確認点ファイルが無い
+$K checkpoint verify state.bin kek1.bin sk1.pub gate nothing.cp; echo "終了コード: $?"
+```
+
+```text
+rejected
+wrong_side
+終了コード: 1
+rejected
+bad_signature
+終了コード: 1
+rejected
+missing_checkpoint
+終了コード: 1
+```
+
+### 5-3. 登録資格・承認資格を更新し、旧資格を失効させる（K11b）
+
+```bash
+$K rotate-credentials state.bin kek1.bin reg1.bin reg2.bin app1.bin app2.bin sk1.bin; echo "終了コード: $?"
+$K audit state.bin kek1.bin
+```
+
+```text
+ok
+終了コード: 0
+ok
+3
+intact
+6
+intact
+```
+
+承認の監査ログが 1 件（`admin:rotate_credentials`）増えて 6 件になりました。旧資格、取り違えた資格でのサーバー起動は、待ち受け前に拒否されます。
+
+```bash
+$SRV state.bin kek1.bin reg1.bin app1.bin 127.0.0.1 0; echo "終了コード: $?"
+$SRV state.bin kek1.bin app2.bin reg2.bin 127.0.0.1 0; echo "終了コード: $?"
+```
+
+```text
+rejected
+credential_mismatch
+終了コード: 1
+rejected
+credential_mismatch
+終了コード: 1
+```
+
+承認の監査ログが伸びたので、承認側の確認点は古くなります。操作ゲート側は変わりません。承認側を再発行すると、既存の確認点との連続性が照合されたうえで新しい点になります。
+
+```bash
+$K checkpoint verify state.bin kek1.bin sk1.pub approval approval.cp; echo "終了コード: $?"
+$K checkpoint verify state.bin kek1.bin sk1.pub gate gate.cp; echo "終了コード: $?"
+$K checkpoint issue state.bin kek1.bin sk1.bin approval approval.cp reg2.bin app2.bin; echo "終了コード: $?"
+$K checkpoint verify state.bin kek1.bin sk1.pub approval approval.cp; echo "終了コード: $?"
+```
+
+```text
+rejected
+stale_checkpoint
+終了コード: 1
+ok
+verified
+3
+終了コード: 0
+ok
+6
+終了コード: 0
+ok
+verified
+6
+終了コード: 0
+```
+
+### 5-4. 署名鍵を更新し、旧署名鍵を失効させる（K11b）
+
+既存の確認点を新署名鍵へ引き継ぎ（`--gate` / `--approval`）、新しい公開鍵 `sk2.pub` を書き出します。
+
+```bash
+$K rotate-signing-key state.bin kek1.bin sk1.bin sk2.bin sk2.pub reg2.bin app2.bin --gate gate.cp --approval approval.cp; echo "終了コード: $?"
+$K checkpoint issue state.bin kek1.bin sk1.bin approval approval_old.cp; echo "終了コード: $?"
+ls approval_old.cp
+$K checkpoint verify state.bin kek1.bin sk2.pub gate gate.cp; echo "終了コード: $?"
+$K checkpoint verify state.bin kek1.bin sk1.pub gate gate.cp; echo "終了コード: $?"
+```
+
+```text
+ok
+終了コード: 0
+rejected
+signing_key_mismatch
+終了コード: 1
+ls: cannot access 'approval_old.cp': No such file or directory
+ok
+verified
+3
+終了コード: 0
+rejected
+bad_signature
+終了コード: 1
+```
+
+旧署名鍵での発行は `signing_key_mismatch` で拒否され、確認点ファイルは作られません。引き継いだ確認点は新しい公開鍵で検証でき、旧い公開鍵では `bad_signature` になります。検証する側には、新しい公開鍵 `sk2.pub` を信頼できる別の経路で渡して固定し直してください。承認の監査ログがまた 1 件増えるので、承認側を新署名鍵で再発行します。
+
+```bash
+$K checkpoint verify state.bin kek1.bin sk2.pub approval approval.cp; echo "終了コード: $?"
+$K checkpoint issue state.bin kek1.bin sk2.bin approval approval.cp reg2.bin app2.bin; echo "終了コード: $?"
+$K checkpoint verify state.bin kek1.bin sk2.pub approval approval.cp; echo "終了コード: $?"
+```
+
+```text
+rejected
+stale_checkpoint
+終了コード: 1
+ok
+7
+終了コード: 0
+ok
+verified
+7
+終了コード: 0
+```
+
+### 5-5. KEK を更新し、旧 KEK を失効させる（K11a）
+
+```bash
+$K rotate-kek state.bin kek1.bin kek2.bin reg2.bin app2.bin sk2.bin; echo "終了コード: $?"
+$K audit state.bin kek1.bin; echo "旧 KEK での監査確認 終了コード: $?"
+$SRV state.bin kek1.bin reg2.bin app2.bin 127.0.0.1 0; echo "旧 KEK でのサーバー起動 終了コード: $?"
+$K audit state.bin kek2.bin; echo "新 KEK での監査確認 終了コード: $?"
+```
+
+```text
+ok
+終了コード: 0
+rejected
+bad_state_file
+旧 KEK での監査確認 終了コード: 1
+rejected
+bad_state_file
+旧 KEK でのサーバー起動 終了コード: 1
+ok
+3
+intact
+8
+intact
+新 KEK での監査確認 終了コード: 0
+```
+
+旧 KEK では状態像を読み込めません（`bad_state_file`）。KEK の更新も承認の監査ログに 1 件記録されるので（8 件）、承認側の確認点を再発行します。操作ゲート側の確認点は、新 KEK でもそのまま検証を通ります。
+
+```bash
+$K checkpoint verify state.bin kek2.bin sk2.pub gate gate.cp; echo "終了コード: $?"
+$K checkpoint issue state.bin kek2.bin sk2.bin approval approval.cp reg2.bin app2.bin; echo "終了コード: $?"
+```
+
+```text
+ok
+verified
+3
+終了コード: 0
+ok
+8
+終了コード: 0
+```
+
+### 5-6. バックアップを書き出し、確認点つきで復元する（K12a）
+
+現行の KEK（`kek2.bin`）で、更新後の像をバックアップします。バックアップは暗号化したままの像で、鍵・資格・署名鍵・平文の秘密は含みません。既存のファイルは上書きされません。
+
+```bash
+$K backup state.bin kek2.bin backup-old.bin; echo "終了コード: $?"
+stat -c '%a %s' backup-old.bin
+cmp state.bin backup-old.bin && echo "状態像と同じ内容"
+$K backup state.bin kek2.bin backup-old.bin; echo "既存への書き出し 終了コード: $?"
+```
+
+```text
+ok
+終了コード: 0
+600 2622
+状態像と同じ内容
+rejected
+already_exists
+既存への書き出し 終了コード: 1
+```
+
+バックアップの大きさ（`2622`）は実行ごとに変わることがあります。次に、状態像を進めます（依頼 1 件と許可 1 件）。確認点を発行し直し、新しい像もバックアップします。
+
+```bash
+printf 'amount=200\n' | $K call state.bin kek2.bin agent-1 pay 127.0.0.1:18080 POST /v1/pay >/dev/null
+$K decide state.bin kek2.bin 2 allow alice >/dev/null
+$K checkpoint issue state.bin kek2.bin sk2.bin gate gate.cp reg2.bin app2.bin; $K checkpoint issue state.bin kek2.bin sk2.bin approval approval.cp reg2.bin app2.bin
+$K backup state.bin kek2.bin backup-new.bin; echo "終了コード: $?"
+$K audit state.bin kek2.bin
+```
+
+```text
+ok
+4
+ok
+10
+ok
+終了コード: 0
+ok
+4
+intact
+10
+intact
+```
+
+復元は、固定した公開鍵（`sk2.pub`）と最新の確認点（`gate.cp`・`approval.cp`）を渡して行います。確認点より古い像、鍵が合わない像、改ざんした像は拒否され、復元先は作られません。拒否の理由が違うことに注目してください。
+
+```bash
+mkdir r
+CP="--pubkey sk2.pub --gate gate.cp --approval approval.cp"
+
+# 確認点より古い像（巻き戻し）: 鍵は合っているが、確認点の照合で拒否される
+$K restore backup-old.bin kek2.bin r/old $CP; echo "終了コード: $?"
+# 新しい像でも、現行でない鍵（旧 KEK）では復元できない
+$K restore backup-new.bin kek1.bin r/wrongkey $CP; echo "終了コード: $?"
+# 1 バイト改ざんした像
+python3 - <<'PYEOF'
+d = bytearray(open("backup-new.bin", "rb").read()); d[len(d) // 2] ^= 0xFF
+open("backup-tamper.bin", "wb").write(bytes(d))
+PYEOF
+$K restore backup-tamper.bin kek2.bin r/tamper $CP; echo "終了コード: $?"
+ls r | wc -l
+```
+
+```text
+rejected
+truncated
+終了コード: 1
+rejected
+key_mismatch
+終了コード: 1
+rejected
+bad_backup_file
+終了コード: 1
+0
+```
+
+古い像は `truncated`（確認点より短い履歴）、鍵違いは `key_mismatch`、改ざんは `bad_backup_file` で、どれも `r` の中にファイルが残りません。確認点を渡さずに復元すると古い像も受理されてしまうため、確認点を渡す運用が前提です（README の運用前提を参照）。
+
+同じ現行 KEK で新しい像を復元します。
+
+```bash
+$K restore backup-new.bin kek2.bin r/new $CP; echo "終了コード: $?"
+stat -c '%a' r/new
+$K audit r/new kek2.bin
+$K restore backup-new.bin kek2.bin r/new; echo "既存の復元先 終了コード: $?"
+```
+
+```text
+ok
+終了コード: 0
+600
+ok
+4
+intact
+11
+intact
+rejected
+already_exists
+既存の復元先 終了コード: 1
+```
+
+復元の成立が承認の監査ログへ `admin:restore` として 1 件記録され、10 件から 11 件になっています（バックアップの書き出しは記録されません）。この件数は元の状態像（10 件）の確認点より新しいので、復元後は承認側の確認点を再発行してから使います。
+
+```bash
+$K checkpoint verify r/new kek2.bin sk2.pub approval approval.cp; echo "再発行前 終了コード: $?"
+$K checkpoint issue r/new kek2.bin sk2.bin approval approval_restored.cp reg2.bin app2.bin; echo "終了コード: $?"
+$K checkpoint verify r/new kek2.bin sk2.pub approval approval_restored.cp; echo "再発行後 終了コード: $?"
+```
+
+```text
+rejected
+stale_checkpoint
+再発行前 終了コード: 1
+ok
+11
+終了コード: 0
+ok
+verified
+11
+再発行後 終了コード: 0
+```
+
+`approval_restored.cp` は復元先の像に対する新しい点です。元の `approval.cp` を置き換える場合は、人間の運用として古い像・古い確認点の廃棄を決めてください。
+
+### 5-7. 秘密を読み出す経路が無いことと、漏れが無いことを確かめる
+
+確認した経路は 4 つです。
+
+```bash
+# (1) 人間側 CLI: 読み出しを思わせるコマンドは存在しない（使い方の誤り。終了コード 2）
+for c in get read show export dump; do $K "$c" state.bin kek2.bin api/demo </dev/null >/dev/null 2>&1; echo "kura-cli $c: $?"; done
+
+# (2) エージェント向けクライアント: 同様に存在しない
+$CL 1 get api/demo </dev/null; echo "kura-client get: $?"
+
+# (3) サーバー: 新しい状態像で起動し、読み出し・バックアップ・復元・状態取得の経路を GET/POST で試す
+$SRV state.bin kek2.bin reg2.bin app2.bin 127.0.0.1 0 > srv2.out 2> srv2.err &
+SV2=$!
+until [ "$(wc -l < srv2.out)" -ge 2 ]; do sleep 0.1; done
+PORT="$(sed -n 2p srv2.out)"
+for p in /v1/secrets /v1/ops /v1/backup /v1/restore /v1/state /v1/vault; do
+  curl -sS --noproxy '*' -o /dev/null -w "GET $p %{http_code}\n" "http://127.0.0.1:$PORT$p"
+done
+curl -sS --noproxy '*' -o /dev/null -w "POST /v1/backup %{http_code}\n" --data-binary x "http://127.0.0.1:$PORT/v1/backup"
+
+# サーバー稼働中の backup は排他ロックで拒否される
+$K backup state.bin kek2.bin backup-busy.bin; echo "終了コード: $?"
+ls backup-busy.bin
+kill "$SV2"; wait "$SV2" 2>/dev/null
+```
+
+```text
+kura-cli get: 2
+kura-cli read: 2
+kura-cli show: 2
+kura-cli export: 2
+kura-cli dump: 2
+usage
+kura-client get: 2
+GET /v1/secrets 405
+GET /v1/ops 405
+GET /v1/backup 404
+GET /v1/restore 404
+GET /v1/state 404
+GET /v1/vault 404
+POST /v1/backup 404
+rejected
+busy
+終了コード: 1
+ls: cannot access 'backup-busy.bin': No such file or directory
+```
+
+(4) 公開 API の面は、3 節の `Vault` に加えて、入口 `KuraEntry` の公開メソッドを一覧にして確かめます（`tests/run.sh` の 16 節が、この一覧を固定しています）。
+
+```bash
+(cd ../../kura && "$SIGIL" spec --root . kura/entry.sigil | grep '^メソッド.*（公開）')
+```
+
+```text
+メソッド KuraEntry.create（公開）
+メソッド KuraEntry.put_secret（公開）
+メソッド KuraEntry.register_op（公開）
+メソッド KuraEntry.call（公開）
+メソッド KuraEntry.decide（公開）
+メソッド KuraEntry.requests（公開）
+メソッド KuraEntry.request_status（公開）
+メソッド KuraEntry.record_denied_attempt（公開）
+メソッド KuraEntry.denied_attempts（公開）
+メソッド KuraEntry.audit_summary（公開）
+メソッド KuraEntry.matches_credentials（公開）
+メソッド KuraEntry.matches_signing_pubkey（公開）
+メソッド KuraEntry.sign_audit_checkpoint（公開）
+メソッド KuraEntry.resign_audit_checkpoint（公開）
+メソッド KuraEntry.verify_audit_checkpoint（公開）
+メソッド KuraEntry.verify_audit_checkpoint_exact（公開）
+メソッド KuraEntry.rotate_kek（公開）
+メソッド KuraEntry.rotate_credentials（公開）
+メソッド KuraEntry.rotate_signing_key（公開）
+メソッド KuraEntry.record_restore（公開）
+メソッド KuraEntry.to_bytes（公開）
+メソッド KuraEntry.from_bytes（公開）
+メソッド KuraEntry.save_file（公開）
+メソッド KuraEntry.load_file（公開）
+```
+
+`put_secret` は書き込みだけ、`call` は操作の結果（認証子・検閲後の応答）だけ、`to_bytes`・`save_file` は暗号化済みの像、`record_restore` は監査記録 1 件の追記で、秘密の値を返すものはありません。
+
+最後に、この節で作ったファイルのどこにも、ダミー秘密・KEK・資格・署名鍵の値が平文で現れないことを確かめます（鍵・資格・署名鍵の元のファイル自体は対象から除きます）。
+
+```bash
+kill "$RCV"; wait 2>/dev/null
+python3 - <<'PYEOF'
+import glob, os
+keys = ["kek1", "kek2", "reg1", "reg2", "app1", "app2", "sk1", "sk2"]
+needles = [b"DUMMY-demo-secret-0001", b"DUMMY-demo-secret-0002"] + [open(k + ".bin", "rb").read() for k in keys]
+skip = {k + ".bin" for k in keys}
+files = [f for f in glob.glob("**/*", recursive=True) + glob.glob(".*") if os.path.isfile(f) and f not in skip]
+hits = [(f, i) for f in files for i, n in enumerate(needles) if n in open(f, "rb").read()]
+print("検査したファイル数:", len(files), "漏えい:", hits)
+PYEOF
+cd ..    # 片付けのため work に戻る
+```
+
+```text
+検査したファイル数: 17 漏えい: []
+```
+
+バックアップ・復元した像・確認点・サーバーの標準出力のすべてが対象で、5-1 で拒否された登録に送った 2 つ目のダミー秘密（`DUMMY-demo-secret-0002`）も探します。片付けは、下の「片付け」の手順で `kura-demo` ごと消してください。
+
+### 5-8. この節の実行記録と、手順の中で知っておくこと
+
+- 実行環境: 2026-12-14（JST）にクラウドの Linux 環境（root）で、CI と同じ固定コミットの Sigil 処理系（`1815eb641f47b3ff53686b5d9b072cee8e20d88b`）をビルドし、新しいディレクトリで 5 節の `bash` ブロックを上から順に実行しました。コマンドの実行時間の合計は 4 秒ほどです（所要時間の大半は出力を読む時間です）。
+- 上の各出力は、その実行の結果と一致しました。ポート番号、許可の期限（`1797191962`）、バックアップの大きさは実行ごとに変わることがあります。`ls` の英語のメッセージは環境の言語で変わります。
+- 各手順の終了コード（成功 0、拒否 1、使い方の誤り 2）、HTTP ステータス（拒否 403、読み出しの経路なし 405・404）、拒否の理由の語、監査の件数（操作ゲート 3 件（状態を進めたあとは 4 件）、承認側は 5 → 6 → 7 → 8 → 10 → 11 件と、資格更新・署名鍵更新・KEK 更新・状態の進行・復元のたびに伸びること）が、書かれたとおりであることを確かめています。
+- 復元の巻き戻し検出は、確認点を渡したときだけ働きます。確認点なしの復元は古い像も受理するため、運用では、固定した公開鍵と最新の確認点を状態像とは別の場所に保管してください。バックアップは状態像と別の保管先に置き、復元後の確認点の再発行と、古い像・旧い鍵・旧い資格の廃棄は人間の運用です（README の「バックアップ・復元の運用前提」を参照）。
+- 鍵違いと保管庫の改ざんは区別できないため、どちらも `key_mismatch` です。バックアップの書き出し自体は、元の状態像を変えないので監査には記録されません（ADR 0006）。
+
 ## 片付け
 
 ```bash
@@ -519,6 +1117,6 @@ cd ../.. && rm -rf kura-demo
 
 ## 関連
 
-- 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)
-- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）
+- 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)、[0002 失敗した資格の監査](../decisions/0002-kura-failed-credential-audit.md)、[0003 監査の確認点](../decisions/0003-kura-audit-checkpoint.md)、[0004 KEK 更新](../decisions/0004-kura-kek-rotation.md)、[0005 資格・署名鍵の更新](../decisions/0005-kura-credential-and-signing-key-rotation.md)、[0006 バックアップと復元](../decisions/0006-kura-backup-and-restore.md)
+- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K12a）
 - 試験: `tests/run.sh` と `tests/*.sigil`
