@@ -3,6 +3,8 @@ module kura.cli
   trust none
 
 use kura.approval_request.RequestStatus;
+use kura.audit.AuditSide;
+use kura.audit.CheckpointError;
 use kura.entry.CallOutcome;
 use kura.entry.EntryError;
 use kura.entry.KuraEntry;
@@ -11,6 +13,7 @@ use kura.gate.OpSpec;
 use kura.gate.op_spec;
 use kura.gate.request;
 use kura.storage.read_bounded;
+use kura.storage.write_atomic_0600;
 
 // Kura K6b: ローカル CLI（ADR 0001 決定 2・決定 3・決定 5）。K6a の入口 `KuraEntry` を、1 回の起動で 1 つのコマンドを実行する形で束ねる。
 // - 常駐しない。ネットワークを待ち受けない。呼び出し 1 回ごとに状態ファイルを読み、必要なら保存して終わる（保存してから成功を報告する）。
@@ -613,6 +616,336 @@ fn cmd_audit(args: &List<String>) -> Result<CliResult, CliResult>
   return Ok(CliResult { code: code, out: out });
 }
 
+struct LoadedSigningKey {
+  key: EcdsaP256PrivateKey,
+  hash: Bytes,
+}
+
+struct LoadedKek {
+  secret: Secret,
+  hash: Bytes,
+}
+
+fn checkpoint_reason(e: &CheckpointError) -> String
+  intent "確認点の拒否理由を、秘密・鍵・生の引数を含まない固定の語へ写す"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    CheckpointError.Missing => "missing_checkpoint",
+    CheckpointError.Invalid => "invalid_checkpoint",
+    CheckpointError.Signing => "signing_failed",
+    CheckpointError.Signature => "bad_signature",
+    CheckpointError.WrongSide => "wrong_side",
+    CheckpointError.Truncated => "truncated",
+    CheckpointError.BrokenChain => "broken_chain",
+    CheckpointError.DifferentHistory => "different_history",
+    CheckpointError.Stale => "stale_checkpoint",
+  };
+}
+
+fn parse_side_is_gate(s: &String) -> Result<Bool, CliResult>
+  intent "監査ログの種別の語（gate または approval）を解釈する"
+  requires none
+  ensures none
+  effects none
+{
+  if s == "gate" {
+    return Ok(true);
+  }
+  if s == "approval" {
+    return Ok(false);
+  }
+  return Err(usage());
+}
+
+fn side_of(is_gate: Bool) -> AuditSide
+  intent "真偽値から AuditSide を得る"
+  requires none
+  ensures none
+  effects none
+{
+  if is_gate {
+    return AuditSide.Gate;
+  }
+  return AuditSide.Approval;
+}
+
+fn read_secret_32_0600_fd(file: &File, reason: &String) -> Result<Bytes, CliResult>
+  intent "同じファイル記述子で権限 0600 と長さ 32 バイトを確認して読み込む"
+  requires none
+  ensures none
+  effects fs
+{
+  let mode = file.mode().map_err(|e| rejected(&reason))?;
+  let size = file.byte_len().map_err(|e| rejected(&reason))?;
+  if mode != 384 || size != 32 {
+    return Err(rejected(&reason));
+  }
+  let mut buf = "00000000000000000000000000000000".as_bytes();
+  file.read_exact_at(&mut buf, 0).map_err(|e| rejected(&reason))?;
+  return Ok(buf);
+}
+
+fn load_secret_32_0600(path: &String, reason: &String) -> Result<Bytes, CliResult>
+  intent "シンボリックリンク非追従で開き、権限 0600・長さ 32 バイトの秘密ファイルを読む"
+  requires none
+  ensures none
+  effects fs
+{
+  if path.byte_len() == 0 {
+    return Err(rejected(&reason));
+  }
+  let opts = OpenOptions.new().read(true).follow_symlinks(false);
+  let file = opts.open(&Path.new(&path)).map_err(|e| rejected(&reason))?;
+  let res = read_secret_32_0600_fd(&file, &reason);
+  file.close().map_err(|e| rejected(&reason))?;
+  return res;
+}
+
+fn load_signing_key(path: &String) -> Result<LoadedSigningKey, CliResult>
+  intent "署名鍵ファイル（0600・32 バイト・P-256 範囲内）を読み、鍵と照合用ハッシュを返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let buf = load_secret_32_0600(&path, &"bad_signing_key_file")?;
+  let hash = sha256(&buf);
+  let key = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(buf)).map_err(|e| rejected(&"bad_signing_key_file"))?;
+  return Ok(LoadedSigningKey { key: key, hash: hash });
+}
+
+fn load_credential_hash(path: &String, reason: &String) -> Result<Bytes, CliResult>
+  intent "登録資格・承認資格ファイル（0600・32 バイト）の照合用ハッシュだけを読む"
+  requires none
+  ensures none
+  effects fs
+{
+  let buf = load_secret_32_0600(&path, &reason)?;
+  return Ok(sha256(&buf));
+}
+
+fn load_kek_with_hash(path: &String) -> Result<LoadedKek, CliResult>
+  intent "KEK ファイル（32 バイト）を読み、Secret と照合用ハッシュを返す"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if path.byte_len() == 0 {
+    return Err(rejected(&"bad_key_file"));
+  }
+  let b = read_bounded(&Path.new(&path)).map_err(|e| rejected(&"bad_key_file"))?;
+  if b.byte_len() != 32 {
+    return Err(rejected(&"bad_key_file"));
+  }
+  let hash = sha256(&b);
+  return Ok(LoadedKek { secret: Secret.from_bytes(b), hash: hash });
+}
+
+fn load_pubkey(path: &String) -> Result<EcdsaP256PublicKey, CliResult>
+  intent "固定した公開鍵ファイル（非圧縮 65 バイト P-256 公開鍵）を読む"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if path.byte_len() == 0 {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  let b = read_bounded(&Path.new(&path)).map_err(|e| rejected(&"bad_pubkey_file"))?;
+  if b.byte_len() != 65 {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  return EcdsaP256PublicKey.from_bytes(&b).map_err(|e| rejected(&"bad_pubkey_file"));
+}
+
+fn cmd_checkpoint_pubkey(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "checkpoint pubkey: 署名鍵ファイルから公開鍵を導出し、状態像外ファイルへ 0600 で原子的に書き出す"
+  requires none
+  ensures none
+  effects fs, random
+{
+  if args.len() != 4 {
+    return Err(usage());
+  }
+  let key_path = arg_at(&args, 2);
+  let pub_path = arg_at(&args, 3);
+  if key_path.byte_len() == 0 || pub_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  if pub_path == key_path {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  let sk = load_signing_key(&key_path)?;
+  let pub_bytes = ecdsa_p256_public_key(&sk.key).to_bytes();
+  write_atomic_0600(&Path.new(&pub_path), &pub_bytes).map_err(|e| rejected(&"io"))?;
+  return Ok(word_result(0, &"ok"));
+}
+
+fn cmd_checkpoint_issue_locked(state_path: &String, kek: Secret, sk: &EcdsaP256PrivateKey, is_gate: Bool, cp_path: &String) -> Result<CliResult, CliResult>
+  intent "排他ロック保持下で既存確認点との照合と新確認点の署名・原子的書き出しを行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  let cp_p = Path.new(&cp_path);
+  let probe = OpenOptions.new().read(true).follow_symlinks(false);
+  match probe.open(&cp_p) {
+    Ok(f) => {
+      let _ = f.close();
+      let existing = read_bounded(&cp_p).map_err(|e| rejected(&"bad_checkpoint_file"))?;
+      let public = ecdsa_p256_public_key(&sk);
+      let prev = entry.verify_audit_checkpoint(side_of(is_gate), &existing, &public).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+    }
+    Err(e) => {
+      match e {
+        IoError.NotFound(p) => {}
+        _ => {
+          return Err(rejected(&"bad_checkpoint_file"));
+        }
+      }
+    }
+  }
+  let point = entry.sign_audit_checkpoint(side_of(is_gate), &sk).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+  let count = point.read_u32_be(9).unwrap_or(0);
+  write_atomic_0600(&cp_p, &point).map_err(|e| rejected(&"io"))?;
+  let mut out = List.new();
+  out.push(Out.Word("ok".clone()));
+  out.push(Out.Num(count));
+  return Ok(CliResult { code: 0, out: out });
+}
+
+fn cmd_checkpoint_issue(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "checkpoint issue: 署名鍵の分離を検査し、既存確認点と照合したうえで新しい確認点を状態像外ファイルへ 0600 で原子的に書き出す"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let n = args.len();
+  if n != 7 && n != 9 {
+    return Err(usage());
+  }
+  let state_path = arg_at(&args, 2);
+  let kek_path = arg_at(&args, 3);
+  let signing_path = arg_at(&args, 4);
+  let is_gate = parse_side_is_gate(&arg_at(&args, 5))?;
+  let cp_path = arg_at(&args, 6);
+  if state_path.byte_len() == 0 || kek_path.byte_len() == 0 || signing_path.byte_len() == 0 || cp_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  if signing_path == state_path || signing_path == kek_path {
+    return Err(rejected(&"same_signing_key"));
+  }
+  if cp_path == state_path || cp_path == kek_path || cp_path == signing_path {
+    return Err(rejected(&"bad_checkpoint_file"));
+  }
+  let mut reg_path = "".clone();
+  let mut app_path = "".clone();
+  if n == 9 {
+    reg_path = arg_at(&args, 7);
+    app_path = arg_at(&args, 8);
+    if reg_path.byte_len() == 0 || app_path.byte_len() == 0 {
+      return Err(usage());
+    }
+    if signing_path == reg_path || signing_path == app_path {
+      return Err(rejected(&"same_signing_key"));
+    }
+    if cp_path == reg_path || cp_path == app_path {
+      return Err(rejected(&"bad_checkpoint_file"));
+    }
+    if reg_path == app_path {
+      return Err(rejected(&"same_credentials"));
+    }
+  }
+  let sk = load_signing_key(&signing_path)?;
+  let kek = load_kek_with_hash(&kek_path)?;
+  if ct_eq(&sk.hash, &kek.hash) {
+    return Err(rejected(&"same_signing_key"));
+  }
+  if n == 9 {
+    let reg_hash = load_credential_hash(&reg_path, &"bad_registration_file")?;
+    let app_hash = load_credential_hash(&app_path, &"bad_approval_file")?;
+    if ct_eq(&reg_hash, &app_hash) {
+      return Err(rejected(&"same_credentials"));
+    }
+    if ct_eq(&sk.hash, &reg_hash) || ct_eq(&sk.hash, &app_hash) {
+      return Err(rejected(&"same_signing_key"));
+    }
+  }
+  let lock = acquire_state_lock(&state_path)?;
+  let res = cmd_checkpoint_issue_locked(&state_path, kek.secret, &sk.key, is_gate, &cp_path);
+  release_state_lock(lock);
+  return res;
+}
+
+fn cmd_checkpoint_verify(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "checkpoint verify: 固定した公開鍵と状態像外の確認点ファイルで監査ログを検証し、最新点と現在件数の一致まで確かめる"
+  requires none
+  ensures none
+  effects fs
+{
+  if args.len() != 7 {
+    return Err(usage());
+  }
+  let state_path = arg_at(&args, 2);
+  let kek_path = arg_at(&args, 3);
+  let pub_path = arg_at(&args, 4);
+  let is_gate = parse_side_is_gate(&arg_at(&args, 5))?;
+  let cp_path = arg_at(&args, 6);
+  if state_path.byte_len() == 0 || kek_path.byte_len() == 0 || pub_path.byte_len() == 0 || cp_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  if pub_path == state_path || pub_path == kek_path {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  if cp_path == state_path || cp_path == kek_path || cp_path == pub_path {
+    return Err(rejected(&"bad_checkpoint_file"));
+  }
+  let public = load_pubkey(&pub_path)?;
+  let kek = load_kek(&kek_path)?;
+  let entry = KuraEntry.load_file(kek, &Path.new(&state_path)).map_err(|e| rejected(&reason_of(&e)))?;
+  let cp_p = Path.new(&cp_path);
+  let probe = OpenOptions.new().read(true).follow_symlinks(false);
+  match probe.open(&cp_p) {
+    Ok(f) => {
+      let _ = f.close();
+    }
+    Err(e) => {
+      return match e {
+        IoError.NotFound(p) => Err(rejected(&"missing_checkpoint")),
+        _ => Err(rejected(&"bad_checkpoint_file")),
+      };
+    }
+  }
+  let point = read_bounded(&cp_p).map_err(|e| rejected(&"bad_checkpoint_file"))?;
+  let count = entry.verify_audit_checkpoint_exact(side_of(is_gate), &point, &public).map_err(|e| rejected(&checkpoint_reason(&e)))?;
+  let mut out = List.new();
+  out.push(Out.Word("ok".clone()));
+  out.push(Out.Word("verified".clone()));
+  out.push(Out.Num(count));
+  return Ok(CliResult { code: 0, out: out });
+}
+
+fn cmd_checkpoint(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "checkpoint: 署名つき確認点の公開鍵書き出し・発行・検証を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let sub = arg_at(&args, 1);
+  if sub == "pubkey" {
+    return cmd_checkpoint_pubkey(&args);
+  }
+  if sub == "issue" {
+    return cmd_checkpoint_issue(&args);
+  }
+  if sub == "verify" {
+    return cmd_checkpoint_verify(&args);
+  }
+  return Err(usage());
+}
+
 pub fn needs_input(args: &List<String>) -> Bool
   intent "このコマンドが標準入力（秘密・仕様・依頼の引数）を読むか"
   requires none
@@ -653,6 +986,9 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
   }
   if cmd == "audit" {
     return cmd_audit(&args);
+  }
+  if cmd == "checkpoint" {
+    return cmd_checkpoint(&args);
   }
   return Err(usage());
 }

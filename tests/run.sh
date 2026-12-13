@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -37,6 +37,7 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . kura/audit.sigil
 "$SIGIL" check --root . tests/audit_k2.sigil
 "$SIGIL" check --root . tests/checkpoint_k10a.sigil
+"$SIGIL" check --root . tests/checkpoint_k10b.sigil
 "$SIGIL" check --root . kura/gate.sigil
 "$SIGIL" check --root . tests/gate_k3a.sigil
 "$SIGIL" check --root . tests/censor_k3b.sigil
@@ -191,7 +192,7 @@ echo "K5b も全て通った"
 echo "== 16. K6a 入口の核: 公開 API の面（秘密を読み出す入口が無い。ADR 0001 決定 2）"
 espec="$("$SIGIL" spec --root . kura/entry.sigil)"
 emethods="$(printf '%s\n' "$espec" | sed -n 's/^メソッド \(KuraEntry\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.save_file KuraEntry.to_bytes "
+ewant="KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.save_file KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
 if [ "$emethods" != "$ewant" ]; then
   echo "入口の公開メソッドの集合が想定と違う: [$emethods] (想定 [$ewant])" >&2
   echo "新しい公開メソッドを足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
@@ -217,9 +218,9 @@ if [ "$cfuncs" != "$cwant" ]; then
   echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
   exit 1
 fi
-# コマンド名の分岐は固定の 8 つだけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+# コマンド名の分岐は固定の 9 つだけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
 cmds="$(sed -n 's/^  if cmd == "\([a-z]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
-ccmds="audit call decide init put register requests status "
+ccmds="audit call checkpoint decide init put register requests status "
 if [ "$cmds" != "$ccmds" ]; then
   echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
   exit 1
@@ -591,3 +592,56 @@ start_k9a
 kill "$SRV_PID" 2>/dev/null || true
 wait "$SRV_PID" 2>/dev/null || true
 echo "K9a 実バイナリの一周も通った"
+
+echo "== 30. K10b 署名つき確認点の運用経路: 実行試験と実バイナリ一周"
+KURA_TMP_H="$KURA_TMP_G/k10b"; mkdir -p "$KURA_TMP_H"
+KURA_TEST_DIR="$KURA_TMP_H" "$SIGIL" --root . --allow random --allow clock --allow env.get=KURA_TEST_DIR --allow net.client=127.0.0.1:9 --allow fs.read="$KURA_TMP_H" --allow fs.write="$KURA_TMP_H" tests/checkpoint_k10b.sigil
+echo "K10b 実行試験も全て通った"
+KB="$KURA_TMP_G/k10b_bin"; mkdir -p "$KB"
+BST="$KB/state"; BKEK="$KB/kek"; BREG="$KB/reg"; BAPP="$KB/app"; BSK="$KB/sign.key"; BPUB="$KB/sign.pub"
+BCP_G="$KB/gate.cp"; BCP_A="$KB/approval.cp"
+head -c 32 /dev/urandom > "$BKEK"
+(umask 077; printf 'dummy-k10b-bin-reg-%013d' 1 > "$BREG")
+(umask 077; printf 'dummy-k10b-bin-app-%013d' 2 > "$BAPP")
+(umask 077; printf 'dummy-k10b-bin-sk--%013d' 3 > "$BSK")
+"$K" init "$BST" "$BKEK" 600 >/dev/null
+printf 'dummy-k10b-bin-secret\n' | "$K" put "$BST" "$BKEK" api/demo >/dev/null
+printf 'ping\n1\n127.0.0.1:9\nPOST\n/v1/ping\napi/demo\n5\nno\n' | "$K" register "$BST" "$BKEK" >/dev/null
+printf 'pay\n1\n127.0.0.1:9\nPOST\n/v1/pay\napi/demo\n5\nyes\n' | "$K" register "$BST" "$BKEK" >/dev/null
+printf 'dummy-k10b-bin-arg1\n' | "$K" call "$BST" "$BKEK" agent-1 ping 127.0.0.1:9 POST /v1/ping >/dev/null 2>&1 || true
+printf 'dummy-k10b-bin-arg2\n' | "$K" call "$BST" "$BKEK" agent-1 pay 127.0.0.1:9 POST /v1/pay >/dev/null
+"$K" decide "$BST" "$BKEK" 1 allow alice >/dev/null
+"$K" checkpoint pubkey "$BSK" "$BPUB" >"$KB/o_pk"
+grep -qx ok "$KB/o_pk"
+[ "$(stat -c %a "$BPUB")" = "600" ] || { echo "公開鍵ファイルの権限が 0600 でない" >&2; exit 1; }
+# シンボリックリンクの署名鍵は拒否する
+ln -s "$BSK" "$KB/sign_link.key"
+if "$K" checkpoint issue "$BST" "$BKEK" "$KB/sign_link.key" gate "$BCP_G" "$BREG" "$BAPP" >"$KB/o_sym" 2>&1; then echo "symlink 署名鍵が成功した" >&2; exit 1; fi
+grep -qx bad_signing_key_file "$KB/o_sym"
+# 操作ゲート・承認の両確認点を発行し、0600 と exact 検証を確認
+BG_LEN="$("$K" audit "$BST" "$BKEK" | sed -n '2p')"
+BA_LEN="$("$K" audit "$BST" "$BKEK" | sed -n '4p')"
+[ "$BG_LEN" -gt 0 ] && [ "$BA_LEN" -eq 2 ]
+"$K" checkpoint issue "$BST" "$BKEK" "$BSK" gate "$BCP_G" "$BREG" "$BAPP" >"$KB/o_ig"
+[ "$(cat "$KB/o_ig")" = "$(printf 'ok\n%s' "$BG_LEN")" ]
+[ "$(stat -c %a "$BCP_G")" = "600" ] || { echo "確認点ファイル(gate)の権限が 0600 でない" >&2; exit 1; }
+"$K" checkpoint issue "$BST" "$BKEK" "$BSK" approval "$BCP_A" "$BREG" "$BAPP" >"$KB/o_ia"
+[ "$(cat "$KB/o_ia")" = "$(printf 'ok\n%s' "$BA_LEN")" ]
+[ "$(stat -c %a "$BCP_A")" = "600" ] || { echo "確認点ファイル(approval)の権限が 0600 でない" >&2; exit 1; }
+"$K" checkpoint verify "$BST" "$BKEK" "$BPUB" gate "$BCP_G" >"$KB/o_vg"
+[ "$(cat "$KB/o_vg")" = "$(printf 'ok\nverified\n%s' "$BG_LEN")" ]
+"$K" checkpoint verify "$BST" "$BKEK" "$BPUB" approval "$BCP_A" >"$KB/o_va"
+[ "$(cat "$KB/o_va")" = "$(printf 'ok\nverified\n%s' "$BA_LEN")" ]
+# 排他ロック保持中の checkpoint issue は busy で拒否される
+if flock -x "$KB/.state.lock" "$K" checkpoint issue "$BST" "$BKEK" "$BSK" gate "$BCP_G" "$BREG" "$BAPP" >"$KB/o_busy" 2>&1; then echo "ロック保持中の checkpoint issue が成功した" >&2; exit 1; fi
+grep -qx busy "$KB/o_busy"
+# エージェント向けクライアントには checkpoint コマンドが無い（使い方の誤り 2）
+set +e
+"$CL" 1 checkpoint >"$KB/o_cl" 2>&1
+rc=$?
+set -e
+[ "$rc" = 2 ] || { echo "クライアントの checkpoint の終了コードが 2 でない: $rc" >&2; exit 1; }
+grep -qx usage "$KB/o_cl"
+# 確認点ファイル・公開鍵ファイル・標準出力に秘密・資格・署名鍵が含まれない
+if grep -q 'dummy-k10b-bin-' "$BCP_G" "$BCP_A" "$BPUB" "$KB"/o_*; then echo "秘密・資格・署名鍵が確認点または出力に現れた" >&2; exit 1; fi
+echo "K10b 実バイナリの一周も通った"
