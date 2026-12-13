@@ -11,11 +11,12 @@ echo "== 1. 検査（型・意図・効果）"
 "$SIGIL" check --root . tests/audit_k2.sigil
 "$SIGIL" check --root . kura/gate.sigil
 "$SIGIL" check --root . tests/gate_k3a.sigil
+"$SIGIL" check --root . tests/censor_k3b.sigil
 
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
 methods="$(printf '%s\n' "$spec" | sed -n 's/^メソッド \(Vault\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-want="Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.new Vault.put Vault.to_bytes "
+want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.new Vault.put Vault.to_bytes "
 if [ "$methods" != "$want" ]; then
   echo "公開メソッドの集合が想定と違う: [$methods] (想定 [$want])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さないことを確認して想定を更新すること" >&2
@@ -64,3 +65,7 @@ echo "ok: 操作ゲートの公開メソッド = $gmethods"
 echo "== 7. K3a 実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
 "$SIGIL" --root . --allow random tests/gate_k3a.sigil
 echo "K3a も全て通った"
+
+echo "== 8. K3b-1 検閲の実行試験（0 = 全部通る。0 以外は失敗した検査の番号）"
+"$SIGIL" --root . --allow random tests/censor_k3b.sigil
+echo "K3b-1 も全て通った"
