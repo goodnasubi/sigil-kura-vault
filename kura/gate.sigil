@@ -1,0 +1,289 @@
+module kura.gate
+  targets server
+  trust none
+
+use kura.audit.AuditLog;
+use kura.vault.Vault;
+
+// Kura K3a: 操作ゲート（判定の核。ADR 0001 決定 2・決定 3）。
+// - 操作は人間が書く仕様（OpSpec）で定義する。エージェントは仕様にある操作を引数つきで依頼するだけ。
+// - 判定は失敗を閉じる。仕様に無い操作・宛先の不一致・承認が要る操作・上限超過・秘密が無い・監査に記録できない、のいずれも実行しない。
+// - 実行の前に監査ログへ追記する（記録できなければ実行しない）。拒否も記録する。引数は SHA-256 だけが残る。
+// - 実行は、保管庫の `hmac`（秘密を出さず認証子だけ返す）で引数に署名する最小の形。実際のネットワーク呼び出しと応答の検閲は K3b 以降。
+// - 承認が要る操作は、K4（承認フロー）が入るまで常に拒否する。
+
+pub enum GateError {
+  BadRequest,
+  UnknownOp,
+  Destination,
+  NeedsApproval,
+  OverLimit,
+  NoSecret,
+  AuditFailed,
+  ExecFailed,
+}
+
+pub struct OpSpec {
+  name: String,
+  version: Int,
+  host: String,
+  method: String,
+  path: String,
+  secret: String,
+  max_calls: Int,
+  approval_required: Bool,
+}
+
+pub struct Request {
+  actor: String,
+  op: String,
+  host: String,
+  method: String,
+  path: String,
+  args: Bytes,
+}
+
+pub struct Gate {
+  specs: List<OpSpec>,
+  used: List<Int>,
+  log: AuditLog,
+}
+
+pub fn op_spec(name: &String, version: Int, host: &String, method: &String, path: &String, secret: &String, max_calls: Int, approval_required: Bool) -> OpSpec
+  intent "操作の仕様を作る（人間が書く側の入口）"
+  requires none
+  ensures none
+  effects none
+{
+  return OpSpec { name: name.clone(), version: version, host: host.clone(), method: method.clone(), path: path.clone(), secret: secret.clone(), max_calls: max_calls, approval_required: approval_required };
+}
+
+pub fn request(actor: &String, op: &String, host: &String, method: &String, path: &String, args: &Bytes) -> Request
+  intent "操作の依頼を作る（エージェント側の入口）"
+  requires none
+  ensures none
+  effects none
+{
+  return Request { actor: actor.clone(), op: op.clone(), host: host.clone(), method: method.clone(), path: path.clone(), args: args.clone() };
+}
+
+fn spec_ok(s: &OpSpec) -> Bool
+  intent "仕様の必須欄が揃い、上限が 0 以上で、版が 0 以上か"
+  requires none
+  ensures none
+  effects none
+{
+  return s.name.byte_len() > 0 && s.host.byte_len() > 0 && s.method.byte_len() > 0 && s.path.byte_len() > 0 && s.secret.byte_len() > 0 && s.max_calls >= 0 && s.version >= 0;
+}
+
+fn find_op(specs: &List<OpSpec>, name: &String) -> Option<Int>
+  intent "名前の操作の位置を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < specs.len() {
+    match specs.get(i) {
+      Some(s) => {
+        if s.name == name {
+          return Some(i);
+        }
+      }
+      None => {
+        return None;
+      }
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn spec_at(specs: &List<OpSpec>, at: Int) -> OpSpec
+  intent "位置 at の仕様の写しを返す（無ければ名前が空の仕様。登録できない値なので UnknownOp として扱える）"
+  requires none
+  ensures none
+  effects none
+{
+  return match specs.get(at) {
+    Some(s) => s.clone(),
+    None => OpSpec { name: "", version: 0, host: "", method: "", path: "", secret: "", max_calls: 0, approval_required: true },
+  };
+}
+
+fn used_at(used: &List<Int>, at: Int) -> Int
+  intent "位置 at の使用回数を返す（無ければ十分大きい値にして上限超過として扱う）"
+  requires none
+  ensures none
+  effects none
+{
+  return match used.get(at) {
+    Some(n) => n,
+    None => 2147483647,
+  };
+}
+
+fn bump(used: &List<Int>, at: Int) -> List<Int>
+  intent "位置 at の使用回数を 1 増やした一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < used.len() {
+    match used.get(i) {
+      Some(n) => {
+        if i == at {
+          out.push(n + 1);
+        } else {
+          out.push(n);
+        }
+      }
+      None => {
+        return out;
+      }
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn deny(log: &mut AuditLog, req: &Request, version: Int, tag: &String)
+  intent "拒否を監査へ記録する（記録できなくても拒否は変わらない）"
+  requires none
+  ensures none
+  effects none
+{
+  match log.append(&req.actor, &req.op, version, &tag, &req.args) {
+    Ok(n) => {}
+    Err(e) => {}
+  }
+}
+
+impl Gate {
+  // 範囲: 空のゲート（操作なし）。何も登録しなければ、すべての依頼が UnknownOp で拒否される。
+  pub fn new() -> Gate
+    intent "操作を 1 つも持たないゲートを作る"
+    requires none
+    ensures none
+    effects none
+  {
+    return Gate { specs: List.new(), used: List.new(), log: AuditLog.new() };
+  }
+
+  // 範囲: 操作の仕様を 1 つ登録する。欄が足りない仕様・同名の仕様は登録しない（false）。
+  pub fn add_op(self: &mut Gate, spec: OpSpec) -> Bool
+    intent "操作の仕様を登録する（不正・同名は拒否）"
+    requires none
+    ensures none
+    effects none
+  {
+    if !spec_ok(&spec) {
+      return false;
+    }
+    match find_op(&self.specs, &spec.name) {
+      Some(i) => {
+        return false;
+      }
+      None => {}
+    }
+    self.specs.push(spec);
+    self.used.push(0);
+    return true;
+  }
+
+  // 範囲: 依頼を判定し、許可なら監査へ追記してから署名して認証子を返す。拒否も記録する（記録できない拒否は拒否のまま）。
+  pub fn run(self: &mut Gate, vault: &Vault, req: &Request) -> Result<Bytes, GateError>
+    intent "依頼を判定し、実行の前に監査へ記録し、許可された操作だけを署名で実行する"
+    requires none
+    ensures none
+    effects none
+  {
+    if req.actor.byte_len() == 0 || req.actor.byte_len() > 256 || req.op.byte_len() == 0 || req.op.byte_len() > 256 {
+      return Err(GateError.BadRequest);
+    }
+    let mut at = 0;
+    match find_op(&self.specs, &req.op) {
+      Some(i) => {
+        at = i;
+      }
+      None => {
+        deny(&mut self.log, &req, 0, &"denied:unknown_op");
+        return Err(GateError.UnknownOp);
+      }
+    }
+    let spec = spec_at(&self.specs, at);
+    if spec.name.byte_len() == 0 {
+      return Err(GateError.UnknownOp);
+    }
+    if spec.host != req.host || spec.method != req.method || spec.path != req.path {
+      deny(&mut self.log, &req, spec.version, &"denied:destination");
+      return Err(GateError.Destination);
+    }
+    if spec.approval_required {
+      deny(&mut self.log, &req, spec.version, &"denied:needs_approval");
+      return Err(GateError.NeedsApproval);
+    }
+    let used = used_at(&self.used, at);
+    if used >= spec.max_calls {
+      deny(&mut self.log, &req, spec.version, &"denied:over_limit");
+      return Err(GateError.OverLimit);
+    }
+    if !vault.contains(&spec.secret) {
+      deny(&mut self.log, &req, spec.version, &"denied:no_secret");
+      return Err(GateError.NoSecret);
+    }
+    match self.log.append(&req.actor, &req.op, spec.version, &"none", &req.args) {
+      Ok(n) => {}
+      Err(e) => {
+        return Err(GateError.AuditFailed);
+      }
+    }
+    self.used = bump(&self.used, at);
+    return vault.hmac(&spec.secret, &req.args).map_err(|e| GateError.ExecFailed);
+  }
+
+  // 範囲: 監査ログの記録の数。
+  pub fn audit_len(self: &Gate) -> Int
+    intent "監査ログの記録の数"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.log.len();
+  }
+
+  // 範囲: 監査ログの像（保存・検証用）。秘密も引数の値も入っていない。
+  pub fn audit_bytes(self: &Gate) -> Bytes
+    intent "監査ログの像を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.log.to_bytes();
+  }
+
+  // 範囲: 位置 i の記録の操作名（拒否の記録も含む）。
+  pub fn audit_op_at(self: &Gate, i: Int) -> Option<String>
+    intent "位置 i の記録の操作名を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.log.op_at(i);
+  }
+
+  // 範囲: 名前の操作を許可して実行した回数。仕様が無ければ None。
+  pub fn calls(self: &Gate, name: &String) -> Option<Int>
+    intent "操作の許可済みの実行回数を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return match find_op(&self.specs, &name) {
+      Some(i) => Some(used_at(&self.used, i)),
+      None => None,
+    };
+  }
+}
