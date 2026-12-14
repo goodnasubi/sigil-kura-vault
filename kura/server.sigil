@@ -246,11 +246,24 @@ fn attempted_exec(e: &EntryError) -> Bool
 }
 
 fn load_credential_hash(path: &String, reason: &String) -> Result<Bytes, String>
-  intent "資格ファイルをシンボリックリンクをたどらず開き、検査後に閉じる"
+  intent "資格ファイルをシンボリックリンクをたどらず開き、検査後に閉じる。失敗は symlink_refused → input_dir_unreadable → 通常ファイルでない（役割別の語）→ credential_file_mode → 存在しない・読めない・長さ違い（役割別の語）の優先順で切り分ける（K22b・ADR 0017）"
   requires none
   ensures none
   effects fs
 {
+  if path.byte_len() == 0 {
+    return Err(reason.clone());
+  }
+  let kind = find_entry_kind(&path)?;
+  if kind == 1 {
+    return Err("symlink_refused".clone());
+  }
+  if kind == 4 {
+    return Err("input_dir_unreadable".clone());
+  }
+  if kind != 0 {
+    return Err(reason.clone());
+  }
   let opts = OpenOptions.new().read(true).follow_symlinks(false);
   let file = opts.open(&Path.new(&path)).map_err(|e| reason.clone())?;
   let hash_result = read_credential_hash(&file, &reason);
@@ -259,14 +272,17 @@ fn load_credential_hash(path: &String, reason: &String) -> Result<Bytes, String>
 }
 
 fn read_credential_hash(file: &File, reason: &String) -> Result<Bytes, String>
-  intent "同じファイル記述子で権限 0600 と長さを確認し、照合用ハッシュだけを返す"
+  intent "同じファイル記述子で権限 0600（違えば credential_file_mode。権限と長さがともに違うときも権限の理由）と長さを確認し、照合用ハッシュだけを返す"
   requires none
   ensures none
   effects fs
 {
   let mode = file.mode().map_err(|e| reason.clone())?;
   let size = file.byte_len().map_err(|e| reason.clone())?;
-  if mode != 384 || size != 32 {
+  if mode != 384 {
+    return Err("credential_file_mode".clone());
+  }
+  if size != 32 {
     return Err(reason.clone());
   }
   let mut buf = "00000000000000000000000000000000".as_bytes();
@@ -426,10 +442,10 @@ fn load_kek(path: &String, registration_hash: &Bytes, approval_hash: &Bytes) -> 
   }
   let key_hash = sha256(&b);
   if ct_eq(&key_hash, &registration_hash) {
-    return Err("bad_registration_file".clone());
+    return Err("same_key".clone());
   }
   if ct_eq(&key_hash, &approval_hash) {
-    return Err("bad_approval_file".clone());
+    return Err("same_key".clone());
   }
   return Ok(Secret.from_bytes(b));
 }
