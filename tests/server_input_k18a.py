@@ -7,6 +7,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -28,15 +29,31 @@ def tree(folder):
 
 
 def start(state, key, reg, app, timeout=10):
-    """サーバーを起動する。拒否なら (終了コード, 標準出力, 標準エラー)、待ち受けたら ('listening', ポート, プロセス)。"""
+    """サーバーを起動する。拒否なら (終了コード, 標準出力, 標準エラー)、待ち受けたら ('listening', ポート, プロセス)。
+    起動出力の読み取りにも期限を設ける（FIFO の open で待ち続けるなどの退行を、ハングではなく失敗として報告する）。"""
     proc = subprocess.Popen([server, state, key, reg, app, "127.0.0.1", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    first = proc.stdout.readline()
-    if first == b"listening\n":
-        return "listening", int(proc.stdout.readline()), proc
-    out = proc.stdout.read()
-    err = proc.stderr.read()
-    proc.wait(timeout=timeout)
-    return proc.returncode, first + out, err
+    expired = []
+    timer = threading.Timer(timeout, lambda: (expired.append(True), proc.kill()))
+    timer.start()
+    try:
+        first = proc.stdout.readline()
+        if first == b"listening\n":
+            port = int(proc.stdout.readline())
+            timer.cancel()
+            return "listening", port, proc
+        out = proc.stdout.read()
+        err = proc.stderr.read()
+        proc.wait(timeout=timeout)
+        assert not expired, ("サーバーが期限内に起動の結果を出さなかった", first + out, err)
+        return proc.returncode, first + out, err
+    except BaseException:
+        proc.kill()
+        proc.wait(timeout=10)
+        raise
+    finally:
+        timer.cancel()
+        if expired and proc.poll() is None:
+            proc.kill()
 
 
 def stop(proc):
