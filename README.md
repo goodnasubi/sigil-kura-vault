@@ -120,8 +120,9 @@ kura-cli rotate-signing-key state.kura vault.kek signing.key signing.new.key sig
 
 - **鍵ファイルの権限**: `<鍵>` は権限 `0600` の通常ファイル（32 バイト）だけを受け付けます。`0644` などでは `rejected` と `key_file_mode` で拒否します。作るときは `(umask 077; head -c 32 /dev/urandom > vault.kek)`、既にある鍵は `chmod 600 vault.kek` で直します。
 - **symlink は使えません**: 鍵・既存の状態像・バックアップ（`restore`・`backup-verify`）の末尾が symlink なら、`symlink_refused` で拒否します（先が無い symlink も同じ）。実体のパスを直接指定してください。ディレクトリ・FIFO などの鍵は `bad_key_file` です。
+- 入力ファイルの親ディレクトリを開けない・一覧できない（読み取り権限が無い、途中が symlink など）場合は、symlink や権限を確かめられないため `input_dir_unreadable` で拒否します。
 - 拒否は書き込みの前に終わり、状態・監査記録・バックアップは変わらず、復元先・書き出し先は作られません。値・資格・鍵は出力しません。
-- 限界: 検査の直後の差し替えや、途中のディレクトリが symlink の場合は検出しません（ディレクトリの権限で守ってください）。常駐サーバーの起動時の読み込みは変えていません。
+- 限界: 検査の直後の差し替えは防げません（ディレクトリの権限で守ってください）。常駐サーバーの起動時の読み込みは変えていません。
 
 #### バックアップの検証のみ（K16b）
 

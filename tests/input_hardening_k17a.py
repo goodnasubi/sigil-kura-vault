@@ -154,6 +154,35 @@ with TemporaryDirectory() as folder:
     reject(run(["inventory", state, fifo], timeout=10), "bad_key_file")
     fifo.unlink()
 
+    # 親ディレクトリに検索権限（x）はあるが一覧の権限（r）が無く、末尾の種類を確かめられない入力は通さない
+    # （検査済みとして素通りさせない）。root はディレクトリの権限を無視するため、非 root のときだけ確かめる
+    if os.geteuid() != 0:
+        nolist = d / "nolist"
+        nolist.mkdir()
+        (nolist / "k644").write_bytes(key.read_bytes())
+        (nolist / "k644").chmod(0o644)
+        (nolist / "k600").write_bytes(key.read_bytes())
+        (nolist / "k600").chmod(0o600)
+        (nolist / "klink").symlink_to(key)
+        (nolist / "state").write_bytes(state.read_bytes())
+        (nolist / "state.link").symlink_to(state)
+        (nolist / "backup.bin").write_bytes(backup.read_bytes())
+        (nolist / "backup.link").symlink_to(backup)
+        nolist.chmod(0o300)
+        try:
+            before = tree(work)
+            for kek in ("k644", "k600", "klink"):
+                reject(run(["inventory", state, nolist / kek]), "input_dir_unreadable")
+                reject(run(["backup-verify", backup, nolist / kek]), "input_dir_unreadable")
+            for name in ("state", "state.link"):
+                reject(run(["inventory", nolist / name, key]), "input_dir_unreadable")
+            for name in ("backup.bin", "backup.link"):
+                reject(run(["backup-verify", nolist / name, key]), "input_dir_unreadable")
+                reject(run(["restore", nolist / name, key, work / "out.nolist"]), "input_dir_unreadable")
+            assert tree(work) == before and not (work / "out.nolist").exists()
+        finally:
+            nolist.chmod(0o700)
+
     # 拒否のあとも状態・監査記録・バックアップは変わらず、正常系は従来どおり
     assert run(["audit", state, key]).stdout == audit_before
     assert run(["inventory", state, key]).stdout == inventory.stdout
