@@ -2168,8 +2168,30 @@ fn guard_pubkey(path: &String) -> Result<Bool, CliResult>
   return Ok(true);
 }
 
+fn guard_checkpoint(path: &String) -> Result<Bool, CliResult>
+  intent "確認点ファイルの末尾が symlink（先が無いものを含む）なら symlink_refused、親を開けず確かめられなければ input_dir_unreadable、通常ファイル以外（ディレクトリ・FIFO など。待たずに拒否する）は bad_checkpoint_file で拒否する。存在しない等と権限は従来の検査に任せる（0600 は強制しない。K21a・ADR 0016）"
+  requires none
+  ensures none
+  effects fs
+{
+  if path.byte_len() == 0 {
+    return Ok(true);
+  }
+  let kind = find_entry_kind(&path)?;
+  if kind == 1 {
+    return Err(rejected(&"symlink_refused"));
+  }
+  if kind == 4 {
+    return Err(rejected(&"input_dir_unreadable"));
+  }
+  if kind == 2 {
+    return Err(rejected(&"bad_checkpoint_file"));
+  }
+  return Ok(true);
+}
+
 fn guard_args(args: &List<String>) -> Result<Bool, CliResult>
-  intent "コマンドごとに、既存の状態像・バックアップ入力の symlink と、鍵ファイルの symlink・権限を入口で検査する（コマンド本体の効果は変えない。K17a・ADR 0012）"
+  intent "コマンドごとに、既存の状態像・バックアップ入力の symlink と、鍵ファイルの symlink・権限、公開鍵・確認点ファイルの symlink を入口で検査する（コマンド本体の効果は変えない。K17a・ADR 0012、K19a・ADR 0014、K21a・ADR 0016）"
   requires none
   ensures none
   effects fs
@@ -2198,13 +2220,39 @@ fn guard_args(args: &List<String>) -> Result<Bool, CliResult>
     if sub == "verify" {
       guard_pubkey(&arg_at(&args, 4))?;
     }
+    if sub == "issue" || sub == "verify" {
+      guard_checkpoint(&arg_at(&args, 6))?;
+    }
   }
   if name == "restore" {
     let total = args.len();
     let mut at = 4;
     while at + 1 < total {
-      if arg_at(&args, at) == "--pubkey" {
+      let flag = arg_at(&args, at);
+      if flag == "--pubkey" {
         guard_pubkey(&arg_at(&args, at + 1))?;
+      }
+      if flag == "--gate" || flag == "--approval" {
+        guard_checkpoint(&arg_at(&args, at + 1))?;
+      }
+      at = at + 2;
+    }
+  }
+  if name == "rotate-signing-key" {
+    // 引数の読み方は cmd_rotate_signing_key と同じ: 6 番目以降で、先頭が --gate / --approval でなければ資格 2 つを読み飛ばし、
+    // そのあとは `--gate <確認点>` / `--approval <確認点>` の組。
+    let total = args.len();
+    let mut at = 6;
+    if at < total {
+      let first = arg_at(&args, at);
+      if first != "--gate" && first != "--approval" {
+        at = at + 2;
+      }
+    }
+    while at + 1 < total {
+      let flag = arg_at(&args, at);
+      if flag == "--gate" || flag == "--approval" {
+        guard_checkpoint(&arg_at(&args, at + 1))?;
       }
       at = at + 2;
     }
