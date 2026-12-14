@@ -596,7 +596,7 @@ fn run_all(dir: &String, target: &String) -> Result<Int, Int>
   if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek_long, &kek2), &nothing, 1010), &"bad_old_key_file") {
     return Err(29);
   }
-  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek_pub, &kek2), &nothing, 1010), &"bad_old_key_file") {
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek_pub, &kek2), &nothing, 1010), &"key_file_mode") {
     return Err(30);
   }
   if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &st, &kek2), &nothing, 1010), &"bad_old_key_file") {
@@ -611,7 +611,7 @@ fn run_all(dir: &String, target: &String) -> Result<Int, Int>
   if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek_long), &nothing, 1010), &"bad_new_key_file") {
     return Err(34);
   }
-  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek_pub), &nothing, 1010), &"bad_new_key_file") {
+  if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &kek_pub), &nothing, 1010), &"key_file_mode") {
     return Err(35);
   }
   if !is_rejected(&run_cli(&l4(&"rotate-kek", &st, &kek1, &st), &nothing, 1010), &"same_key") {

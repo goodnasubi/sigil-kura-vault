@@ -739,14 +739,17 @@ fn side_of(is_gate: Bool) -> AuditSide
 }
 
 fn read_secret_32_0600_fd(file: &File, reason: &String) -> Result<Bytes, CliResult>
-  intent "同じファイル記述子で権限 0600 と長さ 32 バイトを確認して読み込む"
+  intent "同じファイル記述子で権限（0600 でなければ key_file_mode）と長さ（32 バイト）を確認して読み込む。権限と長さがともに違うときは権限の理由を返す（K23b・ADR 0018）"
   requires none
   ensures none
   effects fs
 {
   let mode = file.mode().map_err(|e| rejected(&reason))?;
   let size = file.byte_len().map_err(|e| rejected(&reason))?;
-  if mode != 384 || size != 32 {
+  if mode != 384 {
+    return Err(rejected(&"key_file_mode"));
+  }
+  if size != 32 {
     return Err(rejected(&reason));
   }
   let mut buf = "00000000000000000000000000000000".as_bytes();
@@ -755,12 +758,22 @@ fn read_secret_32_0600_fd(file: &File, reason: &String) -> Result<Bytes, CliResu
 }
 
 fn load_secret_32_0600(path: &String, reason: &String) -> Result<Bytes, CliResult>
-  intent "シンボリックリンク非追従で開き、権限 0600・長さ 32 バイトの秘密ファイルを読む"
+  intent "旧鍵・新鍵・署名鍵（旧・新）の秘密ファイル（0600・32 バイト）を読む。失敗は symlink_refused → input_dir_unreadable → 通常ファイルでない（役割別の語）→ key_file_mode → 存在しない・読めない・長さ違い（役割別の語）の優先順で切り分ける（K23b・ADR 0018）"
   requires none
   ensures none
   effects fs
 {
   if path.byte_len() == 0 {
+    return Err(rejected(&reason));
+  }
+  let kind = find_entry_kind(&path)?;
+  if kind == 1 {
+    return Err(rejected(&"symlink_refused"));
+  }
+  if kind == 4 {
+    return Err(rejected(&"input_dir_unreadable"));
+  }
+  if kind != 0 {
     return Err(rejected(&reason));
   }
   let opts = OpenOptions.new().read(true).follow_symlinks(false);

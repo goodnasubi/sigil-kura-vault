@@ -321,7 +321,7 @@ fn run() -> Result<Int, Int>
   if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk, &sk), &none_in(), 1004), &"bad_pubkey_file") {
     return Err(17);
   }
-  if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk_pubmode, &pub_f), &none_in(), 1004), &"bad_signing_key_file") {
+  if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk_pubmode, &pub_f), &none_in(), 1004), &"key_file_mode") {
     return Err(18);
   }
   if !is_rejected(&run_cli(&l4(&"checkpoint", &"pubkey", &sk_short, &pub_f), &none_in(), 1004), &"bad_signing_key_file") {
@@ -377,7 +377,7 @@ fn run() -> Result<Int, Int>
   if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_app_copy, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"same_signing_key") {
     return Err(32);
   }
-  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_pubmode, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"bad_signing_key_file") {
+  if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_pubmode, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"key_file_mode") {
     return Err(33);
   }
   if !is_rejected(&run_cli(&l9(&"checkpoint", &"issue", &st, &kek, &sk_short, &"gate", &cp_gate, &reg, &app), &none_in(), 1013), &"bad_signing_key_file") {
