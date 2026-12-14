@@ -1966,13 +1966,13 @@ fn show_audit(img: &Bytes) -> Result<CliResult, CliResult>
 }
 
 fn open_export(dir: &Dir, name: &String) -> Result<File, CliResult>
-  intent "FIFO 等の open 待ちを避けるため通常ファイルを確認し、同じ親からリンク非追従で開く"
+  intent "FIFO 等の open 待ちを避けるため通常ファイルを確認し、同じ親からリンク非追従で開く。親を一覧できず末尾の項目の種類を確かめられないときは input_dir_unreadable、それ以外（不在・symlink・通常ファイルでない・開けない）は bad_export_file（K24b・ADR 0019）"
   requires none
   ensures none
   effects fs
 {
   while true {
-    let entries = dir.read_entries(64).map_err(|e| rejected(&"bad_export_file"))?;
+    let entries = dir.read_entries(64).map_err(|e| rejected(&"input_dir_unreadable"))?;
     if entries.len() == 0 {
       return Err(rejected(&"bad_export_file"));
     }
@@ -2012,7 +2012,24 @@ fn cmd_show(args: &List<String>, pending: Bool, now: Int) -> Result<CliResult, C
   if tail != name.as_bytes() {
     return Err(rejected(&"bad_export_file"));
   }
-  let dir = Dir.open(&lock_parent_dir(&path)).map_err(|e| rejected(&"bad_export_file"))?;
+  let dir_opened = Dir.open(&lock_parent_dir(&path));
+  let mut dir_word = "input_dir_unreadable";
+  if dir_opened.is_err() {
+    // 親が存在しない（NotFound）は従来どおり bad_export_file。存在はするが開けない・一覧できない（親が通常ファイル・権限なし等）は input_dir_unreadable（ADR 0019 決定 1）
+    match dir_opened {
+      Err(e) => {
+        match e {
+          IoError.NotFound(x) => {
+            dir_word = "bad_export_file";
+          }
+          _ => {}
+        }
+      }
+      Ok(d) => {}
+    }
+    return Err(rejected(&dir_word));
+  }
+  let dir = dir_opened.map_err(|e| rejected(&"bad_export_file"))?;
   let opened = open_export(&dir, &name);
   let _ = dir.close();
   let file = opened?;
