@@ -42,7 +42,7 @@ Sigil の標準で symlink の追従を拒む `open`（`OpenOptions.follow_symli
   従来の検査（`bad_key_file`・`io`・`bad_backup_file` など）に任せる。
 - 既に非追従だった経路は変えない: `rotate-kek` の旧・新の鍵、署名鍵、登録・承認資格（それぞれ固有の理由の語）、
   既存の確認点（`bad_checkpoint_file`）、`audit-show`・`pending-show`（`bad_export_file`）。
-- 対象外: 公開鍵ファイル、新しく作る出力先（`backup` などの出力・`restore` の復元先は既存の `already_exists` で拒否）、
+- 対象外: 公開鍵ファイル（**ADR 0014（K19a）で見直し、`checkpoint verify` と `restore --pubkey` の公開鍵の symlink を拒否するようにした**）、新しく作る出力先（`backup` などの出力・`restore` の復元先は既存の `already_exists` で拒否）、
   常駐サーバー・クライアントの入力。
 
 ## 決定 3: 移行時の注意

@@ -2105,6 +2105,28 @@ fn guard_key(path: &String) -> Result<Bool, CliResult>
   return Ok(true);
 }
 
+fn guard_pubkey(path: &String) -> Result<Bool, CliResult>
+  intent "公開鍵ファイルの末尾が symlink なら symlink_refused、親を開けず確かめられなければ input_dir_unreadable、通常ファイル以外（ディレクトリ・FIFO など。待たずに拒否する）は bad_pubkey_file で拒否する。存在しない等と権限は従来の検査に任せる（0600 は強制しない。K19a・ADR 0014）"
+  requires none
+  ensures none
+  effects fs
+{
+  if path.byte_len() == 0 {
+    return Ok(true);
+  }
+  let kind = find_entry_kind(&path)?;
+  if kind == 1 {
+    return Err(rejected(&"symlink_refused"));
+  }
+  if kind == 4 {
+    return Err(rejected(&"input_dir_unreadable"));
+  }
+  if kind == 2 {
+    return Err(rejected(&"bad_pubkey_file"));
+  }
+  return Ok(true);
+}
+
 fn guard_args(args: &List<String>) -> Result<Bool, CliResult>
   intent "コマンドごとに、既存の状態像・バックアップ入力の symlink と、鍵ファイルの symlink・権限を入口で検査する（コマンド本体の効果は変えない。K17a・ADR 0012）"
   requires none
@@ -2127,6 +2149,19 @@ fn guard_args(args: &List<String>) -> Result<Bool, CliResult>
     if sub == "issue" || sub == "verify" {
       guard_input(&arg_at(&args, 2))?;
       guard_key(&arg_at(&args, 3))?;
+    }
+    if sub == "verify" {
+      guard_pubkey(&arg_at(&args, 4))?;
+    }
+  }
+  if name == "restore" {
+    let total = args.len();
+    let mut at = 4;
+    while at + 1 < total {
+      if arg_at(&args, at) == "--pubkey" {
+        guard_pubkey(&arg_at(&args, at + 1))?;
+      }
+      at = at + 2;
     }
   }
   return Ok(true);
