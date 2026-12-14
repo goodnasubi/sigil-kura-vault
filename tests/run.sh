@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -623,7 +623,7 @@ grep -qx ok "$KB/o_pk"
 # シンボリックリンクの署名鍵は拒否する
 ln -s "$BSK" "$KB/sign_link.key"
 if "$K" checkpoint issue "$BST" "$BKEK" "$KB/sign_link.key" gate "$BCP_G" "$BREG" "$BAPP" >"$KB/o_sym" 2>&1; then echo "symlink 署名鍵が成功した" >&2; exit 1; fi
-grep -qx bad_signing_key_file "$KB/o_sym"
+grep -qx symlink_refused "$KB/o_sym"
 # 操作ゲート・承認の両確認点を発行し、0600 と exact 検証を確認
 BG_LEN="$("$K" audit "$BST" "$BKEK" | sed -n '2p')"
 BA_LEN="$("$K" audit "$BST" "$BKEK" | sed -n '4p')"
@@ -677,9 +677,9 @@ cp "$RST" "$KR/state.orig"
 ln -s "$RKEK1" "$KR/old_link.kek"
 ln -s "$RKEK2" "$KR/new_link.kek"
 if "$K" rotate-kek "$RST" "$KR/old_link.kek" "$RKEK2" >"$KR/o_sym_old" 2>&1; then echo "symlink 旧鍵が成功した" >&2; exit 1; fi
-grep -qx bad_old_key_file "$KR/o_sym_old"
+grep -qx symlink_refused "$KR/o_sym_old"
 if "$K" rotate-kek "$RST" "$RKEK1" "$KR/new_link.kek" >"$KR/o_sym_new" 2>&1; then echo "symlink 新鍵が成功した" >&2; exit 1; fi
-grep -qx bad_new_key_file "$KR/o_sym_new"
+grep -qx symlink_refused "$KR/o_sym_new"
 # 排他ロック保持中（flock）の rotate-kek は busy で拒否される
 if flock -x "$KR/stdir/.state.lock" "$K" rotate-kek "$RST" "$RKEK1" "$RKEK2" >"$KR/o_busy" 2>&1; then echo "ロック保持中の rotate-kek が成功した" >&2; exit 1; fi
 grep -qx busy "$KR/o_busy"
@@ -779,7 +779,7 @@ ln -s "$CCP_G" "$KC/cp_link"
 if "$K" rotate-credentials "$CST" "$CKEK" "$CREG1" "$KC/reg2_link" "$CAPP1" "$CAPP2" >"$KC/o_sym_reg" 2>&1; then echo "symlink 新登録資格が成功した" >&2; exit 1; fi
 grep -qx symlink_refused "$KC/o_sym_reg"
 if "$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$KC/sk2_link" "$CPUB2" >"$KC/o_sym_sk" 2>&1; then echo "symlink 新署名鍵が成功した" >&2; exit 1; fi
-grep -qx bad_new_signing_key_file "$KC/o_sym_sk"
+grep -qx symlink_refused "$KC/o_sym_sk"
 if "$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$CSK2" "$CPUB2" --gate "$KC/cp_link" >"$KC/o_sym_cp" 2>&1; then echo "symlink 引き継ぎ確認点が成功した" >&2; exit 1; fi
 grep -qx symlink_refused "$KC/o_sym_cp"
 # 排他ロック保持中（flock）の rotate-credentials / rotate-signing-key は busy で拒否される
@@ -1038,3 +1038,6 @@ python3 tests/checkpoint_input_k21a.py "$K"
 
 echo "== 43. K22b 登録資格・承認資格ファイル入力の失敗理由の切り分け（symlink・一覧できない親・権限・長さ・種類。全経路・サーバー起動）"
 python3 tests/credential_input_k22b.py "$SRV" "$K"
+
+echo "== 44. K23b 旧鍵・新鍵・署名鍵ファイル入力の失敗理由の切り分け（symlink・一覧できない親（非 root のみ）・権限・長さ・種類・P-256 範囲外。全経路・優先順・検査順）"
+python3 tests/key_input_k23b.py "$K"
