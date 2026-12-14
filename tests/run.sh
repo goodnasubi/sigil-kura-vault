@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b・K24b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -1041,3 +1041,6 @@ python3 tests/credential_input_k22b.py "$SRV" "$K"
 
 echo "== 44. K23b 旧鍵・新鍵・署名鍵ファイル入力の失敗理由の切り分け（symlink・一覧できない親（非 root のみ）・権限・長さ・種類・P-256 範囲外。全経路・優先順・検査順）"
 python3 tests/key_input_k23b.py "$K"
+
+echo "== 45. K24b 書き出し読み取り（pending-show・audit-show）の入力失敗理由の切り分け（一覧できない親（非 root のみ）→ input_dir_unreadable・親の 3 通り・symlink 等は bad_export_file のまま・優先順・前後の同一）"
+python3 tests/export_input_k24b.py "$K"
