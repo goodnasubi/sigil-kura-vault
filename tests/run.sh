@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -1021,3 +1021,6 @@ python3 tests/input_hardening_k17a.py "$K"
 
 echo "== 39. K18a 常駐サーバー起動時のファイル入力（鍵 0600・symlink・非通常ファイル・一覧できない親を通さない）"
 python3 tests/server_input_k18a.py "$SRV" "$K"
+
+echo "== 40. K19a 人間側 CLI の公開鍵入力（checkpoint verify・restore --pubkey の symlink 拒否・一覧できない親を通さない）"
+python3 tests/pubkey_input_k19a.py "$K"
