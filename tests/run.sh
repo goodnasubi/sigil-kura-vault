@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -308,10 +308,15 @@ reject_start() {
   if grep -qx listening "$KURA_TMP_F/err_auth"; then exit 1; fi
 }
 reject_start usage "$APPROVAL"
-for invalid in "$KURA_TMP_F/missing" "$KURA_TMP_F/short" "$KURA_TMP_F/public" "$KURA_TMP_F/key_copy" "$SKEK"; do
+for invalid in "$KURA_TMP_F/missing" "$KURA_TMP_F/short" "$SKEK"; do
   reject_start bad_approval_file "$REGISTRATION" "$invalid"
   reject_start bad_registration_file "$invalid" "$APPROVAL"
 done
+# 権限が 0600 でない資格は credential_file_mode、鍵と同値の資格は same_key（K22b・ADR 0017）
+reject_start credential_file_mode "$REGISTRATION" "$KURA_TMP_F/public"
+reject_start credential_file_mode "$KURA_TMP_F/public" "$APPROVAL"
+reject_start same_key "$REGISTRATION" "$KURA_TMP_F/key_copy"
+reject_start same_key "$KURA_TMP_F/key_copy" "$APPROVAL"
 install -m 0600 "$REGISTRATION" "$KURA_TMP_F/registration_copy"
 reject_start same_credentials "$REGISTRATION" "$REGISTRATION"
 reject_start same_credentials "$REGISTRATION" "$KURA_TMP_F/registration_copy"
@@ -772,7 +777,7 @@ ln -s "$CREG2" "$KC/reg2_link"
 ln -s "$CSK2" "$KC/sk2_link"
 ln -s "$CCP_G" "$KC/cp_link"
 if "$K" rotate-credentials "$CST" "$CKEK" "$CREG1" "$KC/reg2_link" "$CAPP1" "$CAPP2" >"$KC/o_sym_reg" 2>&1; then echo "symlink 新登録資格が成功した" >&2; exit 1; fi
-grep -qx bad_new_registration_file "$KC/o_sym_reg"
+grep -qx symlink_refused "$KC/o_sym_reg"
 if "$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$KC/sk2_link" "$CPUB2" >"$KC/o_sym_sk" 2>&1; then echo "symlink 新署名鍵が成功した" >&2; exit 1; fi
 grep -qx bad_new_signing_key_file "$KC/o_sym_sk"
 if "$K" rotate-signing-key "$CST" "$CKEK" "$CSK1" "$CSK2" "$CPUB2" --gate "$KC/cp_link" >"$KC/o_sym_cp" 2>&1; then echo "symlink 引き継ぎ確認点が成功した" >&2; exit 1; fi
@@ -1030,3 +1035,6 @@ python3 tests/state_mode_k20a.py "$SRV" "$K"
 
 echo "== 42. K21a 確認点ファイル入力（checkpoint verify・issue の既存確認点照合・restore・rotate-signing-key の symlink 拒否・一覧できない親を通さない）"
 python3 tests/checkpoint_input_k21a.py "$K"
+
+echo "== 43. K22b 登録資格・承認資格ファイル入力の失敗理由の切り分け（symlink・一覧できない親・権限・長さ・種類。全経路・サーバー起動）"
+python3 tests/credential_input_k22b.py "$SRV" "$K"
