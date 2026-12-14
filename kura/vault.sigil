@@ -526,6 +526,29 @@ impl Vault {
     return self.items.len();
   }
 
+  // 範囲: 保管中の秘密の名前だけの一覧（保持順。更新した秘密は末尾へ移る）。値・版・暗号文・鍵は含めない（ADR 0010）。
+  pub fn names(self: &Vault) -> List<String>
+    intent "保管中の秘密の名前の一覧を返す（値は返さない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = List.new();
+    let mut i = 0;
+    while i < self.items.len() {
+      match self.items.get(i) {
+        Some(it) => {
+          out.push(it.name.clone());
+        }
+        None => {
+          return out;
+        }
+      }
+      i = i + 1;
+    }
+    return out;
+  }
+
   // 範囲: 名前の秘密を鍵にして HMAC-SHA256 を計算する（使用。秘密は呼び出し元へ出ない。出るのは認証子だけ）。
   pub fn hmac(self: &Vault, name: &String, message: &Bytes) -> Result<Bytes, VaultError>
     intent "保管した秘密で HMAC-SHA256 を計算して認証子だけを返す"
