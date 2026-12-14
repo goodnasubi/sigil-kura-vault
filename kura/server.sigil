@@ -338,7 +338,7 @@ fn find_entry_kind(path: &String) -> Result<Int, String>
 }
 
 fn guard_state_input(path: &String) -> Result<Bool, String>
-  intent "入力ファイルの末尾が symlink なら symlink_refused、親を開けず確かめられなければ input_dir_unreadable で拒否する（存在しない等は既存の検査に任せる。K18a・ADR 0013）"
+  intent "状態像ファイルの末尾が symlink なら symlink_refused、親を開けず確かめられなければ input_dir_unreadable、通常ファイルで権限が 0600 でなければ state_file_mode で拒否する（存在しない等は既存の検査に任せる。K18a・K20a・ADR 0013・0015）"
   requires none
   ensures none
   effects fs
@@ -352,6 +352,28 @@ fn guard_state_input(path: &String) -> Result<Bool, String>
   }
   if kind == 4 {
     return Err("input_dir_unreadable".clone());
+  }
+  if kind == 0 {
+    let opts = OpenOptions.new().read(true).follow_symlinks(false);
+    match opts.open(&Path.new(&path)) {
+      Ok(file) => {
+        let mode = file.mode();
+        let _ = file.close();
+        match mode {
+          Ok(m) => {
+            if m != 384 {
+              return Err("state_file_mode".clone());
+            }
+          }
+          Err(e) => {
+            return Err("state_file_mode".clone());
+          }
+        }
+      }
+      Err(e) => {
+        return Err("io".clone());
+      }
+    }
   }
   return Ok(true);
 }
