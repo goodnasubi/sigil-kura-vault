@@ -1,4 +1,4 @@
-# Kura デモ手順書（K1〜K19a の現状に対応）
+# Kura デモ手順書（K1〜K22b の現状に対応）
 
 この手順で、Kura に秘密を預け、AI エージェントに秘密の中身を見せないまま操作を代行させ、
 その記録を監査ログで確かめ、秘密を読み出す公開 API が無いことを確かめます。
@@ -7,13 +7,13 @@
 - **A. 部品デモ（2・3 節）**: Sigil のプログラム `docs/demo/kura_demo.sigil` が Kura の部品（保管庫・操作ゲート・承認簿・監査ログ）を直接呼び、仕組みの核を一周します。
 - **B. 実物の一周（4 節）**: 実際にビルドした常駐サーバー（K7）とエージェント向けクライアント（K8a）を、ダミー秘密とローカルの受け口だけで動かします。人間用の資格つき登録 → クライアントで操作依頼 → 承認要求の要約確認 → 資格つき決定 → 単回実行 → 監査確認、そして資格なしの登録・決定が拒否されること、クライアントに登録・決定・秘密読み出しの経路が無いことを、その場で確かめます。停止後、人間が監査記録と承認待ちの要約を書き出し、機微な値が含まれないことを確認します（4-8）。
 - **C. 運用の一周（5 節）**: 4 節で作った実行ファイルで、資格の取り違え・誤った資格の拒否、署名つき確認点の発行と検証、登録資格・承認資格・署名鍵・KEK の更新と旧鍵の失効、バックアップの書き出しと確認点つきの復元（古い像の拒否を含む）、秘密を読み出す経路が無いことを確かめます（K9〜K12a）。
-- **D. 棚卸し・検証のみ・ファイル入力の閉じ方（6 節）**: 秘密の名前と操作仕様だけを値なしで表示する `inventory`（K16a）、復元せずにバックアップを確かめる `backup-verify`（K16b）、鍵が 0600 でない・symlink などの入力を人間側 CLI（K17a）と常駐サーバー起動（K18a）が待ち受け前・処理前に拒否すること、確認点の検証と復元に使う公開鍵の symlink・一覧できない親も人間側 CLI が拒否すること（K19a）を確かめます。
+- **D. 棚卸し・検証のみ・ファイル入力の閉じ方（6 節）**: 秘密の名前と操作仕様だけを値なしで表示する `inventory`（K16a）、復元せずにバックアップを確かめる `backup-verify`（K16b）、鍵が 0600 でない・symlink などの入力を人間側 CLI（K17a）と常駐サーバー起動（K18a）が待ち受け前・処理前に拒否すること、確認点の検証と復元に使う公開鍵の symlink・一覧できない親も人間側 CLI が拒否すること（K19a）、状態像の権限が 0600 でないときの拒否（K20a）、確認点ファイルの symlink・一覧できない親の拒否（K21a）、登録資格・承認資格ファイルの失敗が理由ごとに切り分けられること（K22b）を確かめます。
 
 使うのは、このリポジトリに今あるコード（`kura/`）と試験（`tests/`）、`docs/demo/kura_demo.sigil` だけです。
 追加で `python3`（ローカルの受け口と書き出しの検査用）と `curl` が要ります。
 
 所要時間の目安は、1 節の全量試験を CI に任せ、出力を読みながら進めて約 15 分です。
-クラウドの Linux 環境では、ソースの取得と Sigil のビルドに約 4 分、2〜6 節のコマンドの実行に約 20 秒かかりました。
+クラウドの Linux 環境では、ソースの取得と Sigil のビルドに約 4 分、2〜6 節のコマンドの実行（4-1 のビルドを含む）に約 12 秒かかりました。
 
 ## 先に知っておくこと
 
@@ -21,7 +21,7 @@
   `DUMMY-KEY-not-a-real-secret-0000` です。本物の鍵や秘密は入れないでください。
   ダミーの値を書き換えるときは 32 バイト以上にしてください。今の `Vault.hmac` は、32 バイト未満の秘密では
   標準ライブラリの契約違反でプロセスが異常停止します（PR #16 で報告済みの未修正の問題）。
-- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K19a まで実装済み）。
+- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K22b まで実装済み）。
   - 保管（K1）・監査ログ（K2）・操作ゲートと応答の検閲（K3）・承認フロー（K4）・ファイル保存（K5）
   - ローカル CLI（K6b）と、127.0.0.1 限定の常駐サーバー（K7a）。許可・却下（K7b）と、秘密・操作仕様の登録（K7c）にはそれぞれ別の資格が必要です（K9b）。資格なし・誤資格の試みは監査に残ります（K9a）。
   - エージェント向けクライアント（K8a）。操作依頼・承認要求の要約確認・監査確認の 4 コマンドだけで、ファイルを開かず、127.0.0.1 以外へは接続しません。
@@ -34,6 +34,9 @@
   - バックアップ検証のみ（K16b）。`backup-verify` は復元先を作らず監査にも記録せず、形式・完全性・鍵の一致だけを確かめて結果を返します（ADR 0011）。
   - ファイル入力の閉じ方（K17a・K18a）。鍵ファイルが 0600 でない場合（`key_file_mode`）、鍵・状態像・バックアップが symlink の場合（`symlink_refused`）、親ディレクトリを一覧できない場合（`input_dir_unreadable`）を、人間側 CLI（ADR 0012）と常駐サーバーの起動（ADR 0013）の両方で拒否します。サーバーは待ち受ける前に終了コード 1 で終わります。
   - 公開鍵入力の閉じ方（K19a）。`checkpoint verify` の公開鍵と `restore --pubkey` の公開鍵が symlink（先が無いものを含む）の場合は `symlink_refused`、親ディレクトリを一覧できない場合は `input_dir_unreadable` で拒否します。ディレクトリ・FIFO の公開鍵は `bad_pubkey_file` です。拒否は入口で終わり、復元先もロックファイルも作りません。公開鍵は秘密ではないので権限 0600 は求めず、0644 のまま使えます。入口の検査後の差し替えは防げません（ADR 0014）。
+  - 状態像ファイルの権限（K20a）。既存の状態像が権限 `0600` でない（`0644` など）場合は、状態像を読む人間側 CLI の全コマンドと常駐サーバーの起動が `state_file_mode` で拒否します（symlink・一覧できない親が先に当たればその理由）。`chmod 600` すれば従来どおり使えます。バックアップ像の権限は検査しません（ADR 0015）。
+  - 確認点ファイル入力の閉じ方（K21a）。確認点（`checkpoint verify`・`checkpoint issue` の既存確認点との照合・`restore`・`rotate-signing-key`）が symlink（先が無いものを含む）なら `symlink_refused`、親ディレクトリを一覧できなければ `input_dir_unreadable` で拒否し、復元先・新公開鍵・書き出し先は作りません。確認点は秘密ではないので権限 0600 は求めず、0644 のまま使えます（ADR 0016）。
+  - 資格ファイルの失敗理由の切り分け（K22b）。登録資格・承認資格ファイルの失敗は、symlink が `symlink_refused`、一覧できない親が `input_dir_unreadable`、権限が `0600` でないものが `credential_file_mode` に分かれます。長さ違い・存在しない・通常ファイルでないものは、従来の役割別の語（`bad_registration_file` / `bad_approval_file` など）のままです。常駐サーバーは、鍵と資格が同じ値のとき `same_key` を返します（ADR 0017）。
   - 宛先への実際の呼び出し（K3b-2）。保管した秘密を Bearer 認証ヘッダに使う HTTP/1.1 呼び出しです。この手順ではローカルの受け口（`python3` の小さなサーバー）だけに送ります。
 
   次のものはまだ無いので、手順にも出てきません。
@@ -74,7 +77,7 @@ cd ../kura
 bash tests/run.sh
 ```
 
-K1〜K19a の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験、その中の K15a の読み取り検証、36 節の棚卸し、37 節のバックアップ検証、38・39 節のファイル入力の閉じ方（人間側 CLI・常駐サーバー）、40 節の公開鍵入力の閉じ方もここに含まれます）。
+K1〜K22b の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験、その中の K15a の読み取り検証、36 節の棚卸し、37 節のバックアップ検証、38・39 節のファイル入力の閉じ方（人間側 CLI・常駐サーバー）、40 節の公開鍵入力の閉じ方、41 節の状態像の権限、42 節の確認点ファイル入力、43 節の資格ファイルの失敗理由もここに含まれます）。
 途中で止まった場合は、直前に表示された節の見出しが失敗した箇所です。
 （root で実行すると、読めないファイルを作っても読めてしまうため、K6b の試験の 1 件が失敗します。非 root のアカウントで実行してください。CI は非 root です。）
 
@@ -196,6 +199,7 @@ charge を 3 回目: 拒否 OverLimit（回数の上限を超えた）
 メソッド Vault.from_bytes（公開）
 メソッド Vault.contains（公開）
 メソッド Vault.count（公開）
+メソッド Vault.names（公開）
 メソッド Vault.hmac（公開）
 メソッド Vault.censor（公開）
 メソッド Vault.http_call（公開）
@@ -204,7 +208,7 @@ charge を 3 回目: 拒否 OverLimit（回数の上限を超えた）
 ```
 
 書き込み（`put`）、KEK の更新（`rotate_kek`。戻り値は件数 `Int` で、秘密は返しません）、使用した結果だけを返すもの（`hmac` は認証子、`censor` は検閲後のバイト列、`http_call` は検閲後の応答）、
-暗号化済みの像（`to_bytes`・`from_bytes`・`save_file`・`load_file`）、有無と数（`contains`・`count`）だけで、
+暗号化済みの像（`to_bytes`・`from_bytes`・`save_file`・`load_file`）、有無と数（`contains`・`count`）、秘密の名前の一覧（`names`。値は返さず、K16a の棚卸しが使います）だけで、
 秘密の値を返すメソッドはありません。各メソッドの戻り値の型は、`grep` を外して全文を表示すると確かめられます。
 
 次に、読み出そうとするプログラムを書いて、検査で拒否されることを見ます（試したら消します）。
@@ -1373,6 +1377,8 @@ ls: cannot access 'backup-busy.bin': No such file or directory
 メソッド KuraEntry.denied_attempts（公開）
 メソッド KuraEntry.audit_export（公開）
 メソッド KuraEntry.audit_summary（公開）
+メソッド KuraEntry.secret_names（公開）
+メソッド KuraEntry.op_specs（公開）
 メソッド KuraEntry.matches_credentials（公開）
 メソッド KuraEntry.matches_signing_pubkey（公開）
 メソッド KuraEntry.sign_audit_checkpoint（公開）
@@ -1389,7 +1395,7 @@ ls: cannot access 'backup-busy.bin': No such file or directory
 メソッド KuraEntry.load_file（公開）
 ```
 
-`put_secret` は書き込みだけ、`call` は操作の結果（認証子・検閲後の応答）だけ、`to_bytes`・`save_file` は暗号化済みの像、`audit_export` は検証済みの両監査ログ、`record_restore` は監査記録 1 件の追記で、秘密の値を返すものはありません。
+`put_secret` は書き込みだけ、`call` は操作の結果（認証子・検閲後の応答）だけ、`to_bytes`・`save_file` は暗号化済みの像、`audit_export` は検証済みの両監査ログ、`secret_names` は秘密の名前だけ、`op_specs` は操作仕様（秘密の値を含まない）、`record_restore` は監査記録 1 件の追記で、秘密の値を返すものはありません。
 
 最後に、この節で作ったファイルのどこにも、ダミー秘密・KEK・資格・署名鍵の値が平文で現れないことを確かめます（鍵・資格・署名鍵の元のファイル自体は対象から除きます）。
 
@@ -1415,15 +1421,15 @@ cd ..    # 片付けのため work に戻る
 
 ### 5-8. この節の実行記録と、手順の中で知っておくこと
 
-- 実行環境: 2026-12-14（JST）にクラウドの Linux 環境（非 root）で、CI と同じ固定コミットの Sigil 処理系（`1815eb641f47b3ff53686b5d9b072cee8e20d88b`）をビルドし、新しいディレクトリで 5 節の `bash` ブロックを上から順に実行しました。コマンドの実行時間の合計は 6 秒ほどです（所要時間の大半は出力を読む時間です）。
+- 実行環境: 2026-12-14（JST）にクラウドの Linux 環境で、CI と同じ固定コミットの Sigil 処理系（`1815eb641f47b3ff53686b5d9b072cee8e20d88b`）を使い、`kura-cli`・`kura-server`・`kura-client` は K22b マージ後の `main`（`77b129f`）から 4-1 の手順でビルドしました。新しいディレクトリで、2〜6 節の `bash` ブロックを上から順に 1 つのシェルで通しで実行しました（非 root。終了コードはすべて期待どおりで、2〜6 節のコマンドの実行時間の合計は 4-1 のビルドを含めて約 12 秒）。各 `text` ブロックは実出力と一致しました（4 節のポート番号と期限、6-6・6-8 のサーバーのポート番号を除く。4 節の期限は実行時刻から決まる値で、2・3 節の抜粋は出力の一部です）。6-5・6-7・6-8 の `input_dir_unreadable` の確認は、非 root で実行しました（root では動かない設計で、そのブロックは root では飛ばされます）。0 節のセットアップ（取得とビルド）と 1 節の全量試験（`bash tests/run.sh`）は、この PR の変更が文書だけなので、再実行せず CI に任せています。
 - 上の各出力は、その実行の結果と一致しました。ポート番号、許可の期限（`1797196285`）、バックアップの大きさは実行ごとに変わることがあります。`ls` の英語のメッセージは環境の言語で変わります。
 - 各手順の終了コード（成功 0、拒否 1、使い方の誤り 2）、HTTP ステータス（拒否 403、読み出しの経路なし 405・404）、拒否の理由の語、監査の件数（操作ゲート 3 件（状態を進めたあとは 4 件）、承認側は 5 → 6 → 7 → 8 → 10 → 11 件と、資格更新・署名鍵更新・KEK 更新・状態の進行・復元のたびに伸びること）が、書かれたとおりであることを確かめています。
 - 復元の巻き戻し検出は、確認点を渡したときだけ働きます。確認点なしの復元は古い像も受理するため、運用では、固定した公開鍵と最新の確認点を状態像とは別の場所に保管してください。バックアップは状態像と別の保管先に置き、復元後の確認点の再発行と、古い像・旧い鍵・旧い資格の廃棄は人間の運用です（README の「バックアップ・復元の運用前提」を参照）。
 - 鍵違いと保管庫の改ざんは区別できないため、どちらも `key_mismatch` です。バックアップの書き出し自体は、元の状態像を変えないので監査には記録されません（ADR 0006）。
 
-## 6. 棚卸し・検証のみ・ファイル入力の閉じ方（約 2 分）
+## 6. 棚卸し・検証のみ・ファイル入力の閉じ方（約 3 分）
 
-4 節で作った実行ファイル（`kura-cli`・`kura-server`）で、K16a〜K19a を確かめます。4 節・5 節の続きとして `work` ディレクトリで実行します（サーバーと受け口が止まっていること）。
+4 節で作った実行ファイル（`kura-cli`・`kura-server`）で、K16a〜K22b を確かめます。4 節・5 節の続きとして `work` ディレクトリで実行します（サーバーと受け口が止まっていること）。
 状態像・鍵・資格・バックアップはすべて新しいディレクトリ `s6` の中に作ります。値はすべてダミーです。
 
 ### 6-0. 準備: 鍵・資格を作り、秘密と操作仕様を 1 件ずつ登録する
@@ -1715,12 +1721,268 @@ verified
 
 限界もあります。入口の検査と、その後の公開鍵の読み込みは別の操作なので、検査の直後に symlink へ差し替えられる競合は防げません（ディレクトリの権限で守ってください。ADR 0014）。公開鍵の中身が「固定した正しい鍵」であることは、別経路で受け取って固定する運用に依存し、この検査は保証しません。公開鍵が存在しない・65 バイトでない・不正な点のときの拒否（`bad_pubkey_file`）は従来どおりで、`restore` ではロックを取ったあとに拒否するため、復元先は作られませんがロックファイルが残ることがあります（symlink・一覧不可の拒否とは区別されます）。
 
-### 6-6. この節の実行記録と、手順の中で知っておくこと
+### 6-6. 状態像の権限: 0600 でない状態像を通さない（K20a）
+
+状態像には、暗号化済みの保管庫・監査ログ・要求簿・資格のハッシュ拘束が入っています。権限が `0600` でない状態像は、人間側 CLI の状態像を読む全コマンド（`put`・`inventory`・`status`・`checkpoint issue` など）と常駐サーバーの起動が `state_file_mode` で拒否します。拒否は処理の前に終わり、状態像は変わらず、ロックファイルも作られません。サーバーは待ち受け（`listening`）を出さず終了コード 1 で終わります。
+
+```bash
+cd s6
+K=../kura-cli; SRV=../kura-server
+cp state.bin state644.bin && chmod 644 state644.bin
+sha256sum state644.bin > state644.sha
+$K inventory state644.bin kek.bin; echo "0644 の状態像 inventory 終了コード: $?"
+printf 'DUMMY-demo-secret-0003\n' | $K put state644.bin kek.bin api/mode; echo "0644 の状態像 put 終了コード: $?"
+sha256sum -c state644.sha                                   # 拒否では状態像が変わらない
+ls -A | grep 'state644'                                     # ロックファイルなどは作られない
+timeout 5 $SRV state644.bin kek.bin reg.bin app.bin 127.0.0.1 0 > bad.out 2> bad.err; echo "サーバー 終了コード: $? （標準エラー出力 $(wc -c < bad.err) バイト）"; cat bad.out
+sha256sum -c state644.sha
+
+chmod 600 state644.bin       # 移行: 0600 にすれば従来どおり使える
+$K inventory state644.bin kek.bin | head -1
+$SRV state644.bin kek.bin reg.bin app.bin 127.0.0.1 0 > ok.out 2> ok.err &
+SV=$!
+until [ -f ok.out ] && [ "$(wc -l < ok.out)" -ge 2 ]; do sleep 0.1; done
+sed -n 1p ok.out
+kill "$SV"; wait "$SV" 2>/dev/null
+cd ..    # 片付けのため work に戻る
+```
+
+```text
+rejected
+state_file_mode
+0644 の状態像 inventory 終了コード: 1
+rejected
+state_file_mode
+0644 の状態像 put 終了コード: 1
+state644.bin: OK
+state644.bin
+state644.sha
+サーバー 終了コード: 1 （標準エラー出力 0 バイト）
+rejected
+state_file_mode
+state644.bin: OK
+ok
+listening
+```
+
+`ok` の次の行は、`inventory` の先頭 1 行（`head -1`）の出力です。最後の 2 つは、`chmod 600` したあとの正常系です（サーバーの 2 行目はポート番号です）。移行時の注意は 1 つで、0644 などに緩んでいた状態像は `chmod 600` が要ります。バックアップ像（`restore`・`backup-verify` の入力）の権限は検査しません（ADR 0015）。状態像が symlink なら `symlink_refused`、親ディレクトリを一覧できなければ `input_dir_unreadable` が先に当たります（6-3・6-4）。
+
+### 6-7. 確認点ファイル: symlink と一覧できない親を通さない（K21a）
+
+確認点（ADR 0003）は、監査ログの切り詰め・巻き戻しを検出する信頼の錨です。確認点を読む経路（`checkpoint verify`・`checkpoint issue` の既存確認点との照合・`restore` の `--gate` / `--approval`・`rotate-signing-key` の `--gate` / `--approval`）は、確認点が symlink（先が無いものを含む）なら `symlink_refused`、親ディレクトリを一覧できなければ `input_dir_unreadable` で拒否します（ADR 0016）。確認点は秘密ではないので、権限 `0600` は求めません。6-5 で作った署名鍵・確認点・バックアップを使います。
+
+```bash
+cd s6
+K=../kura-cli
+# 確認点の権限 0600 は求めない: 0644 のままでも従来どおり検証・復元できる
+cp gate.cp gate644.cp; cp approval.cp approval644.cp; chmod 644 gate644.cp approval644.cp
+$K checkpoint verify state.bin kek.bin sign.pub gate gate644.cp; echo "0644 の確認点 verify 終了コード: $?"
+$K restore backup-cp.bin kek.bin restored.bin --pubkey sign.pub --gate gate644.cp --approval approval644.cp; echo "0644 の確認点 restore 終了コード: $?"
+rm restored.bin
+
+# 確認点が symlink（先が無いものを含む）: どのコマンドも symlink_refused。復元先・新公開鍵・書き出し先は作られず、状態像と確認点は変わらない
+ln -s gate.cp gate.link; ln -s no-such.cp cp.dangling
+(umask 077; set -C; head -c 32 /dev/urandom > new.key)      # rotate-signing-key の新署名鍵（ダミー）
+sha256sum state.bin gate.cp approval.cp > cp.sha
+ls -A > before3.txt
+for p in gate.link cp.dangling; do
+  $K checkpoint verify state.bin kek.bin sign.pub gate $p; echo "verify $p 終了コード: $?"
+  $K checkpoint issue state.bin kek.bin sign.key gate $p; echo "issue $p 終了コード: $?"
+  $K restore backup-cp.bin kek.bin out.$p --pubkey sign.pub --gate $p --approval approval.cp; echo "restore $p 終了コード: $?"
+  $K rotate-signing-key state.bin kek.bin sign.key new.key new.pub --gate $p; echo "rotate-signing-key $p 終了コード: $?"
+done
+sha256sum -c cp.sha
+ls -A | diff - before3.txt && echo "ファイルの増減なし（復元先・新公開鍵・ロックファイルは作られていない）"
+
+# 確認点の親ディレクトリを一覧できない（検索権限 x だけで一覧の権限 r が無い）: 種類を確かめられないので通さない（非 root で実行する）
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir nolist2 && cp gate.cp nolist2/gate.cp && chmod 300 nolist2
+  ls -A > before4.txt
+  $K checkpoint verify state.bin kek.bin sign.pub gate nolist2/gate.cp; echo "verify 終了コード: $?"
+  $K restore backup-cp.bin kek.bin out.nolist2 --pubkey sign.pub --gate nolist2/gate.cp --approval approval.cp; echo "restore 終了コード: $?"
+  $K rotate-signing-key state.bin kek.bin sign.key new.key new.pub --gate nolist2/gate.cp; echo "rotate-signing-key 終了コード: $?"
+  ls -A | diff - before4.txt && echo "ファイルの増減なし（復元先・新公開鍵・ロックファイルは作られていない）"
+  chmod 700 nolist2
+fi
+
+# 拒否のあとも、実体のパスを指定すれば従来どおり成功する
+$K checkpoint verify state.bin kek.bin sign.pub gate gate.cp; echo "終了コード: $?"
+cd ..    # 片付けのため work に戻る
+```
+
+```text
+ok
+verified
+1
+0644 の確認点 verify 終了コード: 0
+ok
+0644 の確認点 restore 終了コード: 0
+rejected
+symlink_refused
+verify gate.link 終了コード: 1
+rejected
+symlink_refused
+issue gate.link 終了コード: 1
+rejected
+symlink_refused
+restore gate.link 終了コード: 1
+rejected
+symlink_refused
+rotate-signing-key gate.link 終了コード: 1
+rejected
+symlink_refused
+verify cp.dangling 終了コード: 1
+rejected
+symlink_refused
+issue cp.dangling 終了コード: 1
+rejected
+symlink_refused
+restore cp.dangling 終了コード: 1
+rejected
+symlink_refused
+rotate-signing-key cp.dangling 終了コード: 1
+state.bin: OK
+gate.cp: OK
+approval.cp: OK
+ファイルの増減なし（復元先・新公開鍵・ロックファイルは作られていない）
+rejected
+input_dir_unreadable
+verify 終了コード: 1
+rejected
+input_dir_unreadable
+restore 終了コード: 1
+rejected
+input_dir_unreadable
+rotate-signing-key 終了コード: 1
+ファイルの増減なし（復元先・新公開鍵・ロックファイルは作られていない）
+ok
+verified
+1
+終了コード: 0
+```
+
+移行時の注意は 1 つです。確認点を symlink で参照していた場合は、実体のパスを指定してください（親ディレクトリを一覧できない場合は、実体のパス・一覧できるディレクトリを指定します）。0644 などの確認点は変更不要です。ここでは `rotate-signing-key` の成功は試さず（状態像の拘束を書き換えるため）、拒否が副作用を残さないことだけを確かめています。限界は 6-5 と同じで、入口の検査の直後に symlink へ差し替えられる競合は防げません（ADR 0016）。
+
+### 6-8. 資格ファイル: 失敗の理由が切り分けられる（K22b）
+
+登録資格・承認資格のファイルの失敗は、これまで役割別の 1 語（`bad_registration_file` / `bad_approval_file`）にまとまっていました。K22b（ADR 0017）以降は、symlink が `symlink_refused`、親ディレクトリを一覧できない場合が `input_dir_unreadable`、権限が `0600` でない場合が `credential_file_mode` になります。長さが 32 バイトでない・存在しない・通常ファイルでない場合は、従来の役割別の語のままです。資格つきの `checkpoint issue`（人間側 CLI の代表経路）と常駐サーバーの起動で確かめます。拒否は状態像を変えず、確認点の書き出し先も作らず、サーバーは待ち受けの前に終了コード 1 で終わります。
+
+```bash
+cd s6
+K=../kura-cli; SRV=../kura-server
+# 正常系: 0600・32 バイト・通常ファイルの資格は従来どおり使える（確認点を新しいパスへ発行する）
+$K checkpoint issue state.bin kek.bin sign.key gate gate-cred.cp reg.bin app.bin; echo "正常系 終了コード: $?"
+
+# 失敗の理由ごとの資格ファイル（すべてダミー。まず登録資格の側を壊す）
+cp reg.bin reg644.bin && chmod 644 reg644.bin
+ln -s reg.bin reg.link; ln -s no-such.bin reg.dangling
+(umask 077; set -C; head -c 31 /dev/urandom > reg31.bin)
+mkdir reg.dir
+sha256sum state.bin gate.cp > cred.sha
+for r in reg644.bin reg.link reg.dangling reg31.bin no-such.bin reg.dir; do
+  $K checkpoint issue state.bin kek.bin sign.key gate gate-bad.cp $r app.bin; echo "登録資格 $r 終了コード: $?"
+done
+# 承認資格の側
+cp app.bin app644.bin && chmod 644 app644.bin; ln -s app.bin app.link
+for a in app644.bin app.link; do
+  $K checkpoint issue state.bin kek.bin sign.key gate gate-bad.cp reg.bin $a; echo "承認資格 $a 終了コード: $?"
+done
+sha256sum -c cred.sha
+[ -e gate-bad.cp ] || echo "拒否では確認点の書き出し先は作られない"
+
+# 資格の親ディレクトリを一覧できない（検索権限 x だけで一覧の権限 r が無い）: 通さない（非 root で実行する）
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir nolist3 && cp reg.bin nolist3/reg.bin && chmod 300 nolist3
+  $K checkpoint issue state.bin kek.bin sign.key gate gate-bad.cp nolist3/reg.bin app.bin; echo "一覧できない親の登録資格 終了コード: $?"
+  chmod 700 nolist3
+fi
+
+# 常駐サーバーの起動: 同じ失敗を待ち受け前に理由つきで拒否する
+for t in "reg644.bin app.bin" "reg.link app.bin" "reg31.bin app.bin" "no-such.bin app.bin" "reg.bin app644.bin" "reg.bin app.link"; do
+  timeout 5 $SRV state.bin kek.bin $t 127.0.0.1 0 > bad.out 2> bad.err; echo "$t 終了コード: $? （標準エラー出力 $(wc -c < bad.err) バイト）"; cat bad.out
+done
+cp reg.bin keycopy.bin       # 鍵ファイルが登録資格と同じ値
+timeout 5 $SRV state.bin keycopy.bin reg.bin app.bin 127.0.0.1 0 > bad.out 2> bad.err; echo "鍵と資格が同じ値 終了コード: $?"; cat bad.out
+sha256sum -c cred.sha
+
+# 正しい資格なら従来どおり待ち受ける
+$SRV state.bin kek.bin reg.bin app.bin 127.0.0.1 0 > ok.out 2> ok.err &
+SV=$!
+until [ -f ok.out ] && [ "$(wc -l < ok.out)" -ge 2 ]; do sleep 0.1; done
+sed -n 1p ok.out
+kill "$SV"; wait "$SV" 2>/dev/null
+cd ..    # 片付けのため work に戻る
+```
+
+```text
+ok
+1
+正常系 終了コード: 0
+rejected
+credential_file_mode
+登録資格 reg644.bin 終了コード: 1
+rejected
+symlink_refused
+登録資格 reg.link 終了コード: 1
+rejected
+symlink_refused
+登録資格 reg.dangling 終了コード: 1
+rejected
+bad_registration_file
+登録資格 reg31.bin 終了コード: 1
+rejected
+bad_registration_file
+登録資格 no-such.bin 終了コード: 1
+rejected
+bad_registration_file
+登録資格 reg.dir 終了コード: 1
+rejected
+credential_file_mode
+承認資格 app644.bin 終了コード: 1
+rejected
+symlink_refused
+承認資格 app.link 終了コード: 1
+state.bin: OK
+gate.cp: OK
+拒否では確認点の書き出し先は作られない
+rejected
+input_dir_unreadable
+一覧できない親の登録資格 終了コード: 1
+reg644.bin app.bin 終了コード: 1 （標準エラー出力 0 バイト）
+rejected
+credential_file_mode
+reg.link app.bin 終了コード: 1 （標準エラー出力 0 バイト）
+rejected
+symlink_refused
+reg31.bin app.bin 終了コード: 1 （標準エラー出力 0 バイト）
+rejected
+bad_registration_file
+no-such.bin app.bin 終了コード: 1 （標準エラー出力 0 バイト）
+rejected
+bad_registration_file
+reg.bin app644.bin 終了コード: 1 （標準エラー出力 0 バイト）
+rejected
+credential_file_mode
+reg.bin app.link 終了コード: 1 （標準エラー出力 0 バイト）
+rejected
+symlink_refused
+鍵と資格が同じ値 終了コード: 1
+rejected
+same_key
+state.bin: OK
+gate.cp: OK
+listening
+```
+
+`ok` と `1` は、正常系の `checkpoint issue` の出力です（確認点を発行した監査ログの件数）。承認資格の側も同じ語に切り分けられ、長さ違い・存在しない・ディレクトリは `bad_approval_file`（`rotate-credentials` では旧資格が `bad_old_*`、新資格が `bad_new_*`）です。権限と長さがともに違うファイルは `credential_file_mode` が優先されます（優先順は ADR 0017）。移行時の注意は 2 つです。資格ファイルは実体のパスを指定すること（symlink 経由は拒否されます）、権限が `0600` でない資格ファイルは `chmod 600` が要ることです。親ディレクトリが検索のみ可の資格は、これまで読めましたが、K22b からは `input_dir_unreadable` で拒否されます。拒否の出力に資格の値・ハッシュ・パスは出ません。残る点は、鍵ファイルの失敗理由の切り分け（例: 新しい鍵の失敗が `bad_new_key_file` にまとまる点）で、ADR 0017 が後段へ送っています。
+
+### 6-9. この節の実行記録と、手順の中で知っておくこと
 
 - 実行環境: 2026-12-14（JST）にクラウドの Linux 環境（非 root）で、CI と同じ固定コミットの Sigil 処理系（`1815eb641f47b3ff53686b5d9b072cee8e20d88b`）をビルドし、新しいディレクトリで、2・3 節と、4・5・6 節の `bash` ブロックをそれぞれ上から順に通しで実行しました（どちらも終了コード 0。2・3 節は約 2 秒、4〜6 節のコマンドの実行時間の合計は約 10 秒）。各 `text` ブロックは実出力と一致しました（4 節のポート番号と期限を除く）。6-5 の `input_dir_unreadable` の確認は非 root で実行しました（root では動かない設計で、root の通しの実行ではそのブロックを飛ばして最後の `verified` だけが出ることも確かめました）。2・3 節と 1 節の全量試験（`bash tests/run.sh`）は、この PR の変更が文書だけなので、全量は CI に任せています。
 - `inventory` を鍵違いで実行すると `bad_state_file` になります（鍵違いと壊れた状態は区別できません）。`backup-verify` は鍵違いが `key_mismatch`、壊れた・短い像が `bad_backup_file` です。
 - 公開鍵入力（`checkpoint verify` の公開鍵と `restore --pubkey` の公開鍵）の symlink は、K19a（ADR 0014）で拒否するようになりました（6-5）。以前の版の手順書にあった「公開鍵ファイルは symlink を辿る」という記述は、この更新で現状に合わせて直しています。
-- 閉じていない点が残っています。サーバーの登録資格・承認資格ファイルの失敗理由は `bad_registration_file` / `bad_approval_file` にまとまります。K17a・K18a の対象外で、この手順書では直さず、PR 本文で報告しています（実装の変更はありません）。状態像ファイルの権限 0600 も強制していません（ADR 0013 の限界のまま）。
+- 閉じたこと: 状態像の権限 `0600`（K20a、6-6）、確認点ファイルの symlink・一覧できない親（K21a、6-7）、登録資格・承認資格ファイルの失敗理由の切り分け（K22b、6-8）。以前の版の手順書にあった「資格ファイルの失敗理由は `bad_registration_file` / `bad_approval_file` にまとまる」「状態像ファイルの権限 0600 も強制していない」という記述は、この更新で現状に合わせて直しています。
+- 閉じていない点が残っています。鍵ファイルの失敗理由の切り分け（例: `rotate-kek` の新しい鍵の失敗が `bad_new_key_file` にまとまる、一覧できない親の鍵など）は、ADR 0017 が後段へ送っており、この手順書では直しません。バックアップ像の権限は検査しません（ADR 0015）。入口の検査の直後に入力が差し替えられる競合は防げません（ADR 0012・0014・0016）。また、親ディレクトリを検索のみ可にした資格・確認点・公開鍵は、以前の版では通りましたが、いまは `input_dir_unreadable` で拒否されます（移行時に実体のパス・一覧できるディレクトリを指定してください）。
 - 検証に使った値はすべてダミーです。秘密の実値・資格の値・鍵の値は、この文書にも記録にも含まれていません。
 
 ## 片付け
@@ -1733,6 +1995,6 @@ cd ../.. && rm -rf kura-demo
 
 ## 関連
 
-- 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)、[0002 失敗した資格の監査](../decisions/0002-kura-failed-credential-audit.md)、[0003 監査の確認点](../decisions/0003-kura-audit-checkpoint.md)、[0004 KEK 更新](../decisions/0004-kura-kek-rotation.md)、[0005 資格・署名鍵の更新](../decisions/0005-kura-credential-and-signing-key-rotation.md)、[0006 バックアップと復元](../decisions/0006-kura-backup-and-restore.md)、[0007 監査記録の書き出し](../decisions/0007-kura-audit-export.md)、[0008 承認待ち要約の書き出し](../decisions/0008-kura-pending-export.md)、[0009 書き出しの読み取り検証](../decisions/0009-kura-export-readers.md)、[0010 棚卸し表示](../decisions/0010-kura-human-inventory.md)、[0011 バックアップ検証のみ](../decisions/0011-kura-backup-verify.md)、[0012 人間側 CLI のファイル入力](../decisions/0012-kura-file-input-hardening.md)、[0013 サーバー起動時のファイル入力](../decisions/0013-kura-server-file-input.md)、[0014 公開鍵入力](../decisions/0014-kura-pubkey-input.md)
-- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7・K18a）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K17a・K19a）
+- 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)、[0002 失敗した資格の監査](../decisions/0002-kura-failed-credential-audit.md)、[0003 監査の確認点](../decisions/0003-kura-audit-checkpoint.md)、[0004 KEK 更新](../decisions/0004-kura-kek-rotation.md)、[0005 資格・署名鍵の更新](../decisions/0005-kura-credential-and-signing-key-rotation.md)、[0006 バックアップと復元](../decisions/0006-kura-backup-and-restore.md)、[0007 監査記録の書き出し](../decisions/0007-kura-audit-export.md)、[0008 承認待ち要約の書き出し](../decisions/0008-kura-pending-export.md)、[0009 書き出しの読み取り検証](../decisions/0009-kura-export-readers.md)、[0010 棚卸し表示](../decisions/0010-kura-human-inventory.md)、[0011 バックアップ検証のみ](../decisions/0011-kura-backup-verify.md)、[0012 人間側 CLI のファイル入力](../decisions/0012-kura-file-input-hardening.md)、[0013 サーバー起動時のファイル入力](../decisions/0013-kura-server-file-input.md)、[0014 公開鍵入力](../decisions/0014-kura-pubkey-input.md)、[0015 状態像ファイルの権限](../decisions/0015-kura-state-file-mode.md)、[0016 確認点ファイル入力](../decisions/0016-kura-checkpoint-input.md)、[0017 資格ファイルの失敗理由](../decisions/0017-kura-credential-file-reason.md)
+- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7・K18a・K20a・K22b）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K17a・K19a・K20a・K21a・K22b）
 - 試験: `tests/run.sh` と `tests/*.sigil`
