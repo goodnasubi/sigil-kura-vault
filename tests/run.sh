@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b・K24b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b・K24b・K25a（欄参照の見張り）の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -1044,3 +1044,58 @@ python3 tests/key_input_k23b.py "$K"
 
 echo "== 45. K24b 書き出し読み取り（pending-show・audit-show）の入力失敗理由の切り分け（一覧できない親（非 root のみ）→ input_dir_unreadable・親の 3 通り・symlink 等は bad_export_file のまま・優先順・前後の同一）"
 python3 tests/export_input_k24b.py "$K"
+
+echo "== 46. K25a 状態型の内部欄への直接参照を禁止する見張り検査（定義モジュール以外が欄名に触れない）"
+# 状態・不変条件を持つ型（RequestQueue・ApprovalBook・AuditLog・Gate・KuraEntry・Vault・LocalServer）の内部欄は、
+# 定義モジュールの公開メソッド経由でだけ使う（ADR 0001 決定 2）。kura/ の他ファイル・tests/・docs/demo/ の .sigil が
+# 「.欄名」で直接触れていないことを文字列検査で確かめる。要約・結果などの受け渡し用の値（DTO）の欄は対象外。
+# 限界: 文字列検査は見張りにとどまる。別名（let で受け直す等）・型の取り違えが起きる同名の欄（items・used 等は
+# 複数の型にあるため、いずれかの型の定義モジュールなら許す）・メソッド呼び出し形式 ".名前(" は見ない（構造体リテラル・ドットと欄名の間の改行・use 行との同居は塞いである）。迂回では抜けうる。
+# 言語側で欄の公開範囲を閉じられるようになったら、この検査はそちらの確認に置き換える。
+python3 - <<'PYEOF3'
+import glob, re, sys
+# 欄名 → その欄名を持つ状態型の定義モジュール（self. 経由・定義モジュール内の利用は対象外）
+OWNERS = {}
+def own(path, fields):
+    for f in fields.split():
+        OWNERS.setdefault(f, set()).add(path)
+own("kura/approval_request.sigil", "next_id items")
+own("kura/approval.sigil", "items")
+own("kura/audit.sigil", "entries max_entries")
+own("kura/gate.sigil", "specs used log")
+own("kura/entry.sigil", "vault gate book queue log held ttl reg_hash app_hash signing_pub_hash")
+own("kura/vault.sigil", "kek items has_kek_check kek_check_nonce kek_check_sealed")
+own("kura/server.sigil", "entry registration_hash approval_hash lock listener state_path")
+# 同名の別の欄（受け渡し用の値 Approval.used など）を定義モジュール内で使うため
+OWNERS["used"].add("kura/approval.sigil")
+files = sorted(glob.glob("kura/*.sigil") + glob.glob("tests/*.sigil") + glob.glob("docs/demo/*.sigil"))
+# 型名 → 定義モジュール（定義モジュール以外での構造体リテラル構築 型名 { 欄: ... } も直接参照とみなす）
+TYPES = {
+    "RequestQueue": "kura/approval_request.sigil", "ApprovalBook": "kura/approval.sigil",
+    "AuditLog": "kura/audit.sigil", "Gate": "kura/gate.sigil", "KuraEntry": "kura/entry.sigil",
+    "Vault": "kura/vault.sigil", "LocalServer": "kura/server.sigil",
+}
+def blank(m):  # 改行は残して行番号を保つ
+    return "".join(c if c == "\n" else " " for c in m.group(0))
+bad = []
+for path in files:
+    text = open(path, encoding="utf-8").read()
+    text = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text)  # 文字列リテラルを空に
+    text = re.sub(r'//[^\n]*', blank, text)  # コメントを空白に
+    text = re.sub(r'(?m)(?:^|(?<=;))[ \t]*(?:use|module)[ \t]+[^;\n]*;?', blank, text)  # use / module 文（; まで）
+    def line_of(pos):
+        return text.count("\n", 0, pos) + 1
+    # ドットと欄名の間の空白・改行を許す。メソッド呼び出し形式 .名前( は見ない
+    for m in re.finditer(r'\.\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()', text):
+        f = m.group(1)
+        if f in OWNERS and path not in OWNERS[f]:
+            bad.append("%s:%d: 状態型の内部欄 .%s への直接参照" % (path, line_of(m.start(1)), f))
+    for t, owner in TYPES.items():
+        if path == owner:
+            continue
+        for m in re.finditer(r'\b' + t + r'\s*\{\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:|\})', text):
+            bad.append("%s:%d: 状態型 %s の構造体リテラルでの構築" % (path, line_of(m.start()), t))
+if bad:
+    sys.exit("\n".join(bad))
+print("ok: %d ファイルに直接参照なし" % len(files))
+PYEOF3
