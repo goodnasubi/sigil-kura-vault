@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -1027,3 +1027,6 @@ python3 tests/pubkey_input_k19a.py "$K"
 
 echo "== 41. K20a 状態像ファイルの権限 0600 の強制（人間側 CLI の全コマンド・常駐サーバー起動）"
 python3 tests/state_mode_k20a.py "$SRV" "$K"
+
+echo "== 42. K21a 確認点ファイル入力（checkpoint verify・issue の既存確認点照合・restore・rotate-signing-key の symlink 拒否・一覧できない親を通さない）"
+python3 tests/checkpoint_input_k21a.py "$K"
