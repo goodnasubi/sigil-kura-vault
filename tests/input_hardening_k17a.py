@@ -193,8 +193,8 @@ with TemporaryDirectory() as folder:
     assert run(["restore", backup, key, work / "restored"]).stdout == b"ok\n"
     assert run(["backup", state, key, work / "again.bak"]).stdout == b"ok\n"
 
-    # エージェント経路（常駐サーバー・クライアント）には新しい経路が無い
-    for source in ("server.sigil", "server_main.sigil", "client.sigil", "client_main.sigil"):
+    # エージェント向けクライアントには新しい経路が無い（常駐サーバーの起動時の入力は K18a・ADR 0013 で同じ水準に揃えた）
+    for source in ("client.sigil", "client_main.sigil"):
         text = (repo / "kura" / source).read_text(encoding="utf-8")
         assert not re.search(r"symlink_refused|key_file_mode|guard_args|guard_key|guard_input", text), source
 print("K17a input hardening ok")
