@@ -370,7 +370,9 @@ fn guard_state_input(path: &String) -> Result<Bool, String>
           }
         }
       }
-      Err(e) => {}
+      Err(e) => {
+        return Err("io".clone());
+      }
     }
   }
   return Ok(true);

@@ -23,7 +23,10 @@ def tree(folder):
     out = {}
     for p in sorted(folder.iterdir()):
         st = p.lstat()
-        body = p.read_bytes() if stat.S_ISREG(st.st_mode) else (os.readlink(p) if stat.S_ISLNK(st.st_mode) else None)
+        try:
+            body = p.read_bytes() if stat.S_ISREG(st.st_mode) else (os.readlink(p) if stat.S_ISLNK(st.st_mode) else None)
+        except PermissionError:       # 読めない状態像（0200 など）は内容を比べられない（権限は st_mode で比べる）
+            body = None
         out[p.name] = (st.st_mode, body)
     return out
 
@@ -142,6 +145,28 @@ with TemporaryDirectory() as folder:
         assert state.read_bytes() == state_bytes
     state.chmod(0o600)
     assert tree(work) == base_tree
+
+    # 非 root で読み取れない状態像（0200・0000）は、入口で従来の読み込みの失敗の語 io で拒否する（フェイルオープンにも、
+    # ロック取得後の拒否にもしない）。ロックファイルが無い場合・緩い権限（0644）で既存の場合の両方で、ロックは作られず、権限も変わらない
+    if os.geteuid() != 0:
+        lock = work / ".state.lock"
+        for mode in (0o200, 0o000):
+            for pre_lock in (False, True):
+                state.chmod(0o600)
+                lock.unlink(missing_ok=True)
+                if pre_lock:
+                    lock.write_bytes(b"")
+                    lock.chmod(0o644)
+                state.chmod(mode)
+                before = tree(work)
+                for name, (args, stdin) in commands(state).items():
+                    reject_cli(run_cli(args, stdin=stdin), "io", needles)
+                reject_server(start(state, key, reg, app), "io", needles)
+                assert tree(work) == before, (oct(mode), pre_lock)
+                assert lock.exists() == pre_lock and (not pre_lock or stat.S_IMODE(lock.stat().st_mode) == 0o644)
+        state.chmod(0o600)
+        lock.unlink(missing_ok=True)
+        assert state.read_bytes() == state_bytes
 
     # バックアップ像（restore・backup-verify の入力）は対象外（ADR 0015 の限界）。0644 でも従来どおり検証できる
     for mode in (0o644, 0o400):
