@@ -349,13 +349,14 @@ fn file_mode_of(p: &Path) -> Result<Int, Int>
 }
 
 fn write_bytes(p: &Path, data: &Bytes) -> Result<Bool, Int>
-  intent "試験用に生のバイト列をファイルへ書く"
+  intent "試験用に生のバイト列を 0600 のファイルへ書く（鍵ファイルは 0600 でなければ拒否される。K17a）"
   requires none
   ensures none
   effects fs
 {
   let opts = OpenOptions.new().read(false).write(true).create_new(true).follow_symlinks(false);
   let mut f = opts.open(&p).map_err(|e| 920)?;
+  f.set_mode(384).map_err(|e| 923)?;
   f.write_all(&data).map_err(|e| 921)?;
   f.close().map_err(|e| 922)?;
   return Ok(true);

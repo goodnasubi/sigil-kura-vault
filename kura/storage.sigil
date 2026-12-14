@@ -192,7 +192,9 @@ pub fn write_atomic_0600(path: &Path, data: &Bytes) -> Result<Unit, StorageError
   return Err(StorageError.Io);
 }
 
-// 範囲: 上限付きで通常ファイルを読み込む。存在しない・ディレクトリ・symlink・権限不足・サイズ超過はすべて拒否する。
+// 範囲: 上限付きでファイルを読み込む。存在しない・ディレクトリ・権限不足・サイズ超過は拒否する。
+// 注意: symlink は追従する（Sigil の標準で追従を拒む open は効果 fs を要し、読み取り専用の fs.read を保てないため）。
+// 人間側 CLI の入力ファイルの symlink 拒否・鍵ファイルの権限検査は CLI の入口で行う（K17a・ADR 0012）。
 pub fn read_bounded(path: &Path) -> Result<Bytes, StorageError>
   intent "上限付きでファイルを読み込む（異常系はすべて StorageError.Io で閉じる）"
   requires none

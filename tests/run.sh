@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -238,7 +238,7 @@ echo "== 20. K6b ローカル CLI: 実バイナリでの一周（承認が要る
 KURA_TMP_E="$(mktemp -d)"
 trap 'rm -rf "$KURA_TMP" "$KURA_TMP_B" "$KURA_TMP_C" "$KURA_TMP_D" "$KURA_TMP_E"' EXIT
 "$SIGIL" build --raw-argv kura/main.sigil main -o "$KURA_TMP_E/kura" >/dev/null
-head -c 32 /dev/urandom > "$KURA_TMP_E/kek"
+(umask 077; head -c 32 /dev/urandom > "$KURA_TMP_E/kek")
 K="$KURA_TMP_E/kura"; ST="$KURA_TMP_E/state"; KEK="$KURA_TMP_E/kek"
 "$K" init "$ST" "$KEK" 3600 >/dev/null
 if "$K" init "$ST" "$KEK" 3600 >"$KURA_TMP_E/out2" 2>&1; then echo "既存の状態ファイルへの init が成功した" >&2; exit 1; fi
@@ -287,7 +287,7 @@ echo "K7a 境界検証も全て通った"
 echo "== 23. K7a ローカル常駐サーバー最小版: 実バイナリでの一周（127.0.0.1 限定・ロック競合拒否・秘密非漏えい）"
 "$SIGIL" build --raw-argv kura/server_main.sigil main -o "$KURA_TMP_F/kura-server" >/dev/null
 SRV="$KURA_TMP_F/kura-server"; SST="$KURA_TMP_F/srv.state"; SKEK="$KURA_TMP_F/srv.kek"
-head -c 32 /dev/urandom > "$SKEK"
+(umask 077; head -c 32 /dev/urandom > "$SKEK")
 "$K" init "$SST" "$SKEK" 600 >/dev/null
 echo "== K7b 承認資格の起動検査と決定経路の分離"
 REGISTRATION="$KURA_TMP_F/registration"
@@ -426,7 +426,7 @@ echo "K8a 境界検証も全て通った"
 echo "== 26. K8a エージェント向けクライアント: 実バイナリでの一周（サーバー実バイナリ + クライアント実バイナリ。登録・決定は人間用資格つき HTTP）"
 "$SIGIL" build --raw-argv kura/client_main.sigil main -o "$KURA_TMP_G/kura-client" >/dev/null
 CL="$KURA_TMP_G/kura-client"; GST="$KURA_TMP_G/g.state"; GKEK="$KURA_TMP_G/g.kek"; GAPP="$KURA_TMP_G/g.approval"
-head -c 32 /dev/urandom > "$GKEK"
+(umask 077; head -c 32 /dev/urandom > "$GKEK")
 (umask 077; printf 'dummy-cl-approval-%014d' 1 > "$GAPP")
 "$K" init "$GST" "$GKEK" 600 >/dev/null
 "$SRV" "$GST" "$GKEK" "$REGISTRATION" "$GAPP" 127.0.0.1 0 >"$KURA_TMP_G/srv.out" 2>"$KURA_TMP_G/srv.err" &
@@ -504,7 +504,7 @@ echo "K9a 入口の核も全て通った"
 echo "== 29. K9a 実バイナリでの一周（403 の維持・記録・資格の値を残さない・連続試みの上限・再起動後の復元）"
 KD="$KURA_TMP_G/k9a"; mkdir -p "$KD"
 KST="$KD/state"; KKEK="$KD/kek"; KAPP="$KD/approval"
-head -c 32 /dev/urandom > "$KKEK"
+(umask 077; head -c 32 /dev/urandom > "$KKEK")
 (umask 077; printf 'dummy-k9a-approval-%013d' 1 > "$KAPP")
 "$K" init "$KST" "$KKEK" 600 >/dev/null
 start_k9a() {
@@ -601,7 +601,7 @@ echo "K10b 実行試験も全て通った"
 KB="$KURA_TMP_G/k10b_bin"; mkdir -p "$KB"
 BST="$KB/state"; BKEK="$KB/kek"; BREG="$KB/reg"; BAPP="$KB/app"; BSK="$KB/sign.key"; BPUB="$KB/sign.pub"
 BCP_G="$KB/gate.cp"; BCP_A="$KB/approval.cp"
-head -c 32 /dev/urandom > "$BKEK"
+(umask 077; head -c 32 /dev/urandom > "$BKEK")
 (umask 077; printf 'dummy-k10b-bin-reg-%013d' 1 > "$BREG")
 (umask 077; printf 'dummy-k10b-bin-app-%013d' 2 > "$BAPP")
 (umask 077; printf 'dummy-k10b-bin-sk--%013d' 3 > "$BSK")
@@ -1015,3 +1015,6 @@ python3 tests/inventory_k16a.py "$K" "$SRV"
 
 echo "== 37. K16b バックアップ検証のみ（復元せず形式・完全性・鍵一致だけ確かめる）"
 python3 tests/backup_verify_k16b.py "$K" "$SRV"
+
+echo "== 38. K17a 人間側 CLI のファイル入力（symlink 拒否・鍵ファイル 0600 の強制）"
+python3 tests/input_hardening_k17a.py "$K"
