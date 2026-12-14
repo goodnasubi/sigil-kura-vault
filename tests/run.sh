@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -219,9 +219,9 @@ if [ "$cfuncs" != "$cwant" ]; then
   echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
   exit 1
 fi
-# コマンド名の分岐は固定の 17 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+# コマンド名の分岐は固定の 18 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
 cmds="$(sed -n 's/^  if cmd == "\([a-z-]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
-ccmds="audit audit-export backup call checkpoint decide init inventory pending-export put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
+ccmds="audit audit-export backup backup-verify call checkpoint decide init inventory pending-export put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
 if [ "$cmds" != "$ccmds" ]; then
   echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
   exit 1
@@ -1012,3 +1012,6 @@ python3 tests/pending_export_k14a.py "$K" "$KD"
 
 echo "== 36. K16a 人間側の棚卸し表示（秘密名と操作仕様だけ。値は出さない）"
 python3 tests/inventory_k16a.py "$K" "$SRV"
+
+echo "== 37. K16b バックアップ検証のみ（復元せず形式・完全性・鍵一致だけ確かめる）"
+python3 tests/backup_verify_k16b.py "$K" "$SRV"

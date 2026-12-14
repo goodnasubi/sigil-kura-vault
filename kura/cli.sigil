@@ -1621,6 +1621,25 @@ fn cmd_snapshot(args: &List<String>) -> Result<CliResult, CliResult>
   return res;
 }
 
+fn cmd_backup_verify(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "backup-verify: バックアップの形式・完全性・鍵の一致だけを確かめて語 ok を返す（読み取りのみ。復元先・監査記録・ロックを作らず、秘密・資格・鍵は出さない。ADR 0011）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if args.len() != 3 {
+    return Err(usage());
+  }
+  let backup_path = arg_at(&args, 1);
+  if backup_path.byte_len() == 0 {
+    return Err(usage());
+  }
+  let kek = load_kek(&arg_at(&args, 2))?;
+  let img = read_bounded(&Path.new(&backup_path)).map_err(|e| rejected(&"bad_backup_file"))?;
+  let entry = KuraEntry.from_bytes(kek, &img).map_err(|e| rejected(&restore_reason(&e)))?;
+  return Ok(word_result(0, &"ok"));
+}
+
 fn cmd_restore_locked(backup_path: &String, kek: Secret, dest_path: &String, has_pub: Bool, pub_path: &String, has_gate_cp: Bool, gate_cp_path: &String, has_app_cp: Bool, app_cp_path: &String) -> Result<CliResult, CliResult>
   intent "排他ロック保持下で、復元先の不在確認・バックアップの形式／完全性／鍵の検証・確認点との整合（巻き戻し検出）・復元の監査記録を済ませてから、新しい状態像を 0600 で原子的に書き出す"
   requires none
@@ -2031,6 +2050,9 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
   }
   if cmd == "restore" {
     return cmd_restore(&args);
+  }
+  if cmd == "backup-verify" {
+    return cmd_backup_verify(&args);
   }
   return Err(usage());
 }
