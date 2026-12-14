@@ -513,6 +513,22 @@ impl Gate {
     };
   }
 
+  // 範囲: 登録済みの全操作の仕様の写し（登録順。人間が書いた設定で、秘密は名前だけ。値は含まない）。
+  pub fn op_specs(self: &Gate) -> List<OpSpec>
+    intent "登録済みの操作の仕様の写しの一覧を返す（秘密の値は含まれない）"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut out = List.new();
+    let mut i = 0;
+    while i < self.specs.len() {
+      out.push(spec_at(&self.specs, i));
+      i = i + 1;
+    }
+    return out;
+  }
+
   // 範囲: 監査ログの記録の数。
   pub fn audit_len(self: &Gate) -> Int
     intent "監査ログの記録の数"

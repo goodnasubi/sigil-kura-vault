@@ -725,6 +725,26 @@ impl KuraEntry {
     return AuditSummary { gate_len: self.gate.audit_len(), gate_intact: intact(&gimg), gate_head: head_of(&gimg), approval_len: self.log.len(), approval_intact: self.log.is_intact(), approval_head: self.log.head() };
   }
 
+  // 範囲: 人間側の棚卸し用に、保管中の秘密の名前だけを返す（保持順。値・版は返さない。ADR 0010）。状態は変えない。
+  pub fn secret_names(self: &KuraEntry) -> List<String>
+    intent "保管中の秘密の名前の一覧を返す（値は返さない）"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.vault.names();
+  }
+
+  // 範囲: 人間側の棚卸し用に、登録済み操作の仕様（名前・版・宛先・メソッド・パス・使う秘密名・上限・承認要否）の写しを登録順に返す。秘密の値は含まれない。状態は変えない。
+  pub fn op_specs(self: &KuraEntry) -> List<OpSpec>
+    intent "登録済みの操作の仕様の一覧を返す（秘密は名前だけ）"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.gate.op_specs();
+  }
+
   // 範囲: 状態像に資格の拘束があるとき、渡された登録資格・承認資格のハッシュが定数時間比較で一致するか（未拘束の既存像は true）。
   pub fn matches_credentials(self: &KuraEntry, reg_hash: &Bytes, app_hash: &Bytes) -> Bool
     intent "状態像の資格拘束と渡された登録資格・承認資格ハッシュが一致するか（未拘束なら true）"

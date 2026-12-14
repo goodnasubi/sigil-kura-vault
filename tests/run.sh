@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -68,7 +68,7 @@ echo "== 1. 検査（型・意図・効果）"
 echo "== 2. 公開 API に「値を読み出す入口」が無い（ADR 0001 決定 2）"
 spec="$("$SIGIL" spec --root . kura/vault.sigil)"
 methods="$(printf '%s\n' "$spec" | sed -n 's/^メソッド \(Vault\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.http_call Vault.load_file Vault.new Vault.put Vault.rotate_kek Vault.save_file Vault.to_bytes "
+want="Vault.censor Vault.contains Vault.count Vault.from_bytes Vault.hmac Vault.http_call Vault.load_file Vault.names Vault.new Vault.put Vault.rotate_kek Vault.save_file Vault.to_bytes "
 if [ "$methods" != "$want" ]; then
   echo "公開メソッドの集合が想定と違う: [$methods] (想定 [$want])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さないことを確認して想定を更新すること" >&2
@@ -103,7 +103,7 @@ echo "K2 も全て通った"
 echo "== 6. K3a・K3b-2 操作ゲート: 公開 API の面（ADR 0001 決定 2・決定 3）"
 gspec="$("$SIGIL" spec --root . kura/gate.sigil)"
 gmethods="$(printf '%s\n' "$gspec" | sed -n 's/^メソッド \(Gate\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-gwant="Gate.add_op Gate.audit_bytes Gate.audit_len Gate.audit_op_at Gate.call_http Gate.call_http_approved Gate.calls Gate.from_bytes Gate.new Gate.run Gate.run_approved Gate.spec_of Gate.to_bytes "
+gwant="Gate.add_op Gate.audit_bytes Gate.audit_len Gate.audit_op_at Gate.call_http Gate.call_http_approved Gate.calls Gate.from_bytes Gate.new Gate.op_specs Gate.run Gate.run_approved Gate.spec_of Gate.to_bytes "
 if [ "$gmethods" != "$gwant" ]; then
   echo "操作ゲートの公開メソッドの集合が想定と違う: [$gmethods] (想定 [$gwant])" >&2
   echo "新しい公開メソッドを足すときは、秘密の値を返さず、監査に記録できない場合に実行しないことを確認して想定を更新すること" >&2
@@ -193,7 +193,7 @@ echo "K5b も全て通った"
 echo "== 16. K6a 入口の核: 公開 API の面（秘密を読み出す入口が無い。ADR 0001 決定 2）"
 espec="$("$SIGIL" spec --root . kura/entry.sigil)"
 emethods="$(printf '%s\n' "$espec" | sed -n 's/^メソッド \(KuraEntry\.[a-z_]*\)（公開）.*/\1/p' | sort | tr '\n' ' ')"
-ewant="KuraEntry.audit_export KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.matches_credentials KuraEntry.matches_signing_pubkey KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.record_restore KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.resign_audit_checkpoint KuraEntry.rotate_credentials KuraEntry.rotate_kek KuraEntry.rotate_signing_key KuraEntry.save_file KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
+ewant="KuraEntry.audit_export KuraEntry.audit_summary KuraEntry.call KuraEntry.create KuraEntry.decide KuraEntry.denied_attempts KuraEntry.from_bytes KuraEntry.load_file KuraEntry.matches_credentials KuraEntry.matches_signing_pubkey KuraEntry.op_specs KuraEntry.put_secret KuraEntry.record_denied_attempt KuraEntry.record_restore KuraEntry.register_op KuraEntry.request_status KuraEntry.requests KuraEntry.resign_audit_checkpoint KuraEntry.rotate_credentials KuraEntry.rotate_kek KuraEntry.rotate_signing_key KuraEntry.save_file KuraEntry.secret_names KuraEntry.sign_audit_checkpoint KuraEntry.to_bytes KuraEntry.verify_audit_checkpoint KuraEntry.verify_audit_checkpoint_exact "
 if [ "$emethods" != "$ewant" ]; then
   echo "入口の公開メソッドの集合が想定と違う: [$emethods] (想定 [$ewant])" >&2
   echo "新しい公開メソッドを足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
@@ -219,9 +219,9 @@ if [ "$cfuncs" != "$cwant" ]; then
   echo "新しい公開関数を足すときは、秘密・承認トークン・生の引数を返さないことを確認して想定を更新すること" >&2
   exit 1
 fi
-# コマンド名の分岐は固定の 16 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
+# コマンド名の分岐は固定の 17 個だけ。値を読み出す名前（get/read/show/export/dump/cat）の分岐が無い
 cmds="$(sed -n 's/^  if cmd == "\([a-z-]*\)" {$/\1/p' kura/cli.sigil | sort | tr '\n' ' ')"
-ccmds="audit audit-export backup call checkpoint decide init pending-export put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
+ccmds="audit audit-export backup call checkpoint decide init inventory pending-export put register requests restore rotate-credentials rotate-kek rotate-signing-key status "
 if [ "$cmds" != "$ccmds" ]; then
   echo "CLI のコマンドの集合が想定と違う: [$cmds] (想定 [$ccmds])" >&2
   exit 1
@@ -1009,3 +1009,6 @@ python3 tests/audit_export_k13a.py "$K" "$KD"
 
 echo "== 35. K14a 承認待ち要約の書き出し"
 python3 tests/pending_export_k14a.py "$K" "$KD"
+
+echo "== 36. K16a 人間側の棚卸し表示（秘密名と操作仕様だけ。値は出さない）"
+python3 tests/inventory_k16a.py "$K" "$SRV"

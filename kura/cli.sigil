@@ -523,6 +523,56 @@ fn cmd_requests(args: &List<String>) -> Result<CliResult, CliResult>
   return Ok(CliResult { code: 0, out: out });
 }
 
+fn cmd_inventory(args: &List<String>) -> Result<CliResult, CliResult>
+  intent "inventory: 保管中の秘密の名前と登録済み操作の仕様だけを返す（読み取りのみ。値・資格・鍵は含まれない。ADR 0010）"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if args.len() != 3 {
+    return Err(usage());
+  }
+  let entry = load_entry(&args)?;
+  let names = entry.secret_names();
+  let specs = entry.op_specs();
+  let mut out = List.new();
+  out.push(Out.Word("ok".clone()));
+  out.push(Out.Num(names.len()));
+  let mut i = 0;
+  while i < names.len() {
+    match names.get(i) {
+      Some(n) => {
+        out.push(Out.Word(display_text(&n.as_bytes())?));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.push(Out.Num(specs.len()));
+  let mut j = 0;
+  while j < specs.len() {
+    match specs.get(j) {
+      Some(s) => {
+        out.push(Out.Word(display_text(&s.name.as_bytes())?));
+        out.push(Out.Num(s.version));
+        out.push(Out.Word(display_text(&s.host.as_bytes())?));
+        out.push(Out.Word(display_text(&s.method.as_bytes())?));
+        out.push(Out.Word(display_text(&s.path.as_bytes())?));
+        out.push(Out.Word(display_text(&s.secret.as_bytes())?));
+        out.push(Out.Num(s.max_calls));
+        if s.approval_required {
+          out.push(Out.Word("yes".clone()));
+        } else {
+          out.push(Out.Word("no".clone()));
+        }
+      }
+      None => {}
+    }
+    j = j + 1;
+  }
+  return Ok(CliResult { code: 0, out: out });
+}
+
 fn cmd_status(args: &List<String>) -> Result<CliResult, CliResult>
   intent "status: 承認要求 1 件の要約を返す（無ければ not_found）"
   requires none
@@ -1948,6 +1998,9 @@ fn dispatch(args: &List<String>, input: &List<String>, now: Int) -> Result<CliRe
   }
   if cmd == "status" {
     return cmd_status(&args);
+  }
+  if cmd == "inventory" {
+    return cmd_inventory(&args);
   }
   if cmd == "decide" {
     return cmd_decide(&args, now);
