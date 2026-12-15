@@ -59,7 +59,7 @@ pub struct Request {
   args: Bytes,
 }
 
-pub struct Gate {
+pub opaque struct Gate {
   specs: List<OpSpec>,
   used: List<Int>,
   log: AuditLog,

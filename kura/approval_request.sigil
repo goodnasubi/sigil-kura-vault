@@ -65,7 +65,7 @@ pub enum AuditEventKind {
   Rejected,
 }
 
-pub struct ApprovalRequest {
+pub opaque struct ApprovalRequest {
   id: Int,
   actor: String,
   op: String,
@@ -100,7 +100,7 @@ pub struct RejectResult {
   audit: RequestAuditEvent,
 }
 
-pub struct RequestQueue {
+pub opaque struct RequestQueue {
   next_id: Int,
   items: List<ApprovalRequest>,
 }
@@ -441,6 +441,81 @@ impl RequestAuditEvent {
     out.extend(&self.approver.as_bytes());
     out.extend(&self.args_digest);
     return out;
+  }
+}
+
+impl ApprovalRequest {
+  // 範囲: 欄は閉じている（pub opaque struct。ADR 0101）ので、定義モジュールの外からは読み取り用の`get_` で始まるこれらを使う（欄と同名のメソッドは付けられない）。
+  pub fn get_id(self: &ApprovalRequest) -> Int
+    intent "要求の識別子を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.id;
+  }
+
+  pub fn get_actor(self: &ApprovalRequest) -> String
+    intent "要求した主体の名前の写しを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.actor.clone();
+  }
+
+  pub fn get_op(self: &ApprovalRequest) -> String
+    intent "要求した操作の名前の写しを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.op.clone();
+  }
+
+  pub fn get_spec_version(self: &ApprovalRequest) -> Int
+    intent "要求した操作の仕様の版を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.spec_version;
+  }
+
+  pub fn get_args_digest(self: &ApprovalRequest) -> Bytes
+    intent "引数の SHA-256 の写しを返す（引数そのものは持たない）"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.args_digest.clone();
+  }
+
+  pub fn get_requested_expires_at(self: &ApprovalRequest) -> Int
+    intent "要求した有効期限を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.requested_expires_at;
+  }
+
+  pub fn get_status(self: &ApprovalRequest) -> RequestStatus
+    intent "要求の状態の写しを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.status.clone();
+  }
+
+  pub fn get_decided_by(self: &ApprovalRequest) -> String
+    intent "決裁した主体の名前の写しを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.decided_by.clone();
   }
 }
 

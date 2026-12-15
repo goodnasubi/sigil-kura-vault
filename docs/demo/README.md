@@ -39,7 +39,7 @@
   - 資格ファイルの失敗理由の切り分け（K22b）。登録資格・承認資格ファイルの失敗は、symlink が `symlink_refused`、一覧できない親が `input_dir_unreadable`、権限が `0600` でないものが `credential_file_mode` に分かれます。長さ違い・存在しない・通常ファイルでないもの、および所有者にも読めない権限（`0200`・`0000` など）で開けないものは、従来の役割別の語（`bad_registration_file` / `bad_approval_file` など）のままです。常駐サーバーは、鍵と資格が同じ値のとき `same_key` を返します（ADR 0017）。
   - 鍵ファイルの失敗理由の切り分け（K23b）。人間側 CLI の鍵ファイル（`<鍵>`・`rotate-kek` の旧鍵・新鍵・署名鍵（`rotate-signing-key` の旧・新を含む））の失敗は、symlink が `symlink_refused`、一覧できない親が `input_dir_unreadable`、権限が `0600` でないものが `key_file_mode` に分かれます。長さ違い・存在しない・通常ファイルでないもの、署名鍵が P-256 の範囲外のもの、所有者にも読めない権限（`0200`・`0000` など）で開けないものは、従来の役割別の語（`bad_old_key_file` / `bad_new_key_file` / `bad_signing_key_file` など）のままです。受け入れる鍵の形（通常ファイル・`0600`・32 バイト・symlink 非追従）は変わりません（ADR 0018）。
   - 書き出しの読み取りの失敗理由の切り分け（K24b）。`audit-show` / `pending-show` で、親ディレクトリを一覧できず末尾の項目の種類を確かめられない場合が `input_dir_unreadable` で拒否されます。symlink・FIFO・ディレクトリ・不在・64 MiB 超過などは `bad_export_file` のままで、形式・中身の語と正常系の出力は変わりません（ADR 0019）。
-  - 欄参照の見張り検査（K25a）。`tests/run.sh` の 46 節が、ソースの欄参照に直接参照が残っていないことを検査します（実行時の挙動は変わりません）。
+  - 状態型の欄を閉じる印（K26、ADR 0001 追記・Sigil ADR 0101）。状態や不変条件を持つ 12 型は `pub opaque struct` で、欄は定義モジュールの外から読み取り・代入・構築できません。`tests/run.sh` の 46 節が、別モジュールから欄に触れる小さな試験が `sigil check` の診断になることを確かめます（以前の文字列による見張り検査 K25a はこれに置き換えました。実行時の挙動は変わりません）。
   - 書き出しの読み取りで、開いた記述子の種類を明示して確かめる（K25c、ADR 0020）。`audit-show` / `pending-show` は、開いたあとの記述子で `mode()` を呼んで通常ファイルかを確かめてから長さを調べます。拒否される入力と理由の語（`bad_export_file`）は変わりません。限界は 6-11 のとおりです。
   - 宛先への実際の呼び出し（K3b-2）。保管した秘密を Bearer 認証ヘッダに使う HTTP/1.1 呼び出しです。この手順ではローカルの受け口（`python3` の小さなサーバー）だけに送ります。
 
@@ -81,7 +81,7 @@ cd ../kura
 bash tests/run.sh
 ```
 
-K1〜K25c の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験、その中の K15a の読み取り検証、36 節の棚卸し、37 節のバックアップ検証、38・39 節のファイル入力の閉じ方（人間側 CLI・常駐サーバー）、40 節の公開鍵入力の閉じ方、41 節の状態像の権限、42 節の確認点ファイル入力、43 節の資格ファイルの失敗理由、44 節の鍵ファイルの失敗理由、45 節の書き出し読み取りの入力失敗理由の切り分け（K24b）、46 節の欄参照の見張り検査（K25a）、47・48 節の書き出し読み取りの記述子の種類確認（K25c）もここに含まれます）。
+K1〜K26 の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験、その中の K15a の読み取り検証、36 節の棚卸し、37 節のバックアップ検証、38・39 節のファイル入力の閉じ方（人間側 CLI・常駐サーバー）、40 節の公開鍵入力の閉じ方、41 節の状態像の権限、42 節の確認点ファイル入力、43 節の資格ファイルの失敗理由、44 節の鍵ファイルの失敗理由、45 節の書き出し読み取りの入力失敗理由の切り分け（K24b）、46 節の状態型の欄を閉じる印の診断（K26）、47・48 節の書き出し読み取りの記述子の種類確認（K25c）もここに含まれます）。
 途中で止まった場合は、直前に表示された節の見出しが失敗した箇所です。
 （root で実行すると、読めないファイルを作っても読めてしまうため、K6b の試験の 1 件が失敗します。非 root のアカウントで実行してください。CI は非 root です。）
 
@@ -2287,4 +2287,4 @@ cd ../.. && rm -rf kura-demo
 
 - 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)、[0002 失敗した資格の監査](../decisions/0002-kura-failed-credential-audit.md)、[0003 監査の確認点](../decisions/0003-kura-audit-checkpoint.md)、[0004 KEK 更新](../decisions/0004-kura-kek-rotation.md)、[0005 資格・署名鍵の更新](../decisions/0005-kura-credential-and-signing-key-rotation.md)、[0006 バックアップと復元](../decisions/0006-kura-backup-and-restore.md)、[0007 監査記録の書き出し](../decisions/0007-kura-audit-export.md)、[0008 承認待ち要約の書き出し](../decisions/0008-kura-pending-export.md)、[0009 書き出しの読み取り検証](../decisions/0009-kura-export-readers.md)、[0010 棚卸し表示](../decisions/0010-kura-human-inventory.md)、[0011 バックアップ検証のみ](../decisions/0011-kura-backup-verify.md)、[0012 人間側 CLI のファイル入力](../decisions/0012-kura-file-input-hardening.md)、[0013 サーバー起動時のファイル入力](../decisions/0013-kura-server-file-input.md)、[0014 公開鍵入力](../decisions/0014-kura-pubkey-input.md)、[0015 状態像ファイルの権限](../decisions/0015-kura-state-file-mode.md)、[0016 確認点ファイル入力](../decisions/0016-kura-checkpoint-input.md)、[0017 資格ファイルの失敗理由](../decisions/0017-kura-credential-file-reason.md)、[0018 鍵ファイルの失敗理由](../decisions/0018-kura-key-file-reason.md)、[0019 書き出し読み取りの入力失敗理由](../decisions/0019-kura-export-reader-reason.md)、[0020 書き出し読み取りの記述子の種類](../decisions/0020-kura-export-descriptor-kind.md)
 - 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7・K18a・K20a・K22b）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K17a・K19a・K20a・K21a・K22b・K23b・K24b・K25c）
-- 試験: `tests/run.sh`（K25a は 46 節、K25c は 47・48 節）と `tests/*.sigil`・`tests/export_race_k25c.py`
+- 試験: `tests/run.sh`（K26 は 46 節、K25c は 47・48 節）と `tests/*.sigil`・`tests/export_race_k25c.py`

@@ -20,7 +20,7 @@ pub enum AuditError {
   Io,
 }
 
-pub struct Entry {
+pub opaque struct Entry {
   seq: Int,
   actor: String,
   op: String,
@@ -31,7 +31,7 @@ pub struct Entry {
   hash: Bytes,
 }
 
-pub struct AuditLog {
+pub opaque struct AuditLog {
   entries: List<Entry>,
   max_entries: Int,
 }

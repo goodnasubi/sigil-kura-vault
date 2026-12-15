@@ -27,7 +27,7 @@ pub enum VaultError {
   Io,
 }
 
-pub struct Sealed {
+pub opaque struct Sealed {
   name: String,
   version: Int,
   dek_nonce: Bytes,
@@ -36,7 +36,7 @@ pub struct Sealed {
   sealed: Bytes,
 }
 
-pub struct Vault {
+pub opaque struct Vault {
   kek: Aes256GcmKey,
   items: List<Sealed>,
   has_kek_check: Bool,
