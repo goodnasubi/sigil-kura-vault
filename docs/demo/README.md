@@ -1,4 +1,4 @@
-# Kura デモ手順書（K1〜K24b の現状に対応）
+# Kura デモ手順書（K1〜K25c の現状に対応）
 
 この手順で、Kura に秘密を預け、AI エージェントに秘密の中身を見せないまま操作を代行させ、
 その記録を監査ログで確かめ、秘密を読み出す公開 API が無いことを確かめます。
@@ -21,7 +21,7 @@
   `DUMMY-KEY-not-a-real-secret-0000` です。本物の鍵や秘密は入れないでください。
   ダミーの値を書き換えるときは 32 バイト以上にしてください。今の `Vault.hmac` は、32 バイト未満の秘密では
   標準ライブラリの契約違反でプロセスが異常停止します（PR #16 で報告済みの未修正の問題）。
-- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K24b まで実装済み）。
+- **Kura はまだ使える製品ではありません。** 現在の到達点は次のとおりです（K25c まで実装済み）。
   - 保管（K1）・監査ログ（K2）・操作ゲートと応答の検閲（K3）・承認フロー（K4）・ファイル保存（K5）
   - ローカル CLI（K6b）と、127.0.0.1 限定の常駐サーバー（K7a）。許可・却下（K7b）と、秘密・操作仕様の登録（K7c）にはそれぞれ別の資格が必要です（K9b）。資格なし・誤資格の試みは監査に残ります（K9a）。
   - エージェント向けクライアント（K8a）。操作依頼・承認要求の要約確認・監査確認の 4 コマンドだけで、ファイルを開かず、127.0.0.1 以外へは接続しません。
@@ -39,6 +39,8 @@
   - 資格ファイルの失敗理由の切り分け（K22b）。登録資格・承認資格ファイルの失敗は、symlink が `symlink_refused`、一覧できない親が `input_dir_unreadable`、権限が `0600` でないものが `credential_file_mode` に分かれます。長さ違い・存在しない・通常ファイルでないもの、および所有者にも読めない権限（`0200`・`0000` など）で開けないものは、従来の役割別の語（`bad_registration_file` / `bad_approval_file` など）のままです。常駐サーバーは、鍵と資格が同じ値のとき `same_key` を返します（ADR 0017）。
   - 鍵ファイルの失敗理由の切り分け（K23b）。人間側 CLI の鍵ファイル（`<鍵>`・`rotate-kek` の旧鍵・新鍵・署名鍵（`rotate-signing-key` の旧・新を含む））の失敗は、symlink が `symlink_refused`、一覧できない親が `input_dir_unreadable`、権限が `0600` でないものが `key_file_mode` に分かれます。長さ違い・存在しない・通常ファイルでないもの、署名鍵が P-256 の範囲外のもの、所有者にも読めない権限（`0200`・`0000` など）で開けないものは、従来の役割別の語（`bad_old_key_file` / `bad_new_key_file` / `bad_signing_key_file` など）のままです。受け入れる鍵の形（通常ファイル・`0600`・32 バイト・symlink 非追従）は変わりません（ADR 0018）。
   - 書き出しの読み取りの失敗理由の切り分け（K24b）。`audit-show` / `pending-show` で、親ディレクトリを一覧できず末尾の項目の種類を確かめられない場合が `input_dir_unreadable` で拒否されます。symlink・FIFO・ディレクトリ・不在・64 MiB 超過などは `bad_export_file` のままで、形式・中身の語と正常系の出力は変わりません（ADR 0019）。
+  - 欄参照の見張り検査（K25a）。`tests/run.sh` の 46 節が、ソースの欄参照に直接参照が残っていないことを検査します（実行時の挙動は変わりません）。
+  - 書き出しの読み取りで、開いた記述子の種類を明示して確かめる（K25c、ADR 0020）。`audit-show` / `pending-show` は、開いたあとの記述子で `mode()` を呼んで通常ファイルかを確かめてから長さを調べます。拒否される入力と理由の語（`bad_export_file`）は変わりません。限界は 6-11 のとおりです。
   - 宛先への実際の呼び出し（K3b-2）。保管した秘密を Bearer 認証ヘッダに使う HTTP/1.1 呼び出しです。この手順ではローカルの受け口（`python3` の小さなサーバー）だけに送ります。
 
   次のものはまだ無いので、手順にも出てきません。
@@ -79,7 +81,7 @@ cd ../kura
 bash tests/run.sh
 ```
 
-K1〜K24b の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験、その中の K15a の読み取り検証、36 節の棚卸し、37 節のバックアップ検証、38・39 節のファイル入力の閉じ方（人間側 CLI・常駐サーバー）、40 節の公開鍵入力の閉じ方、41 節の状態像の権限、42 節の確認点ファイル入力、43 節の資格ファイルの失敗理由、44 節の鍵ファイルの失敗理由、45 節の書き出し読み取りの入力失敗理由の切り分け（K24b）もここに含まれます）。
+K1〜K25c の検査と実行試験、実バイナリでの一周が順に流れ、最後まで止まらず終われば成功です（部品デモの検査・実行、34 節の監査記録と 35 節の承認待ち要約の書き出し試験、その中の K15a の読み取り検証、36 節の棚卸し、37 節のバックアップ検証、38・39 節のファイル入力の閉じ方（人間側 CLI・常駐サーバー）、40 節の公開鍵入力の閉じ方、41 節の状態像の権限、42 節の確認点ファイル入力、43 節の資格ファイルの失敗理由、44 節の鍵ファイルの失敗理由、45 節の書き出し読み取りの入力失敗理由の切り分け（K24b）、46 節の欄参照の見張り検査（K25a）、47・48 節の書き出し読み取りの記述子の種類確認（K25c）もここに含まれます）。
 途中で止まった場合は、直前に表示された節の見出しが失敗した箇所です。
 （root で実行すると、読めないファイルを作っても読めてしまうため、K6b の試験の 1 件が失敗します。非 root のアカウントで実行してください。CI は非 root です。）
 
@@ -1431,7 +1433,7 @@ cd ..    # 片付けのため work に戻る
 
 ## 6. 棚卸し・検証のみ・ファイル入力の閉じ方（約 3 分）
 
-4 節で作った実行ファイル（`kura-cli`・`kura-server`）で、K16a〜K24b を確かめます。4 節・5 節の続きとして `work` ディレクトリで実行します（サーバーと受け口が止まっていること）。
+4 節で作った実行ファイル（`kura-cli`・`kura-server`）で、K16a〜K24b・K25c を確かめます。4 節・5 節の続きとして `work` ディレクトリで実行します（サーバーと受け口が止まっていること）。
 状態像・鍵・資格・バックアップはすべて新しいディレクトリ `s6` の中に作ります。値はすべてダミーです。
 
 ### 6-0. 準備: 鍵・資格を作り、秘密と操作仕様を 1 件ずつ登録する
@@ -2201,13 +2203,76 @@ rejected unknown_export 形式違い 終了コード: 1
 
 移行時の注意は 1 つです。親ディレクトリを一覧できない配置の書き出しは、これまでも読めませんでしたが、理由の語が `bad_export_file` から `input_dir_unreadable` に変わります。理由の語で失敗を判別しているスクリプトは読み替えてください（実体のパス・一覧できるディレクトリを指定してください）。
 
-### 6-11. この節の実行記録と、手順の中で知っておくこと
+### 6-11. 書き出しの読み取り: 開いた記述子の種類を明示して確かめる（K25c）
+
+`audit-show` と `pending-show` は、書き出しファイルを開いたあとの記述子で種類を確かめる順序を、コードの上でも明示するようになりました（K25c、ADR 0020 決定 1）。順序は「開く → 記述子の種類（`mode()`）→ 長さ（`byte_len()`）→ 読む → 長さの再確認 → 形式の確認」です。種類が通常ファイルでなければ、長さを調べる前に `bad_export_file` で拒否します。親の一覧で項目の種類を見て通常ファイル以外を拒否する検査（6-10）は残っており、新しい語も、新たに拒否される配置も増えていません（ADR 0020 決定 4）。拒否の出力は 2 行（`rejected` と理由の語）だけで、ファイルもロックファイルも作らず、パス・中身は出ません。6-0 の状態像・鍵から、ダミーの書き出しで確かめます。
+
+```bash
+cd s6
+K=../kura-cli
+# 正常系: 書き出しを作って読む
+mkdir ex25 && $K audit-export state.bin kek.bin ex25/audit.bin && $K pending-export state.bin kek.bin ex25/pending.bin
+$K audit-show ex25/audit.bin | head -3; echo "audit-show 終了コード: ${PIPESTATUS[0]}"
+$K pending-show ex25/pending.bin | head -1; echo "pending-show 終了コード: ${PIPESTATUS[0]}"
+
+# 通常ファイル以外・不在・大きすぎるものは、どちらのコマンドも同じ bad_export_file
+ln -s audit.bin ex25/audit.link; ln -s no-such.bin ex25/audit.dangling
+mkfifo ex25/audit.fifo; mkdir ex25/audit.dir
+head -c 67108865 /dev/zero > ex25/audit.big
+before=$(ls -A .; echo --; ls -A ex25)
+for f in absent audit.link audit.dangling audit.fifo audit.dir audit.big; do
+  for c in audit-show pending-show; do $K $c ex25/$f | tr '\n' ' '; echo "$c $f 終了コード: ${PIPESTATUS[0]}"; done
+done
+after=$(ls -A .; echo --; ls -A ex25)
+[ "$before" = "$after" ] && echo "ファイルの増減なし（ロックファイルなど作られていない）"
+$K audit-show ex25/audit.link > rej25.out; wc -l < rej25.out
+echo "出力にパスを含む行: $(grep -c -e ex25 -e "$PWD" rej25.out || true)"
+rm -f rej25.out
+# 拒否のあとも、正常な書き出しは読める
+$K audit-show ex25/audit.bin | head -1; $K pending-show ex25/pending.bin | head -1
+cd ..    # 片付けのため work に戻る
+```
+
+```text
+ok
+ok
+gate
+0
+intact
+audit-show 終了コード: 0
+0
+pending-show 終了コード: 0
+rejected bad_export_file audit-show absent 終了コード: 1
+rejected bad_export_file pending-show absent 終了コード: 1
+rejected bad_export_file audit-show audit.link 終了コード: 1
+rejected bad_export_file pending-show audit.link 終了コード: 1
+rejected bad_export_file audit-show audit.dangling 終了コード: 1
+rejected bad_export_file pending-show audit.dangling 終了コード: 1
+rejected bad_export_file audit-show audit.fifo 終了コード: 1
+rejected bad_export_file pending-show audit.fifo 終了コード: 1
+rejected bad_export_file audit-show audit.dir 終了コード: 1
+rejected bad_export_file pending-show audit.dir 終了コード: 1
+rejected bad_export_file audit-show audit.big 終了コード: 1
+rejected bad_export_file pending-show audit.big 終了コード: 1
+ファイルの増減なし（ロックファイルなど作られていない）
+2
+出力にパスを含む行: 0
+gate
+0
+```
+
+`pending-show` の最初の `0` は、この状態像に承認待ちの要求が無いことを示す件数です。
+
+**限界（ADR 0020 決定 2）**: 入口の検査のあとで書き出しの位置が FIFO に差し替えられる競合では、`open` の時点で人間側 CLI が止まりうることを防げません。防ぐには Sigil 本体の非ブロック指定の `open` が要り、本段の範囲外で、本体の対応待ちです。止まるのは人間側 CLI だけで、受理も副作用も中身の出力もありません。また、差し替わった先が別の通常ファイルなら受理されうる（検査と使用の間の差し替え。TOCTOU）点は、ADR 0012 以来の残点のままです。競合の試験（`tests/export_race_k25c.py`、`tests/run.sh` の 48 節）は、差し替えを繰り返して観察し、結果が「正常な読み取り」または「`bad_export_file` での拒否」のどちらかに限られることだけを確かめます（回数は実行ごとに変わり、固定の期待値はありません）。
+
+### 6-12. この節の実行記録と、手順の中で知っておくこと
 
 - 実行環境: 2026-12-14（JST）にクラウドの Linux 環境（非 root）で、CI と同じ固定コミットの Sigil 処理系（`1815eb641f47b3ff53686b5d9b072cee8e20d88b`）をビルドし、新しいディレクトリで、2〜6 節の `bash` ブロック（59 個）を上から順に 1 つのシェルで通しで実行しました（非 root。終了コードはすべて期待どおりで、2〜6 節のコマンドの実行時間の合計は 4-1 のビルドを含めて約 13 秒）。各 `text` ブロックは実出力と一致しました（4 節のポート番号と期限を除く。4 節の期限は実行時刻から決まる値で、2・3 節の抜粋は出力の一部です）。6-5・6-7・6-8・6-9 の `input_dir_unreadable` の確認は、非 root で実行しました（root では動かない設計で、そのブロックは root では飛ばされます。今回は root での通しの実行はしていません）。6-10（K24b）は、K24b マージ後の `main`（`7476be2`）からビルドした `kura-cli` で、非 root・6-0 相当の準備の上、**単独で実行**しました（`text` ブロックはその実出力です）。2〜6 節の通しの再実行と、所要時間・ブロック数の再計測はしていません（上の約 13 秒・59 個は K24b より前の記録です）。1 節の全量試験（`bash tests/run.sh`）は、この PR の変更が文書だけなので、再実行せず CI に任せています。
+- 6-11（K25c）の実行記録: 2026-12-15（JST）にクラウドの Linux 環境で、CI と同じ固定コミットの Sigil 処理系（`1815eb641f47b3ff53686b5d9b072cee8e20d88b`）と、K25c マージ後の `main`（`9b59e61`）からビルドした `kura-cli` で、6-11 のブロックを**単独で**実行しました（`text` ブロックはその実出力です）。**root で実行**しています（6-11 のブロックに非 root 限定の項目はありません）。競合の試験は `python3 tests/export_race_k25c.py` を 100 回ずつ実行し、結果は「正常」「`bad_export_file` で拒否」の 2 通りに収まりました（回数は実行ごとに変わります）。見張り検査は `tests/run.sh` の 46 節（欄参照）・47 節（`mode()` が `byte_len()` より前）を単独で実行して通りました。2〜6-10 の通しの再実行と、所要時間・ブロック数の再計測はしていません（上の約 13 秒・59 個は K24b より前の記録です）。
 - `inventory` を鍵違いで実行すると `bad_state_file` になります（鍵違いと壊れた状態は区別できません）。`backup-verify` は鍵違いが `key_mismatch`、壊れた・短い像が `bad_backup_file` です。
 - 公開鍵入力（`checkpoint verify` の公開鍵と `restore --pubkey` の公開鍵）の symlink は、K19a（ADR 0014）で拒否するようになりました（6-5）。以前の版の手順書にあった「公開鍵ファイルは symlink を辿る」という記述は、この更新で現状に合わせて直しています。
-- 閉じたこと: 状態像の権限 `0600`（K20a、6-6）、確認点ファイルの symlink・一覧できない親（K21a、6-7）、登録資格・承認資格ファイルの失敗理由の切り分け（K22b、6-8）、旧鍵・新鍵・署名鍵ファイルの失敗理由の切り分け（K23b、6-9）、書き出しの読み取りの失敗理由の切り分け（K24b、6-10）。以前の版の手順書にあった「資格ファイルの失敗理由は `bad_registration_file` / `bad_approval_file` にまとまる」「状態像ファイルの権限 0600 も強制していない」「鍵ファイルの失敗理由の切り分けは後段へ送っている」という記述は、この更新で現状に合わせて直しています。
-- 閉じていない点が残っています。バックアップ像の権限は検査しません（ADR 0015）。入口の検査の直後に入力が差し替えられる競合は防げません（ADR 0012・0014・0016・0018・0019）。書き出しの読み取りで symlink が `bad_export_file` のままである点（`symlink_refused` に揃えるかは ADR 0019 決定 1 の接戦記録のとおり未変更）も残点です。また、親ディレクトリを検索のみ可にした資格・確認点・公開鍵・鍵は、以前の版では通りましたが、いまは `input_dir_unreadable` で拒否されます（移行時に実体のパス・一覧できるディレクトリを指定してください）。書き出しの読み取りは、親の一覧が従来から必須で、検索のみ可の親は従来も拒否されていたため、新たに拒否される配置はなく、変わったのは理由の語だけです（`bad_export_file` → `input_dir_unreadable`。ADR 0019）。鍵ファイルの失敗理由の切り分けは K23b で閉じたので、「後段へ送っている」点は残っていません。
+- 閉じたこと: 状態像の権限 `0600`（K20a、6-6）、確認点ファイルの symlink・一覧できない親（K21a、6-7）、登録資格・承認資格ファイルの失敗理由の切り分け（K22b、6-8）、旧鍵・新鍵・署名鍵ファイルの失敗理由の切り分け（K23b、6-9）、書き出しの読み取りの失敗理由の切り分け（K24b、6-10）。書き出しの読み取りで、開いた記述子の種類を `byte_len()` の前に `mode()` で明示して確かめること（K25c、6-11）。以前の版の手順書にあった「資格ファイルの失敗理由は `bad_registration_file` / `bad_approval_file` にまとまる」「状態像ファイルの権限 0600 も強制していない」「鍵ファイルの失敗理由の切り分けは後段へ送っている」という記述は、この更新で現状に合わせて直しています。
+- 閉じていない点が残っています。バックアップ像の権限は検査しません（ADR 0015）。入口の検査の直後に入力が差し替えられる競合は防げません（ADR 0012・0014・0016・0018・0019）。書き出しの読み取りで symlink が `bad_export_file` のままである点（`symlink_refused` に揃えるかは ADR 0019 決定 1 の接戦記録のとおり未変更）も残点です。書き出しの読み取りで、検査のあとに位置が FIFO に差し替えられると `open` で止まりうる点（ADR 0020 決定 2、Sigil 本体の非ブロック指定待ち）、ADR 0020 の分割案(2)、Sigil 本体の opaque struct を使った欄の閉じ込め（ADR 0101 起案中）も、本段では閉じていません。また、親ディレクトリを検索のみ可にした資格・確認点・公開鍵・鍵は、以前の版では通りましたが、いまは `input_dir_unreadable` で拒否されます（移行時に実体のパス・一覧できるディレクトリを指定してください）。書き出しの読み取りは、親の一覧が従来から必須で、検索のみ可の親は従来も拒否されていたため、新たに拒否される配置はなく、変わったのは理由の語だけです（`bad_export_file` → `input_dir_unreadable`。ADR 0019）。鍵ファイルの失敗理由の切り分けは K23b で閉じたので、「後段へ送っている」点は残っていません。
 - 検証に使った値はすべてダミーです。秘密の実値・資格の値・鍵の値は、この文書にも記録にも含まれていません。
 
 ## 片付け
@@ -2220,6 +2285,6 @@ cd ../.. && rm -rf kura-demo
 
 ## 関連
 
-- 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)、[0002 失敗した資格の監査](../decisions/0002-kura-failed-credential-audit.md)、[0003 監査の確認点](../decisions/0003-kura-audit-checkpoint.md)、[0004 KEK 更新](../decisions/0004-kura-kek-rotation.md)、[0005 資格・署名鍵の更新](../decisions/0005-kura-credential-and-signing-key-rotation.md)、[0006 バックアップと復元](../decisions/0006-kura-backup-and-restore.md)、[0007 監査記録の書き出し](../decisions/0007-kura-audit-export.md)、[0008 承認待ち要約の書き出し](../decisions/0008-kura-pending-export.md)、[0009 書き出しの読み取り検証](../decisions/0009-kura-export-readers.md)、[0010 棚卸し表示](../decisions/0010-kura-human-inventory.md)、[0011 バックアップ検証のみ](../decisions/0011-kura-backup-verify.md)、[0012 人間側 CLI のファイル入力](../decisions/0012-kura-file-input-hardening.md)、[0013 サーバー起動時のファイル入力](../decisions/0013-kura-server-file-input.md)、[0014 公開鍵入力](../decisions/0014-kura-pubkey-input.md)、[0015 状態像ファイルの権限](../decisions/0015-kura-state-file-mode.md)、[0016 確認点ファイル入力](../decisions/0016-kura-checkpoint-input.md)、[0017 資格ファイルの失敗理由](../decisions/0017-kura-credential-file-reason.md)、[0018 鍵ファイルの失敗理由](../decisions/0018-kura-key-file-reason.md)、[0019 書き出し読み取りの入力失敗理由](../decisions/0019-kura-export-reader-reason.md)
-- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7・K18a・K20a・K22b）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K17a・K19a・K20a・K21a・K22b・K23b・K24b）
-- 試験: `tests/run.sh` と `tests/*.sigil`
+- 設計判断: [ADR 0001 脅威モデル・信頼境界・初期範囲](../decisions/0001-kura-threat-model-and-scope.md)、[0002 失敗した資格の監査](../decisions/0002-kura-failed-credential-audit.md)、[0003 監査の確認点](../decisions/0003-kura-audit-checkpoint.md)、[0004 KEK 更新](../decisions/0004-kura-kek-rotation.md)、[0005 資格・署名鍵の更新](../decisions/0005-kura-credential-and-signing-key-rotation.md)、[0006 バックアップと復元](../decisions/0006-kura-backup-and-restore.md)、[0007 監査記録の書き出し](../decisions/0007-kura-audit-export.md)、[0008 承認待ち要約の書き出し](../decisions/0008-kura-pending-export.md)、[0009 書き出しの読み取り検証](../decisions/0009-kura-export-readers.md)、[0010 棚卸し表示](../decisions/0010-kura-human-inventory.md)、[0011 バックアップ検証のみ](../decisions/0011-kura-backup-verify.md)、[0012 人間側 CLI のファイル入力](../decisions/0012-kura-file-input-hardening.md)、[0013 サーバー起動時のファイル入力](../decisions/0013-kura-server-file-input.md)、[0014 公開鍵入力](../decisions/0014-kura-pubkey-input.md)、[0015 状態像ファイルの権限](../decisions/0015-kura-state-file-mode.md)、[0016 確認点ファイル入力](../decisions/0016-kura-checkpoint-input.md)、[0017 資格ファイルの失敗理由](../decisions/0017-kura-credential-file-reason.md)、[0018 鍵ファイルの失敗理由](../decisions/0018-kura-key-file-reason.md)、[0019 書き出し読み取りの入力失敗理由](../decisions/0019-kura-export-reader-reason.md)、[0020 書き出し読み取りの記述子の種類](../decisions/0020-kura-export-descriptor-kind.md)
+- 実装: `kura/vault.sigil`（K1・K3b）、`kura/audit.sigil`（K2）、`kura/gate.sigil`（K3a）、`kura/approval.sigil`（K4a）、`kura/server.sigil`・`kura/server_main.sigil`（K7・K18a・K20a・K22b）、`kura/client.sigil`・`kura/client_main.sigil`（K8a）、`kura/cli.sigil`（K6b・K10b〜K17a・K19a・K20a・K21a・K22b・K23b・K24b・K25c）
+- 試験: `tests/run.sh`（K25a は 46 節、K25c は 47・48 節）と `tests/*.sigil`・`tests/export_race_k25c.py`
