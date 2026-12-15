@@ -16,7 +16,7 @@ permissions:
 env:
   # 検査に使う Sigil のコミット。Kura K1（`tests/run.sh`）がこのコミットで通ることを確かめて固定した。
   # 更新するときは、この行だけを変える PR にする。
-  SIGIL_COMMIT: 1815eb641f47b3ff53686b5d9b072cee8e20d88b
+  SIGIL_COMMIT: 986c2fe3805bf80170464983ef052ff18ac7938b
 
 jobs:
   check:
