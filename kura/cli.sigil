@@ -1780,11 +1780,14 @@ fn cmd_restore(args: &List<String>) -> Result<CliResult, CliResult>
 }
 
 fn read_export_fd(file: &File) -> Result<Bytes, CliResult>
-  intent "非追従で開いた記述子から storage と同じ 64 MiB 以内で読む"
+  intent "非追従で開いた記述子が通常ファイルであることを長さの確認より前に確かめ、storage と同じ 64 MiB 以内で読む"
   requires none
   ensures none
   effects fs
 {
+  // 記述子側の種類の確認（ADR 0020 決定 1）。長さの取得の副作用に頼らず、独立した 1 手順として先に行う。
+  // 権限の値は使わず、通常ファイルでなければ Err になることだけを使う。語は bad_export_file のまま（決定 2）。
+  let _ = file.mode().map_err(|e| rejected(&"bad_export_file"))?;
   let size = file.byte_len().map_err(|e| rejected(&"bad_export_file"))?;
   if size < 0 || size > 67108864 {
     return Err(rejected(&"bad_export_file"));

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b・K24b・K25a（欄参照の見張り）の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b・K24b・K25a（欄参照の見張り）・K25c（書き出し読み取りの記述子側の種類確認）の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -1099,3 +1099,59 @@ if bad:
     sys.exit("\n".join(bad))
 print("ok: %d ファイルに直接参照なし" % len(files))
 PYEOF3
+
+echo "== 47. K25c 書き出し読み取りの記述子側の種類確認の見張り（read_export_fd が byte_len() より前に mode() を呼ぶ。故障注入つき）"
+# ADR 0020 決定 1・4。開いた記述子で、長さの確認より前に File.mode() で通常ファイルであることを明示的に確かめる。
+# 限界: 文字列検査は見張りにとどまる（別名・間接呼び出し・コメントや文字列での偽装は、コメントと文字列リテラルを除くことで一部だけ塞ぐ）。
+# 動作の保証は 42〜45 の実バイナリの試験と、次の 48 の競合の観察試験が担う。
+python3 - <<'PYEOF4'
+import re, sys
+text = open("kura/cli.sigil", encoding="utf-8").read()
+
+def guard(src):
+    """read_export_fd の本体で mode() が byte_len() より前にあるかを返す（エラーなら None と理由）。"""
+    m = re.search(r'\nfn read_export_fd\b[^\n]*\n(.*?)\n\}\n', src, re.S)
+    if not m:
+        return None, "read_export_fd が見つからない"
+    body = m.group(1)
+    body = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', body)  # 文字列リテラルを空に
+    body = re.sub(r'//[^\n]*', "", body)                   # コメントを除く
+    first_len = None
+    for x in re.finditer(r'\bfile\s*\.\s*byte_len\s*\(', body):
+        first_len = x.start()
+        break
+    fm = [x.start() for x in re.finditer(r'\bfile\s*\.\s*mode\s*\(', body)]
+    if not fm:
+        return False, "read_export_fd が file.mode() を呼んでいない"
+    if first_len is None:
+        return False, "read_export_fd が file.byte_len() を呼んでいない（検査の前提が変わった）"
+    if fm[0] > first_len:
+        return False, "mode() が byte_len() より後にある"
+    return True, "ok"
+
+ok, why = guard(text)
+if not ok:
+    sys.exit("K25c 見張り: " + why)
+# 故障注入 1: read_export_fd の mode() の呼び出し 1 行を外すと検査が落ちる
+mline = re.search(r'\n[^\n]*let _ = file\.mode\(\)[^\n]*', text)
+if not mline or text.count(mline.group(0)) != 1:
+    sys.exit("K25c 見張り: 故障注入の対象（let _ = file.mode() の 1 行）が見つからない")
+broken = text.replace(mline.group(0), "", 1)
+bad, _ = guard(broken)
+if bad:
+    sys.exit("K25c 見張り: mode() を外しても検査が落ちない（検査が効いていない）")
+# 故障注入 2: 順序を逆にする（mode() を最初の byte_len() の行の後ろへ）と検査が落ちる
+swapped = text.replace(mline.group(0), "", 1)
+swapped = re.sub(r'(\n[^\n]*let size = file\.byte_len\(\)[^\n]*)', lambda x: x.group(1) + mline.group(0), swapped, count=1)
+bad2, _ = guard(swapped)
+if bad2:
+    sys.exit("K25c 見張り: mode() が byte_len() より後でも検査が落ちない（検査が効いていない）")
+# 戻すと通る
+ok2, _ = guard(text)
+if not ok2:
+    sys.exit("K25c 見張り: 元に戻しても検査が通らない")
+print("ok: read_export_fd は byte_len() より前に mode() を呼ぶ（故障注入 2 通りで検査が落ちることを確認）")
+PYEOF4
+
+echo "== 48. K25c 書き出し読み取りの競合の観察試験（通常ファイルとディレクトリの rename 入れ替え中に pending-show・audit-show を各 100 回。FIFO は含めない）"
+python3 tests/export_race_k25c.py "$K"
