@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b・K24b・K25a（欄参照の見張り）・K25c（書き出し読み取りの記述子側の種類確認）の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
+# Kura K1・K2・K3a・K3b-1・K3b-2・K4a・K4b・K4c・K5a・K5b・K6a・K6b・K7a・K7b・K7c・K8a・K9a・K9b・K10a・K10b・K11a・K11b・K12a・K13a・K14a・K16a・K16b・K17a・K18a・K19a・K20a・K21a・K22b・K23b・K24b・K26（状態型の欄を閉じる印 pub opaque struct の診断）・K25c（書き出し読み取りの記述子側の種類確認）の試験と、デモ docs/demo/kura_demo.sigil の検査・実行（K8b）。使い方: SIGIL=/path/to/sigil tests/run.sh（リポジトリの根で実行）
 set -euo pipefail
 SIGIL="${SIGIL:-sigil}"
 cd "$(dirname "$0")/.."
@@ -1045,60 +1045,70 @@ python3 tests/key_input_k23b.py "$K"
 echo "== 45. K24b 書き出し読み取り（pending-show・audit-show）の入力失敗理由の切り分け（一覧できない親（非 root のみ）→ input_dir_unreadable・親の 3 通り・symlink 等は bad_export_file のまま・優先順・前後の同一）"
 python3 tests/export_input_k24b.py "$K"
 
-echo "== 46. K25a 状態型の内部欄への直接参照を禁止する見張り検査（定義モジュール以外が欄名に触れない）"
-# 状態・不変条件を持つ型（RequestQueue・ApprovalBook・AuditLog・Gate・KuraEntry・Vault・LocalServer）の内部欄は、
-# 定義モジュールの公開メソッド経由でだけ使う（ADR 0001 決定 2）。kura/ の他ファイル・tests/・docs/demo/ の .sigil が
-# 「.欄名」で直接触れていないことを文字列検査で確かめる。要約・結果などの受け渡し用の値（DTO）の欄は対象外。
-# 限界: 文字列検査は見張りにとどまる。別名（let で受け直す等）・型の取り違えが起きる同名の欄（items・used 等は
-# 複数の型にあるため、いずれかの型の定義モジュールなら許す）・メソッド呼び出し形式 ".名前(" は見ない（構造体リテラル・ドットと欄名の間の改行・use 行との同居は塞いである）。迂回では抜けうる。
-# 言語側で欄の公開範囲を閉じられるようになったら、この検査はそちらの確認に置き換える。
-python3 - <<'PYEOF3'
-import glob, re, sys
-# 欄名 → その欄名を持つ状態型の定義モジュール（self. 経由・定義モジュール内の利用は対象外）
-OWNERS = {}
-def own(path, fields):
-    for f in fields.split():
-        OWNERS.setdefault(f, set()).add(path)
-own("kura/approval_request.sigil", "next_id items")
-own("kura/approval.sigil", "items")
-own("kura/audit.sigil", "entries max_entries")
-own("kura/gate.sigil", "specs used log")
-own("kura/entry.sigil", "vault gate book queue log held ttl reg_hash app_hash signing_pub_hash")
-own("kura/vault.sigil", "kek items has_kek_check kek_check_nonce kek_check_sealed")
-own("kura/server.sigil", "entry registration_hash approval_hash lock listener state_path")
-# 同名の別の欄（受け渡し用の値 Approval.used など）を定義モジュール内で使うため
-OWNERS["used"].add("kura/approval.sigil")
-files = sorted(glob.glob("kura/*.sigil") + glob.glob("tests/*.sigil") + glob.glob("docs/demo/*.sigil"))
-# 型名 → 定義モジュール（定義モジュール以外での構造体リテラル構築 型名 { 欄: ... } も直接参照とみなす）
-TYPES = {
-    "RequestQueue": "kura/approval_request.sigil", "ApprovalBook": "kura/approval.sigil",
-    "AuditLog": "kura/audit.sigil", "Gate": "kura/gate.sigil", "KuraEntry": "kura/entry.sigil",
-    "Vault": "kura/vault.sigil", "LocalServer": "kura/server.sigil",
+echo "== 46. 状態型の欄を定義モジュールの外から読み取り・代入・構築できない（pub opaque struct。ADR 0101 段 3。言語の検査 sigil check の診断で確かめる）"
+# 状態・不変条件を持つ 12 型（Vault・Sealed・Gate・ApprovalBook・Approval・AuditLog・Entry・RequestQueue・ApprovalRequest・KuraEntry・Held・LocalServer）は
+# `pub opaque struct` で、欄は定義モジュールの外から読み取り・代入・構築できない（ADR 0001 決定 2・ADR 0101）。
+# 以前の文字列による見張り検査（K25a）は外し、この言語の検査に置き換えた。別モジュールから欄に触れる小さな試験を作り、
+# sigil check が診断で止めることを確かめる（診断の文言に「閉じられている」または「構造体リテラルでは作れない」を含む）。
+# 受け渡し用の値（OpSpec・Request・各種 Result・Summary 等）は印なしのままで、欄を読めることも確かめる。
+PROBE=tests/zz_opaque_probe_k26.sigil
+# 引数: 期待（closed＝診断で止まる／open＝通る）・use する名前・関数の引数部と戻り値型・本体の 1 行
+probe() {
+  local want="$1" use="$2" sig="$3" stmt="$4" out rc=0
+  cat > "$PROBE" <<PROBE_EOF
+module tests.zz_opaque_probe_k26
+  targets server
+  trust none
+
+use $use;
+
+pub fn probe$sig
+  intent "別モジュールから欄に触れる試験"
+  requires none
+  ensures none
+  effects none
+{
+  $stmt
 }
-def blank(m):  # 改行は残して行番号を保つ
-    return "".join(c if c == "\n" else " " for c in m.group(0))
-bad = []
-for path in files:
-    text = open(path, encoding="utf-8").read()
-    text = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text)  # 文字列リテラルを空に
-    text = re.sub(r'//[^\n]*', blank, text)  # コメントを空白に
-    text = re.sub(r'(?m)(?:^|(?<=;))[ \t]*(?:use|module)[ \t]+[^;\n]*;?', blank, text)  # use / module 文（; まで）
-    def line_of(pos):
-        return text.count("\n", 0, pos) + 1
-    # ドットと欄名の間の空白・改行を許す。メソッド呼び出し形式 .名前( は見ない
-    for m in re.finditer(r'\.\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\()', text):
-        f = m.group(1)
-        if f in OWNERS and path not in OWNERS[f]:
-            bad.append("%s:%d: 状態型の内部欄 .%s への直接参照" % (path, line_of(m.start(1)), f))
-    for t, owner in TYPES.items():
-        if path == owner:
-            continue
-        for m in re.finditer(r'\b' + t + r'\s*\{\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:|\})', text):
-            bad.append("%s:%d: 状態型 %s の構造体リテラルでの構築" % (path, line_of(m.start()), t))
-if bad:
-    sys.exit("\n".join(bad))
-print("ok: %d ファイルに直接参照なし" % len(files))
-PYEOF3
+PROBE_EOF
+  out="$("$SIGIL" check --root . "$PROBE" 2>&1)" || rc=$?
+  if [ "$want" = closed ]; then
+    if [ "$rc" -eq 0 ] || ! grep -qE "閉じられている|構造体リテラルでは作れない" <<<"$out"; then
+      echo "NG: $use に触れる形が診断にならない（rc=$rc）: $out" >&2
+      rm -f "$PROBE"
+      exit 1
+    fi
+  elif [ "$rc" -ne 0 ]; then
+    echo "NG: $use は印なしのはずが検査を通らない: $out" >&2
+    rm -f "$PROBE"
+    exit 1
+  fi
+}
+# 読み取り: 12 型（use・型・欄・欄の型）
+while IFS='|' read -r use ty field fty; do
+  probe closed "$use" "(v: &$ty) -> $fty" "return v.$field;"
+done <<'TYPES'
+kura.vault.Vault|Vault|has_kek_check|Bool
+kura.vault.Sealed|Sealed|version|Int
+kura.gate.Gate|Gate|used|List<Int>
+kura.approval.ApprovalBook|ApprovalBook|items|List<Approval>
+kura.approval.Approval|Approval|spec_version|Int
+kura.audit.AuditLog|AuditLog|max_entries|Int
+kura.audit.Entry|Entry|seq|Int
+kura.approval_request.RequestQueue|RequestQueue|next_id|Int
+kura.approval_request.ApprovalRequest|ApprovalRequest|id|Int
+kura.entry.KuraEntry|KuraEntry|ttl|Int
+kura.entry.Held|Held|request_id|Int
+kura.server.LocalServer|LocalServer|registration_hash|Bytes
+TYPES
+# 代入と構築
+probe closed "kura.entry.Held" "(h: &mut Held)" "h.request_id = 1;"
+probe closed "kura.audit.AuditLog" "(l: &mut AuditLog)" "l.max_entries = 1;"
+probe closed "kura.entry.Held" "() -> Held" "return Held { request_id: 1, token: Bytes.new() };"
+# 受け渡し用の値は印なしのまま（欄を読める）
+probe open "kura.gate.OpSpec" "(v: &OpSpec) -> Int" "return v.version;"
+rm -f "$PROBE"
+echo "ok: 12 型の欄の読み取り・代入・構築が診断になり、受け渡し用の値は読める"
 
 echo "== 47. K25c 書き出し読み取りの記述子側の種類確認の見張り（read_export_fd が byte_len() より前に mode() を呼ぶ。故障注入つき）"
 # ADR 0020 決定 1・4。開いた記述子で、長さの確認より前に File.mode() で通常ファイルであることを明示的に確かめる。

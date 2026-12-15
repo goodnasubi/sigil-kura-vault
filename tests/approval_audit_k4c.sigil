@@ -481,7 +481,7 @@ pub fn main() -> Int
     return 32;
   }
   let st_after_app_fail = match q_fail.get(1) {
-    Some(r) => status_num(&r.status),
+    Some(r) => status_num(&r.get_status()),
     None => -1,
   };
   if st_after_app_fail != 0 || q_fail.image() != q_img1 || book_fail.len() != 0 || book_fail.image() != b_img1 || log_one.len() != 1 || log_one.to_bytes() != l_img1 || !log_one.is_intact() {
@@ -493,7 +493,7 @@ pub fn main() -> Int
     return 34;
   }
   let st_after_rej_fail = match q_fail.get(1) {
-    Some(r) => status_num(&r.status),
+    Some(r) => status_num(&r.get_status()),
     None => -1,
   };
   if st_after_rej_fail != 0 || q_fail.image() != q_img1 || log_one.len() != 1 || log_one.to_bytes() != l_img1 || !log_one.is_intact() {

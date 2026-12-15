@@ -102,7 +102,7 @@ pub struct AuditSummary {
   approval_head: Bytes,
 }
 
-pub struct Held {
+pub opaque struct Held {
   request_id: Int,
   token: Bytes,
 }
@@ -216,7 +216,7 @@ fn count_admin_rotate(log: &AuditLog) -> Int
   return n;
 }
 
-pub struct KuraEntry {
+pub opaque struct KuraEntry {
   vault: Vault,
   gate: Gate,
   book: ApprovalBook,
@@ -291,8 +291,8 @@ fn find_request(queue: &RequestQueue, actor: &String, op: &String, version: Int,
   while i < all.len() {
     match all.get(i) {
       Some(r) => {
-        if r.actor == actor && r.op == op && r.spec_version == version && r.args_digest == digest && is_status(&r.status, want) && (want != 0 || now < r.requested_expires_at) {
-          return Some(r.id);
+        if r.get_actor() == actor && r.get_op() == op && r.get_spec_version() == version && r.get_args_digest() == digest && is_status(&r.get_status(), want) && (want != 0 || now < r.get_requested_expires_at()) {
+          return Some(r.get_id());
         }
       }
       None => {
@@ -315,10 +315,10 @@ fn find_held_approved(queue: &RequestQueue, held: &List<Held>, actor: &String, o
   while i < all.len() {
     match all.get(i) {
       Some(r) => {
-        if r.actor == actor && r.op == op && r.spec_version == version && r.args_digest == digest && is_status(&r.status, 1) {
-          match held_token(&held, r.id) {
+        if r.get_actor() == actor && r.get_op() == op && r.get_spec_version() == version && r.get_args_digest() == digest && is_status(&r.get_status(), 1) {
+          match held_token(&held, r.get_id()) {
             Some(t) => {
-              return Some(r.id);
+              return Some(r.get_id());
             }
             None => {}
           }
@@ -402,7 +402,7 @@ fn summarize(r: &ApprovalRequest) -> RequestSummary
   ensures none
   effects none
 {
-  return RequestSummary { id: r.id, actor: r.actor.clone(), op: r.op.clone(), spec_version: r.spec_version, status: r.status.clone(), decided_by: r.decided_by.clone(), expires_at: r.requested_expires_at };
+  return RequestSummary { id: r.get_id(), actor: r.get_actor(), op: r.get_op(), spec_version: r.get_spec_version(), status: r.get_status(), decided_by: r.get_decided_by(), expires_at: r.get_requested_expires_at() };
 }
 
 fn put_field(out: &mut Bytes, b: &Bytes)
@@ -1063,7 +1063,7 @@ impl KuraEntry {
     while k < all.len() {
       match all.get(k) {
         Some(r) => {
-          if !is_status(&r.status, 0) {
+          if !is_status(&r.get_status(), 0) {
             want_n = want_n + 1;
           }
         }

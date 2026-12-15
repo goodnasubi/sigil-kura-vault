@@ -37,7 +37,7 @@ pub enum ApprovalImageError {
   Io,
 }
 
-pub struct Approval {
+pub opaque struct Approval {
   token_hash: Bytes,
   approver: String,
   actor: String,
@@ -48,7 +48,7 @@ pub struct Approval {
   used: Bool,
 }
 
-pub struct ApprovalBook {
+pub opaque struct ApprovalBook {
   items: List<Approval>,
 }
 

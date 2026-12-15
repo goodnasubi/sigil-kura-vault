@@ -262,7 +262,7 @@ fn run() -> Result<Int, Int>
   }
   match q.get(1) {
     Some(r) => {
-      if status_num(&r.status) != 0 || r.actor != "agent-1" || r.op != "refund" || r.spec_version != 1 || r.args_digest != args_sha || r.requested_expires_at != 1000 || r.decided_by != "" {
+      if status_num(&r.get_status()) != 0 || r.get_actor() != "agent-1" || r.get_op() != "refund" || r.get_spec_version() != 1 || r.get_args_digest() != args_sha || r.get_requested_expires_at() != 1000 || r.get_decided_by() != "" {
         return Err(15);
       }
     }
@@ -373,7 +373,7 @@ fn run() -> Result<Int, Int>
   }
   match q.get(1) {
     Some(r) => {
-      if status_num(&r.status) != 1 || r.decided_by != "alice" {
+      if status_num(&r.get_status()) != 1 || r.get_decided_by() != "alice" {
         return Err(48);
       }
     }
@@ -383,7 +383,7 @@ fn run() -> Result<Int, Int>
   }
   match q.get(2) {
     Some(r) => {
-      if status_num(&r.status) != 2 || r.decided_by != "alice" {
+      if status_num(&r.get_status()) != 2 || r.get_decided_by() != "alice" {
         return Err(50);
       }
     }
