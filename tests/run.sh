@@ -1142,8 +1142,20 @@ if bad:
     sys.exit("K25c 見張り: mode() を外しても検査が落ちない（検査が効いていない）")
 # 故障注入 2: 順序を逆にする（mode() を最初の byte_len() の行の後ろへ）と検査が落ちる
 swapped = text.replace(mline.group(0), "", 1)
-swapped = re.sub(r'(\n[^\n]*let size = file\.byte_len\(\)[^\n]*)', lambda x: x.group(1) + mline.group(0), swapped, count=1)
-bad2, _ = guard(swapped)
+# 挿入先は read_export_fd の本体の中の、最初の byte_len() の行に限る（ファイル全体で最初の行は別の関数にある）
+fn_start = swapped.index("\nfn read_export_fd")
+tail = swapped[fn_start:]
+tail, n = re.subn(r'(\n[^\n]*let size = file\.byte_len\(\)[^\n]*)', lambda x: x.group(1) + mline.group(0), tail, count=1)
+if n != 1:
+    sys.exit("K25c 見張り: 故障注入 2 の挿入先（read_export_fd の let size = file.byte_len()）が見つからない")
+swapped = swapped[:fn_start] + tail
+# 注入が read_export_fd の中で mode() を byte_len() の後ろに置いたこと（mode() を外しただけではないこと）を確かめる
+inj_body = re.search(r'\nfn read_export_fd\b[^\n]*\n(.*?)\n\}\n', swapped, re.S).group(1)
+if not re.search(r'file\.byte_len\(\).*file\.mode\(\)', inj_body, re.S):
+    sys.exit("K25c 見張り: 故障注入 2 が順序の逆転になっていない")
+bad2, why2 = guard(swapped)
+if why2 != "mode() が byte_len() より後にある":
+    sys.exit("K25c 見張り: 順序の逆転が順序の理由で検出されていない: " + why2)
 if bad2:
     sys.exit("K25c 見張り: mode() が byte_len() より後でも検査が落ちない（検査が効いていない）")
 # 戻すと通る
