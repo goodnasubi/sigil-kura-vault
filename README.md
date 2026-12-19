@@ -1,5 +1,12 @@
 # Sigil Kura（蔵）
 
+> **English summary** — An execution vault that lets AI agents work without ever seeing secrets. The agent sends only operation requests; keys and originals never leave Kura, execution stays within human-set limits and approval conditions, and every authorization is audit-logged.
+>
+> Stages 0-4 complete; a security advisory has been published. See the Japanese README for the threat model and limits before relying on it.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 AIエージェントに秘密を見せないまま仕事をさせる、実行金庫です。
 
 ## 目的
