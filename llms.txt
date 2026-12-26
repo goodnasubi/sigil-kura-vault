@@ -6,7 +6,7 @@ This repository is part of the Sigil family. Sigil is a programming language des
 
 ## Status and constraints
 
-Stages 0-4 complete; a security advisory has been published. See the Japanese README for the threat model and limits before relying on it.
+Stages 0-4 complete; a security advisory has been published. See docs/status.md and docs/decisions/0001-kura-threat-model-and-scope.md for the threat model and limits before relying on it.
 
 ## Try it
 
@@ -15,14 +15,17 @@ git clone https://github.com/goodnasubi/sigil-kura-vault
 cd sigil-kura-vault
 ```
 
-Build, test and usage commands are documented in the Japanese README of this repository; follow them exactly rather than guessing. Components written in Sigil need the Sigil toolchain from https://github.com/goodnasubi/sigil (build from source with Cargo).
+Build and test commands are in README.md (Japanese, short entrance); detailed usage is in docs/usage.md. Follow them exactly rather than guessing. Read only the docs sections relevant to your task instead of loading the full documentation. Components written in Sigil need the Sigil toolchain from https://github.com/goodnasubi/sigil (build from source with Cargo).
 
 ## Read next
 
-- README.md (Japanese)
-- docs/
-- kura/
+- README.md (Japanese, short entrance: what this is, status summary, safety constraints, minimal steps, tests)
+- docs/README.md (index of all documents)
+- docs/status.md (per-stage implementation record and what remains unimplemented)
+- docs/usage.md (detailed usage: local CLI, local resident server, agent client)
+- docs/decisions/ (ADRs; authoritative for specification rationale)
+- kura/ (source)
 
 ## 日本語の要約
 
-このリポジトリの文書は主に日本語です。詳細は README.md（日本語）を参照してください。このファイルは、AIエージェントと海外の開発者向けの英語の入口です。食い違いがある場合は日本語文書が正です。
+このリポジトリの文書は主に日本語です。入口は README.md（日本語、短い要約）、詳細は docs/status.md（状態の記録）と docs/usage.md（使い方）を参照してください。関係する節だけを読んでください。このファイルは、AIエージェントと海外の開発者向けの英語の入口です。食い違いがある場合は日本語文書が正です。
